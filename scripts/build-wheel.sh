@@ -1,0 +1,74 @@
+#!/bin/bash
+# Build a distributable Python wheel with statically-linked C libraries.
+#
+# Prerequisites: run `scripts/build-static-deps.sh` first to compile the
+# native libraries into target/deps/.
+#
+# Usage:
+#   scripts/build-wheel.sh              # Release wheel for the host platform
+#   scripts/build-wheel.sh --debug      # Debug wheel (faster compile, larger)
+#
+# Output: target/wheels/*.whl
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PREFIX="$PROJECT_ROOT/target/deps"
+
+# ---------------------------------------------------------------------------
+# Validate deps exist
+# ---------------------------------------------------------------------------
+MISSING=()
+[[ ! -f "$PREFIX/openjpeg/lib/libopenjp2.a" ]] && MISSING+=("openjpeg")
+[[ ! -f "$PREFIX/jpeg/lib/libjpeg.a" ]]        && MISSING+=("jpeg")
+[[ ! -f "$PREFIX/tiff/lib/libtiff.a" ]]        && MISSING+=("tiff")
+[[ ! -f "$PREFIX/libdeflate/lib/libdeflate.a" ]] && MISSING+=("libdeflate")
+[[ ! -f "$PREFIX/zstd/lib/libzstd.a" ]]        && MISSING+=("zstd")
+[[ ! -f "$PREFIX/lerc/lib/libLerc.a" ]]        && MISSING+=("lerc")
+
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+    echo "Error: Missing static libraries: ${MISSING[*]}"
+    echo "Run 'scripts/build-static-deps.sh' first."
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Parse args
+# ---------------------------------------------------------------------------
+PROFILE="--release"
+if [[ "${1:-}" == "--debug" ]]; then
+    PROFILE=""
+fi
+
+# ---------------------------------------------------------------------------
+# Build wheel
+# ---------------------------------------------------------------------------
+cd "$PROJECT_ROOT"
+
+export DEP_OPENJP2_ROOT="$PREFIX/openjpeg"
+export DEP_JPEG_ROOT="$PREFIX/jpeg"
+export DEP_TIFF_ROOT="$PREFIX/tiff"
+export DEP_DEFLATE_ROOT="$PREFIX/libdeflate"
+export DEP_ZSTD_ROOT="$PREFIX/zstd"
+export DEP_LERC_ROOT="$PREFIX/lerc"
+
+echo "Building wheel (${PROFILE:-debug})..."
+echo "  DEP_OPENJP2_ROOT=$DEP_OPENJP2_ROOT"
+echo "  DEP_JPEG_ROOT=$DEP_JPEG_ROOT"
+echo "  DEP_TIFF_ROOT=$DEP_TIFF_ROOT"
+echo "  DEP_DEFLATE_ROOT=$DEP_DEFLATE_ROOT"
+echo "  DEP_ZSTD_ROOT=$DEP_ZSTD_ROOT"
+echo "  DEP_LERC_ROOT=$DEP_LERC_ROOT"
+echo ""
+
+maturin build $PROFILE --features static,extension-module,openjpeg,libjpeg-turbo,libtiff
+
+echo ""
+echo "Wheel(s) built:"
+ls -lh target/wheels/*.whl 2>/dev/null | tail -5
+
+# A -shared link does not fail on undefined symbols, so verify that every
+# statically-linked codec actually made it into the extension module.
+echo ""
+"$SCRIPT_DIR/check-wheel-symbols.sh"
