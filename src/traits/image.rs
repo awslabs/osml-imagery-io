@@ -3,9 +3,12 @@
 //! This module defines the interface for accessing large imagery through
 //! a blocked/tiled access pattern for memory efficiency.
 
-use crate::error::CodecError;
+use crate::codec::{CodecConfig, TileIndex};
+use crate::error::Result;
+use crate::tensor::DlTensor;
 use crate::traits::asset::AssetMetadata;
 use crate::types::PixelType;
+use crate::window::Window;
 
 /// Trait for blocked/tiled image access.
 ///
@@ -37,41 +40,92 @@ pub trait ImageAssetProvider: AssetMetadata {
     ///
     /// # Errors
     ///
-    /// Returns a `CodecError` if the underlying image data is malformed and
+    /// Returns an error if the underlying image data is malformed and
     /// block existence cannot be determined (e.g. invalid codestream format).
-    fn has_block(
-        &self,
-        block_row: u32,
-        block_col: u32,
-        resolution_level: u32,
-    ) -> Result<bool, CodecError>;
+    fn has_block(&self, block_row: u32, block_col: u32, resolution_level: u32) -> Result<bool>;
 
-    /// Retrieve block data as a contiguous array.
+    /// Retrieve one block's pixels as a [`DlTensor`].
     ///
     /// # Arguments
     ///
     /// * `block_row` - Row index of the block in the block grid
     /// * `block_col` - Column index of the block in the block grid
     /// * `resolution_level` - Resolution level (0 = full resolution)
-    /// * `bands` - Optional slice of band indices to retrieve. If `None`, all bands are returned.
+    /// * `bands` - Optional slice of band indices to retrieve, in the order wanted. If
+    ///   `None`, all bands are returned.
     ///
     /// # Returns
     ///
-    /// A tuple of `(data, shape)` where:
-    /// - `data` is the raw pixel data as bytes in band-sequential (BSQ) format
-    /// - `shape` is `[bands, rows, cols]` describing the block dimensions (CHW format)
+    /// A tensor of shape `[bands, rows, cols]` (CHW) holding exactly the block's
+    /// pixels: edge blocks are smaller than the nominal block size (padding to full
+    /// blocks is the caller's job, using [`pad_pixel_value`](Self::pad_pixel_value)). The
+    /// tensor is compact even for band subsets, native-endian, writable, on the CPU, and
+    /// its dtype is [`pixel_value_type`](Self::pixel_value_type)'s. Sub-byte samples
+    /// (1, 2, 4 bits) come back one `u8` each; 12-bit samples as `u16`.
     ///
     /// # Errors
     ///
-    /// Returns `CodecError::InvalidBlockCoordinates` if the block coordinates are out of bounds.
-    /// Returns `CodecError::InvalidResolutionLevel` if the resolution level is invalid.
+    /// [`ErrorKind::OutOfRange`](crate::ErrorKind::OutOfRange) if the block coordinates or
+    /// the resolution level are out of range.
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an empty or out-of-range band selection.
     fn get_block(
         &self,
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError>;
+    ) -> Result<DlTensor>;
+
+    /// Read an arbitrary pixel rectangle as one [`DlTensor`].
+    ///
+    /// `window` is in pixels at `resolution_level`. Reduced levels are taken to halve
+    /// the image and block dimensions per level, rounding up.
+    ///
+    /// # Arguments
+    ///
+    /// * `window` - The pixel rectangle; it may extend past the image.
+    /// * `resolution_level` - Resolution level (0 = full resolution)
+    /// * `bands` - Optional band indices, in the order wanted, as in
+    ///   [`get_block`](Self::get_block). If `None`, all bands are returned.
+    /// * `fill` - Value for pixels outside the image and in blocks where
+    ///   [`has_block`](Self::has_block) is false. Defaults to
+    ///   [`pad_pixel_value`](Self::pad_pixel_value). Converted to the pixel type with a
+    ///   saturating cast; for `Complex64` it fills both components.
+    ///
+    /// # Returns
+    ///
+    /// A tensor of exactly `[bands, window.height, window.width]`, meeting the same
+    /// guarantees as [`get_block`](Self::get_block)'s: compact, native-endian, writable,
+    /// on the CPU, with [`pixel_value_type`](Self::pixel_value_type)'s dtype.
+    ///
+    /// # Default implementation
+    ///
+    /// Assembles the window from `has_block` / `get_block` over the overlapping blocks,
+    /// so every provider has it. A format that can decode a region natively may
+    /// override it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a window with zero width or height, or an
+    /// empty or out-of-range band selection.
+    /// [`ErrorKind::OutOfRange`](crate::ErrorKind::OutOfRange) if `resolution_level` is not below
+    /// [`num_resolution_levels`](Self::num_resolution_levels).
+    /// Propagates any error from `has_block` or `get_block`.
+    fn read_window(
+        &self,
+        window: Window,
+        resolution_level: u32,
+        bands: Option<&[u32]>,
+        fill: Option<f64>,
+    ) -> Result<DlTensor> {
+        Ok(crate::assembly::read_window_default(
+            self,
+            window,
+            resolution_level,
+            bands,
+            fill,
+        )?)
+    }
 
     /// Returns the number of resolution levels in the image pyramid.
     ///
@@ -142,32 +196,25 @@ pub trait ImageAssetProvider: AssetMetadata {
         (rows, cols)
     }
 
-    /// Return per-tile byte ranges relative to the source file.
+    /// Where each chunk of the full-resolution level is stored in the source file.
     ///
-    /// Keys are `(block_row, block_col)`, values are a list of `(byte_offset, byte_length)`
-    /// pairs where byte_offset is relative to the start of the source file. For most
-    /// providers this will be a single-element Vec. For J2K providers with interleaved
-    /// tile-parts, the Vec contains one entry per tile-part in codestream order.
+    /// The index is a chunk grid with an explicit band axis; see [`crate::codec`]. Its
+    /// chunks decode with [`codec::decode_tile`](crate::codec::decode_tile) and
+    /// [`Self::codec_config`].
     ///
-    /// A multi-element Vec is *not* self-describing: it means "fragments of one
-    /// chunk, to be concatenated in order" for J2K tile-parts, but "one
-    /// independently-decodable range per band, in band order" for planar TIFF
-    /// (`PlanarConfiguration = 2`). The two are indistinguishable by length
-    /// alone, so consumers must disambiguate from the provider's
-    /// [`Self::codec_configuration`] (TIFF's `planar_config` key), never from
-    /// `Vec::len`.
-    ///
-    /// Returns `None` for providers without a backing file (e.g., BufferedImageAssetProvider).
-    #[allow(clippy::type_complexity)] // (block_row, block_col) -> [(offset, length)]; self-documenting inline.
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+    /// Returns `None` for providers without a backing file (e.g.
+    /// `BufferedImageAssetProvider`) or whose layout has no fixed per-chunk byte
+    /// ranges (e.g. masked NITF blocks).
+    fn tile_index(&self) -> Option<TileIndex> {
         None
     }
 
-    /// Return opaque codec configuration for independent tile decoding.
+    /// The decode state for this image's chunks, as an opaque, serializable token.
     ///
-    /// The map contains format-specific key-value pairs. For J2K: `"main_header"` → decode header bytes.
-    /// Returns `None` if no configuration is needed.
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+    /// Returns `None` if the provider's chunks cannot be decoded independently (no
+    /// [`Self::tile_index`], or a compression [`codec::decode_tile`](crate::codec::decode_tile)
+    /// does not handle).
+    fn codec_config(&self) -> Option<CodecConfig> {
         None
     }
 }

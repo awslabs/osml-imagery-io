@@ -41,6 +41,7 @@ thiserror = "2"
 memmap2 = "0.9"
 png = "0.18"
 rayon = "1"
+bytes = "1"
 
 [profile.release]
 lto = true

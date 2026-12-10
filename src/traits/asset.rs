@@ -7,7 +7,13 @@
 
 use std::sync::Arc;
 
-use crate::error::CodecError;
+use bytes::Bytes;
+
+use crate::buffered::{
+    BufferedDataAssetProvider, BufferedImageAssetProvider, BufferedTextAssetProvider,
+};
+use crate::error::{CodecError, Result};
+use crate::role::Role;
 use crate::traits::data::DataAssetProvider;
 use crate::traits::graphics::GraphicsAssetProvider;
 use crate::traits::image::ImageAssetProvider;
@@ -47,18 +53,24 @@ pub trait AssetMetadata: Send + Sync {
 
     /// Returns the semantic roles for this asset.
     ///
-    /// Roles describe the purpose of the asset (e.g., "data", "thumbnail", "metadata").
-    fn roles(&self) -> &[String];
+    /// Roles describe the purpose of the asset (e.g., [`Role::DATA`],
+    /// [`Role::THUMBNAIL`]).
+    fn roles(&self) -> &[Role];
 
     /// Returns the asset-level metadata provider.
     fn metadata(&self) -> Arc<dyn MetadataProvider>;
 
-    /// Returns the raw asset bytes.
+    /// Returns the asset's stored bytes, as they appear in the file.
+    ///
+    /// Readers return a zero-copy view of a memory-mapped or in-memory
+    /// source; a ranged source fetches the asset's range once.
     ///
     /// # Errors
     ///
-    /// Returns a `CodecError` if the asset data cannot be read.
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError>;
+    /// [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) where the
+    /// asset has no single stored byte range (the image formats other than
+    /// NITF); otherwise any error reading the bytes.
+    fn raw_asset(&self) -> Result<Bytes>;
 }
 
 /// Typed container for asset providers.
@@ -77,6 +89,10 @@ pub trait AssetMetadata: Send + Sync {
 ///     AssetProvider::Graphics(gfx) => { /* use gfx as &Arc<dyn GraphicsAssetProvider> */ }
 /// }
 /// ```
+///
+/// `#[non_exhaustive]`: a future asset kind is not a breaking change, so a
+/// `match` outside this crate needs a wildcard arm.
+#[non_exhaustive]
 pub enum AssetProvider {
     /// Raster image data (satellite imagery, aerial photos, etc.)
     Image(Arc<dyn ImageAssetProvider>),
@@ -143,7 +159,7 @@ impl AssetProvider {
     }
 
     /// Returns the semantic roles for this asset.
-    pub fn roles(&self) -> &[String] {
+    pub fn roles(&self) -> &[Role] {
         delegate!(self, roles)
     }
 
@@ -152,12 +168,8 @@ impl AssetProvider {
         delegate!(self, metadata)
     }
 
-    /// Returns the raw asset bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `CodecError` if the asset data cannot be read.
-    pub fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    /// Returns the asset's stored bytes; see [`AssetMetadata::raw_asset`].
+    pub fn raw_asset(&self) -> Result<Bytes> {
         delegate!(self, raw_asset)
     }
 
@@ -191,5 +203,134 @@ impl AssetProvider {
             AssetProvider::Graphics(inner) => Some(inner),
             _ => None,
         }
+    }
+
+    /// The image provider; [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// if this is another kind of asset.
+    pub fn into_image(self) -> Result<Arc<dyn ImageAssetProvider>> {
+        match self {
+            AssetProvider::Image(inner) => Ok(inner),
+            other => Err(other.wrong_kind(AssetType::Image)),
+        }
+    }
+
+    /// The text provider; [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// if this is another kind of asset.
+    pub fn into_text(self) -> Result<Arc<dyn TextAssetProvider>> {
+        match self {
+            AssetProvider::Text(inner) => Ok(inner),
+            other => Err(other.wrong_kind(AssetType::Text)),
+        }
+    }
+
+    /// The data provider; [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// if this is another kind of asset.
+    pub fn into_data(self) -> Result<Arc<dyn DataAssetProvider>> {
+        match self {
+            AssetProvider::Data(inner) => Ok(inner),
+            other => Err(other.wrong_kind(AssetType::Data)),
+        }
+    }
+
+    /// The graphics provider; [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// if this is another kind of asset.
+    pub fn into_graphics(self) -> Result<Arc<dyn GraphicsAssetProvider>> {
+        match self {
+            AssetProvider::Graphics(inner) => Ok(inner),
+            other => Err(other.wrong_kind(AssetType::Graphics)),
+        }
+    }
+
+    fn wrong_kind(&self, wanted: AssetType) -> crate::Error {
+        CodecError::InvalidInput(format!(
+            "asset '{}' is {:?}, not {:?}",
+            self.key(),
+            self.asset_type(),
+            wanted
+        ))
+        .into()
+    }
+}
+
+impl From<Arc<dyn ImageAssetProvider>> for AssetProvider {
+    fn from(p: Arc<dyn ImageAssetProvider>) -> Self {
+        AssetProvider::Image(p)
+    }
+}
+
+impl From<Arc<dyn TextAssetProvider>> for AssetProvider {
+    fn from(p: Arc<dyn TextAssetProvider>) -> Self {
+        AssetProvider::Text(p)
+    }
+}
+
+impl From<Arc<dyn DataAssetProvider>> for AssetProvider {
+    fn from(p: Arc<dyn DataAssetProvider>) -> Self {
+        AssetProvider::Data(p)
+    }
+}
+
+impl From<Arc<dyn GraphicsAssetProvider>> for AssetProvider {
+    fn from(p: Arc<dyn GraphicsAssetProvider>) -> Self {
+        AssetProvider::Graphics(p)
+    }
+}
+
+impl From<BufferedImageAssetProvider> for AssetProvider {
+    fn from(p: BufferedImageAssetProvider) -> Self {
+        AssetProvider::Image(Arc::new(p))
+    }
+}
+
+impl From<Arc<BufferedImageAssetProvider>> for AssetProvider {
+    fn from(p: Arc<BufferedImageAssetProvider>) -> Self {
+        AssetProvider::Image(p)
+    }
+}
+
+impl From<BufferedTextAssetProvider> for AssetProvider {
+    fn from(p: BufferedTextAssetProvider) -> Self {
+        AssetProvider::Text(Arc::new(p))
+    }
+}
+
+impl From<BufferedDataAssetProvider> for AssetProvider {
+    fn from(p: BufferedDataAssetProvider) -> Self {
+        AssetProvider::Data(Arc::new(p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffered::MemoryImageConfig;
+    use crate::error::ErrorKind;
+    use crate::types::PixelType;
+
+    #[test]
+    fn into_accessors_check_the_kind() {
+        let img: AssetProvider = BufferedImageAssetProvider::new(
+            "image_0",
+            MemoryImageConfig::new(2, 2).with_pixel_type(PixelType::UInt8),
+        )
+        .into();
+        assert_eq!(img.asset_type(), AssetType::Image);
+        assert_eq!(img.clone().into_image().unwrap().key(), "image_0");
+        let err = img.into_text().err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("image_0"), "{err}");
+
+        let txt: AssetProvider =
+            BufferedTextAssetProvider::new("text_0", "hi".into(), "UTF-8").into();
+        assert!(txt.clone().into_text().is_ok());
+        assert_eq!(
+            txt.into_image().err().unwrap().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let data: AssetProvider =
+            BufferedDataAssetProvider::new("data_0", b"<x/>".to_vec(), "application/xml").into();
+        assert!(data.clone().into_data().is_ok());
+        assert!(data.into_graphics().is_err());
     }
 }

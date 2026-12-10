@@ -74,7 +74,9 @@ impl PixelValueType {
                 64 => PixelType::Float64,
                 _ => PixelType::Float32,
             },
-            PixelValueType::Complex => PixelType::Float32,
+            // C: real then imaginary IEEE 754 f32 pair (MIL-STD-2500C Table A-3, PVTYPE).
+            // NBPP=64 is the only supported width (numpy complex64).
+            PixelValueType::Complex => PixelType::Complex64,
             PixelValueType::BiLevel => PixelType::UInt8,
         }
     }
@@ -469,7 +471,7 @@ mod tests {
         fn to_pixel_type_complex() {
             assert_eq!(
                 PixelValueType::Complex.to_pixel_type(64),
-                PixelType::Float32
+                PixelType::Complex64
             );
         }
 

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::error::CodecError;
 use crate::traits::{AssetMetadata, DataAssetProvider, MetadataProvider};
 
 #[derive(Default)]
@@ -26,8 +25,8 @@ pub struct BufferedDataAssetProvider {
     key: String,
     title: String,
     description: String,
-    roles: Vec<String>,
-    data: Vec<u8>,
+    roles: Vec<crate::Role>,
+    data: bytes::Bytes,
     mime_type: String,
     metadata: Arc<dyn MetadataProvider>,
 }
@@ -38,8 +37,8 @@ impl BufferedDataAssetProvider {
             key: key.to_string(),
             title: format!("Data Segment {}", key),
             description: format!("Buffered data segment with {} content", mime_type),
-            roles: vec!["data".to_string()],
-            data,
+            roles: vec![crate::Role::DATA],
+            data: data.into(),
             mime_type: mime_type.to_string(),
             metadata: Arc::new(EmptyMetadataProvider::default()),
         }
@@ -55,8 +54,8 @@ impl BufferedDataAssetProvider {
         self
     }
 
-    pub fn with_roles(mut self, roles: Vec<String>) -> Self {
-        self.roles = roles;
+    pub fn with_roles<R: Into<crate::Role>>(mut self, roles: impl IntoIterator<Item = R>) -> Self {
+        self.roles = roles.into_iter().map(Into::into).collect();
         self
     }
 
@@ -83,11 +82,11 @@ impl AssetMetadata for BufferedDataAssetProvider {
         &self.mime_type
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         Ok(self.data.clone())
     }
 

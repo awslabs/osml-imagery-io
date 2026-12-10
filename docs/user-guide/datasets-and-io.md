@@ -232,9 +232,16 @@ together with a file-like or in-memory (`io.BytesIO`) destination raises
 :::{important}
 The object is committed when the writer is closed — i.e. when the `with` block
 exits. Object-store uploads finalize on the handle's `.close()`, and the library
-closes the handle it opened for you. If you pass your **own** file-like handle
-instead (e.g. from `fsspec.open(...)`), the library does not close it — you own
-that handle and must close it yourself to commit the upload.
+closes the handle it opened for you. If the write fails (for example, an
+encoding error while the writer closes), or the writer is garbage-collected
+without being closed, the library **discards** the handle instead of closing it
+(fsspec's `discard()`; s3fs aborts the multipart upload), so a partial object is
+not committed. Filesystems that store bytes as they arrive (`memory://`, local
+files) keep whatever was written before the failure.
+
+If you pass your **own** file-like handle instead (e.g. from `fsspec.open(...)`),
+the library neither closes nor discards it — you own that handle and must close
+it yourself to commit the upload.
 :::
 
 Multi-file pyramids can also be written to remote keys — see [Remote multi-file

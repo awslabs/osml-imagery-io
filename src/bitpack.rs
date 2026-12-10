@@ -11,8 +11,7 @@
 //! This is deliberately *separate* from JBP's `unpack_bilevel`
 //! (`src/jbp/image/pixel.rs`), which treats the packed samples as a single flat
 //! bitstream with no per-row padding. Unifying the two would require a mode flag
-//! and risk a JBP change silently altering TIFF behavior. See the design doc
-//! (`docs/internal/DESIGN_TIFF_MASK_BILEVEL.md`, "Components").
+//! and risk a JBP change silently altering TIFF behavior.
 //!
 //! # Layout
 //!

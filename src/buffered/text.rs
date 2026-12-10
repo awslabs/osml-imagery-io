@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::error::CodecError;
 use crate::jbp::text::encode_with_crlf;
 use crate::traits::{AssetMetadata, MetadataProvider, TextAssetProvider};
 
@@ -69,7 +68,7 @@ pub struct BufferedTextAssetProvider {
     /// Detailed description
     description: String,
     /// Semantic roles
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Text content
     text_content: String,
     /// Character encoding (ASCII, UTF-8, ECS, MTF)
@@ -100,7 +99,7 @@ impl BufferedTextAssetProvider {
             key: key.clone(),
             title: format!("Text Segment {}", key),
             description: format!("Buffered text segment with {} encoding", encoding),
-            roles: vec!["data".to_string()],
+            roles: vec![crate::Role::DATA],
             text_content,
             encoding,
             metadata: Arc::new(EmptyMetadataProvider::default()),
@@ -130,8 +129,8 @@ impl BufferedTextAssetProvider {
     ///
     /// # Arguments
     /// * `roles` - Semantic roles for this asset
-    pub fn with_roles(mut self, roles: Vec<String>) -> Self {
-        self.roles = roles;
+    pub fn with_roles<R: Into<crate::Role>>(mut self, roles: impl IntoIterator<Item = R>) -> Self {
+        self.roles = roles.into_iter().map(Into::into).collect();
         self
     }
 
@@ -178,7 +177,7 @@ impl AssetMetadata for BufferedTextAssetProvider {
         &self.media_type
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
@@ -188,8 +187,8 @@ impl AssetMetadata for BufferedTextAssetProvider {
     /// - 7.4: ASCII encoding returns bytes with CR/LF line delimiters
     /// - 7.5: UTF-8 encoding returns UTF-8 bytes with CR/LF line delimiters
     /// - 7.6: Platform-native line endings converted to CR/LF
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-        encode_with_crlf(&self.text_content, &self.encoding)
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+        Ok(encode_with_crlf(&self.text_content, &self.encoding)?.into())
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -202,7 +201,7 @@ impl TextAssetProvider for BufferedTextAssetProvider {
     ///
     /// # Requirements
     /// - 7.1: Implements TextAssetProvider trait
-    fn text(&self) -> Result<String, CodecError> {
+    fn text(&self) -> crate::Result<String> {
         Ok(self.text_content.clone())
     }
 
@@ -330,7 +329,7 @@ mod tests {
             BufferedTextAssetProvider::new("text_0", "Line1\nLine2\nLine3".to_string(), "ASCII");
 
         let raw = provider.raw_asset().unwrap();
-        let raw_str = String::from_utf8(raw).unwrap();
+        let raw_str = String::from_utf8(raw.to_vec()).unwrap();
 
         // Should have CR/LF line endings
         assert_eq!(raw_str, "Line1\r\nLine2\r\nLine3");
@@ -346,7 +345,7 @@ mod tests {
         );
 
         let raw = provider.raw_asset().unwrap();
-        let raw_str = String::from_utf8(raw).unwrap();
+        let raw_str = String::from_utf8(raw.to_vec()).unwrap();
 
         // Should still have CR/LF line endings
         assert_eq!(raw_str, "Line1\r\nLine2\r\nLine3");
@@ -358,7 +357,7 @@ mod tests {
         let provider = BufferedTextAssetProvider::new("text_0", "Héllo Wörld".to_string(), "UTF-8");
 
         let raw = provider.raw_asset().unwrap();
-        let raw_str = String::from_utf8(raw).unwrap();
+        let raw_str = String::from_utf8(raw.to_vec()).unwrap();
 
         assert_eq!(raw_str, "Héllo Wörld");
     }

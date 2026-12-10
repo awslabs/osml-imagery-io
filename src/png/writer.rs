@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::assembly::reassemble_full_image;
 use crate::error::CodecError;
-use crate::traits::{AssetProvider, DatasetWriter, MetadataProvider};
+use crate::role::Role;
+use crate::traits::{AssetProvider, DatasetWriterImpl, MetadataProvider};
 use crate::types::{AssetType, PixelType};
 
 /// Metadata keys that are not written as tEXt chunks (they control encoding
@@ -259,14 +260,14 @@ impl PNGDatasetWriter {
 // DatasetWriter Implementation
 // =============================================================================
 
-impl DatasetWriter for PNGDatasetWriter {
+impl DatasetWriterImpl for PNGDatasetWriter {
     fn add_asset(
         &mut self,
         key: &str,
         provider: AssetProvider,
         _title: &str,
         _description: &str,
-        _roles: &[String],
+        _roles: &[Role],
     ) -> Result<(), CodecError> {
         if self.closed {
             return Err(CodecError::Unsupported(
@@ -327,7 +328,8 @@ impl DatasetWriter for PNGDatasetWriter {
         let pixel_type = image.pixel_value_type();
 
         // Read all pixel data (BSQ format) — reassemble from multi-block providers
-        let (bsq_data, _shape) = reassemble_full_image(image)?;
+        let image = reassemble_full_image(image)?;
+        let bsq_data = image.as_bytes()?;
 
         // Determine PNG color type and bit depth
         let meta_ref = self.metadata.as_deref();
@@ -338,7 +340,7 @@ impl DatasetWriter for PNGDatasetWriter {
         let encoded_data = match color_type {
             png::ColorType::Indexed => {
                 // Indexed: single band UInt8, no interleaving needed
-                bsq_data.clone()
+                bsq_data.to_vec()
             }
             png::ColorType::Grayscale
                 if matches!(
@@ -353,11 +355,11 @@ impl DatasetWriter for PNGDatasetWriter {
                     png::BitDepth::Four => 4,
                     _ => unreachable!(),
                 };
-                Self::pack_sub_byte(&bsq_data, width, height, bd_val)
+                Self::pack_sub_byte(bsq_data, width, height, bd_val)
             }
             _ => {
                 // Standard: convert BSQ to interleaved row-major
-                Self::bsq_to_interleaved(&bsq_data, width, height, num_bands, pixel_type)
+                Self::bsq_to_interleaved(bsq_data, width, height, num_bands, pixel_type)
             }
         };
 
@@ -440,7 +442,7 @@ mod tests {
     use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
     use crate::owned_buffer::OwnedBuffer;
     use crate::png::reader::PNGDatasetReader;
-    use crate::traits::reader::DatasetReader;
+    use crate::traits::reader::DatasetReaderImpl;
     use std::sync::Arc;
 
     /// Helper: create a BufferedImageAssetProvider with the given config and BSQ data.
@@ -456,7 +458,7 @@ mod tests {
             .with_block_size(width, height)
             .with_pixel_type(pixel_type);
         let provider = BufferedImageAssetProvider::new("image:0", config);
-        provider.set_block(0, 0, bsq_data).unwrap();
+        provider.set_block_bytes(0, 0, bsq_data).unwrap();
         Arc::new(provider)
     }
 
@@ -629,7 +631,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("Expected Image variant");
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 2]);
         assert_eq!(read_pixels, pixels);
     }
@@ -664,7 +666,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("Expected Image variant");
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 2, 2]);
         assert_eq!(read_pixels, pixels);
     }
@@ -701,7 +703,7 @@ mod tests {
                         block_data.push((y * width + x) as u8);
                     }
                 }
-                provider.set_block(br, bc, &block_data).unwrap();
+                provider.set_block_bytes(br, bc, &block_data).unwrap();
             }
         }
 
@@ -726,7 +728,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("Expected Image variant");
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 4, 4]);
         assert_eq!(read_pixels, expected);
     }
@@ -767,7 +769,7 @@ mod tests {
                         }
                     }
                 }
-                provider.set_block(br, bc, &block_bsq).unwrap();
+                provider.set_block_bytes(br, bc, &block_bsq).unwrap();
             }
         }
 
@@ -799,7 +801,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("Expected Image variant");
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 4, 4]);
         assert_eq!(read_pixels, expected);
     }

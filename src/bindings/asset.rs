@@ -87,7 +87,7 @@ impl PyAssetProvider {
     /// Semantic roles assigned to this asset (e.g. ``["data"]``, ``["thumbnail"]``).
     #[getter]
     fn roles(&self) -> Vec<String> {
-        self.inner.roles().to_vec()
+        self.inner.roles().iter().map(ToString::to_string).collect()
     }
 
     /// Category of this asset: image, text, data, or graphics.
@@ -175,7 +175,10 @@ impl PyAssetProvider {
     ) -> PyResult<Self> {
         let title_str = title.unwrap_or(key).to_string();
         let desc_str = description.unwrap_or_default().to_string();
-        let roles_vec = roles.unwrap_or_else(|| vec!["data".to_string()]);
+        let roles_vec: Vec<crate::Role> = match roles {
+            Some(r) => r.into_iter().map(Into::into).collect(),
+            None => vec![crate::Role::DATA],
+        };
 
         let enum_provider = match asset_type {
             AssetType::Image => {
@@ -193,7 +196,7 @@ impl PyAssetProvider {
                     description: desc_str,
                     media_type: media,
                     roles: roles_vec,
-                    data: data.to_vec(),
+                    data: bytes::Bytes::copy_from_slice(data),
                 };
                 AssetProvider::Text(Arc::new(provider))
             }
@@ -206,7 +209,7 @@ impl PyAssetProvider {
                     description: desc_str,
                     media_type: media,
                     roles: roles_vec,
-                    data: data.to_vec(),
+                    data: bytes::Bytes::copy_from_slice(data),
                 };
                 AssetProvider::Data(Arc::new(provider))
             }
@@ -219,7 +222,7 @@ impl PyAssetProvider {
                     description: desc_str,
                     media_type: media,
                     roles: roles_vec,
-                    data: data.to_vec(),
+                    data: bytes::Bytes::copy_from_slice(data),
                 };
                 AssetProvider::Graphics(Arc::new(provider))
             }
@@ -261,8 +264,8 @@ struct BytesTextAssetProvider {
     title: String,
     description: String,
     media_type: String,
-    roles: Vec<String>,
-    data: Vec<u8>,
+    roles: Vec<crate::Role>,
+    data: bytes::Bytes,
 }
 
 impl AssetMetadata for BytesTextAssetProvider {
@@ -282,7 +285,7 @@ impl AssetMetadata for BytesTextAssetProvider {
         &self.media_type
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
@@ -290,15 +293,16 @@ impl AssetMetadata for BytesTextAssetProvider {
         Arc::new(EmptyMetadataProvider::default())
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         Ok(self.data.clone())
     }
 }
 
 impl TextAssetProvider for BytesTextAssetProvider {
-    fn text(&self) -> Result<String, CodecError> {
-        String::from_utf8(self.data.clone())
+    fn text(&self) -> crate::Result<String> {
+        String::from_utf8(self.data.to_vec())
             .map_err(|e| CodecError::Decode(format!("Invalid UTF-8 in text asset: {}", e)))
+            .map_err(Into::into)
     }
 
     fn encoding(&self) -> &str {
@@ -320,8 +324,8 @@ struct BytesDataAssetProvider {
     title: String,
     description: String,
     media_type: String,
-    roles: Vec<String>,
-    data: Vec<u8>,
+    roles: Vec<crate::Role>,
+    data: bytes::Bytes,
 }
 
 impl AssetMetadata for BytesDataAssetProvider {
@@ -341,7 +345,7 @@ impl AssetMetadata for BytesDataAssetProvider {
         &self.media_type
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
@@ -349,7 +353,7 @@ impl AssetMetadata for BytesDataAssetProvider {
         Arc::new(EmptyMetadataProvider::default())
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         Ok(self.data.clone())
     }
 }
@@ -370,8 +374,8 @@ struct BytesGraphicsAssetProvider {
     title: String,
     description: String,
     media_type: String,
-    roles: Vec<String>,
-    data: Vec<u8>,
+    roles: Vec<crate::Role>,
+    data: bytes::Bytes,
 }
 
 impl AssetMetadata for BytesGraphicsAssetProvider {
@@ -391,7 +395,7 @@ impl AssetMetadata for BytesGraphicsAssetProvider {
         &self.media_type
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
@@ -399,7 +403,7 @@ impl AssetMetadata for BytesGraphicsAssetProvider {
         Arc::new(EmptyMetadataProvider::default())
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         Ok(self.data.clone())
     }
 }

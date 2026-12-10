@@ -129,6 +129,10 @@ pub const SAMPLE_FORMAT_INT: u16 = 2;
 /// IEEE floating point data.
 pub const SAMPLE_FORMAT_FLOAT: u16 = 3;
 
+/// Complex IEEE floating point data (libtiff `SAMPLEFORMAT_COMPLEXIEEEFP`, an
+/// extension beyond TIFF 6.0); `BitsPerSample` counts both components.
+pub const SAMPLE_FORMAT_COMPLEX_FLOAT: u16 = 6;
+
 // =============================================================================
 // Photometric Interpretation Constants
 // =============================================================================

@@ -14,12 +14,24 @@ pub fn pad_pixel_bytes(value: f64, pixel_type: PixelType) -> Vec<u8> {
         PixelType::Int32 => (value as i32).to_ne_bytes().to_vec(),
         PixelType::Float32 => (value as f32).to_ne_bytes().to_vec(),
         PixelType::Float64 => value.to_ne_bytes().to_vec(),
+        // The fill applies to both the real and imaginary components.
+        PixelType::Complex64 => {
+            let c = (value as f32).to_ne_bytes();
+            [c, c].concat()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_pixel_bytes_complex64_fills_both_components() {
+        let result = pad_pixel_bytes(-1.5, PixelType::Complex64);
+        let c = (-1.5f32).to_ne_bytes();
+        assert_eq!(result, [c, c].concat());
+    }
 
     #[test]
     fn pad_pixel_bytes_uint8_zero() {

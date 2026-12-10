@@ -10,10 +10,11 @@ use crate::dted::metadata::DTEDMetadataProvider;
 use crate::dted::records::{record_size, Acc, Dsi, Uhl, DATA_OFFSET};
 use crate::error::CodecError;
 use crate::owned_buffer::OwnedBuffer;
+use crate::role::Role;
 use crate::traits::asset::{AssetMetadata, AssetProvider};
 use crate::traits::image::ImageAssetProvider;
 use crate::traits::metadata::MetadataProvider;
-use crate::traits::reader::DatasetReader;
+use crate::traits::reader::DatasetReaderImpl;
 use crate::types::AssetType;
 
 /// DTED dataset reader implementing the `DatasetReader` trait.
@@ -86,7 +87,7 @@ impl DTEDDatasetReader {
     }
 }
 
-impl DatasetReader for DTEDDatasetReader {
+impl DatasetReaderImpl for DTEDDatasetReader {
     fn get_asset(&self, key: &str) -> Result<AssetProvider, CodecError> {
         match &self.image_asset {
             Some(asset) if asset.key() == key => Ok(AssetProvider::Image(
@@ -96,11 +97,7 @@ impl DatasetReader for DTEDDatasetReader {
         }
     }
 
-    fn get_asset_keys(
-        &self,
-        asset_type: Option<AssetType>,
-        roles: Option<&[String]>,
-    ) -> Vec<String> {
+    fn get_asset_keys(&self, asset_type: Option<AssetType>, roles: Option<&[Role]>) -> Vec<String> {
         match asset_type {
             None | Some(AssetType::Image) => match &self.image_asset {
                 Some(asset) => {
@@ -263,10 +260,10 @@ mod tests {
         let keys = reader.get_asset_keys(Some(AssetType::Text), None);
         assert!(keys.is_empty());
 
-        let keys = reader.get_asset_keys(Some(AssetType::Image), Some(&["data".to_string()]));
+        let keys = reader.get_asset_keys(Some(AssetType::Image), Some(&[crate::Role::DATA]));
         assert_eq!(keys, vec!["elevation"]);
 
-        let keys = reader.get_asset_keys(Some(AssetType::Image), Some(&["thumbnail".to_string()]));
+        let keys = reader.get_asset_keys(Some(AssetType::Image), Some(&[crate::Role::THUMBNAIL]));
         assert!(keys.is_empty());
     }
 
@@ -311,7 +308,7 @@ mod tests {
     // Remote-backing tests
     // =========================================================================
 
-    use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+    use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
     /// Shared `(offset, len)` fetch log produced by the fake reader.
     type FetchLog = std::sync::Arc<std::sync::Mutex<Vec<(u64, usize)>>>;
@@ -320,7 +317,7 @@ mod tests {
         let reader = FakeReader::new(data.to_vec());
         let log = reader.log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(hint)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(hint)));
         (OwnedBuffer::from_remote(fetcher), log)
     }
 
@@ -354,7 +351,7 @@ mod tests {
         let reader = DTEDDatasetReader::from_buffer(remote).unwrap();
         let asset = reader.get_asset("elevation").unwrap();
         let image = asset.as_image().unwrap();
-        let (remote_px, remote_shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (remote_px, remote_shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
 
         let resident = DTEDDatasetReader::from_buffer(OwnedBuffer::from_vec(data.clone())).unwrap();
         let (res_px, res_shape) = resident
@@ -363,7 +360,8 @@ mod tests {
             .as_image()
             .unwrap()
             .get_block(0, 0, 0, None)
-            .unwrap();
+            .unwrap()
+            .into_test_parts();
 
         assert_eq!(remote_shape, res_shape);
         assert_eq!(remote_px, res_px, "remote DTED pixels differ from resident");

@@ -5,13 +5,14 @@
 
 use std::sync::Arc;
 
-use numpy::PyArrayMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use crate::bindings::tensor::tensor_to_numpy;
 use crate::bindings::PyMetadataProvider;
 use crate::traits::ImageAssetProvider;
 use crate::types::{AssetType, PixelType};
+use crate::window::Window;
 
 /// Provides blocked (tiled) access to the pixel data of an image asset.
 ///
@@ -97,7 +98,7 @@ impl PyImageAssetProvider {
     /// Semantic roles for this asset.
     #[getter]
     fn roles(&self) -> Vec<String> {
-        self.inner.roles().to_vec()
+        self.inner.roles().iter().map(ToString::to_string).collect()
     }
 
     /// Asset category.
@@ -244,6 +245,11 @@ impl PyImageAssetProvider {
     /// channels-first (CHW) format. The NumPy dtype is selected
     /// automatically based on the image's ``pixel_value_type``.
     ///
+    /// The array is a writable, C-contiguous view of the decoded buffer, made
+    /// without copying; its ``base`` is the object that owns the buffer. Each
+    /// call returns a new, independent buffer. NumPy arrays implement
+    /// ``__dlpack__``, so ``torch.from_dlpack(block)`` also shares the buffer.
+    ///
     /// :param block_row: Row index in the block grid.
     /// :type block_row: int
     /// :param block_col: Column index in the block grid.
@@ -281,21 +287,109 @@ impl PyImageAssetProvider {
     ) -> PyResult<Py<PyAny>> {
         let bands_slice = bands.as_deref();
         let inner = Arc::clone(&self.inner);
-        let (data, shape) =
+        let block =
             py.detach(|| inner.get_block(block_row, block_col, resolution_level, bands_slice))?;
+        // Zero-copy: the array views the decoded buffer and its `base` owns it.
+        tensor_to_numpy(py, block)
+    }
 
-        let pixel_type = self.inner.pixel_value_type();
-        let array = create_numpy_array(py, &data, shape, pixel_type)?;
+    /// Read an arbitrary pixel rectangle as a NumPy array.
+    ///
+    /// Assembles the window from the blocks it overlaps. The result has shape
+    /// exactly ``(bands, height, width)``, whatever the block grid. Pixels outside
+    /// the image, and in blocks where :meth:`has_block` is ``False``, take
+    /// *fill_value*.
+    ///
+    /// At a reduced resolution level the window is in that level's pixels; image
+    /// and block dimensions halve per level, rounding up.
+    ///
+    /// :param window: The region as ``(x, y, width, height)``, where *x* and *y*
+    ///     are the column and row of the top-left pixel. It may extend past the
+    ///     image.
+    /// :type window: tuple[int, int, int, int]
+    /// :param resolution_level: Resolution level (0 = full resolution).
+    /// :type resolution_level: int
+    /// :param bands: Zero-based band indices, in the order wanted. If ``None``,
+    ///     all bands are returned.
+    /// :type bands: list[int], optional
+    /// :param fill_value: Value for pixels with no data. Defaults to
+    ///     :attr:`pad_pixel_value`. Cast to the pixel type, saturating; for complex
+    ///     pixels it fills both the real and imaginary parts.
+    /// :type fill_value: float, optional
+    /// :returns: Pixel data with shape ``(bands, height, width)``.
+    /// :rtype: numpy.ndarray
+    /// :raises ValueError: If the window has zero width or height, the band
+    ///     selection is empty or out of range, or the resolution level is invalid.
+    ///
+    /// Example:
+    ///
+    /// ```python
+    /// # A 512x512 chip at column 1000, row 2000, padding past the edge with 0
+    /// chip = image.read_window((1000, 2000, 512, 512), fill_value=0)
+    /// ```
+    #[pyo3(signature = (window, resolution_level=0, bands=None, fill_value=None))]
+    fn read_window<'py>(
+        &self,
+        py: Python<'py>,
+        window: (u32, u32, u32, u32),
+        resolution_level: u32,
+        bands: Option<Vec<u32>>,
+        fill_value: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let bands_slice = bands.as_deref();
+        let inner = Arc::clone(&self.inner);
+        let tensor = py.detach(|| {
+            inner.read_window(
+                Window::from(window),
+                resolution_level,
+                bands_slice,
+                fill_value,
+            )
+        })?;
+        tensor_to_numpy(py, tensor)
+    }
 
-        Ok(array)
+    /// Return where each chunk's bytes are in the source file.
+    ///
+    /// Returns a dictionary mapping ``(block_row, block_col, band)`` to a list of
+    /// ``(byte_offset, byte_length)`` tuples whose bytes, appended in order, are
+    /// the chunk. ``band`` is ``None`` when each chunk holds every band (chunky
+    /// TIFF, JPEG 2000, NITF ``IMODE`` B/P/R) and the zero-based band index when
+    /// each band is stored separately (planar TIFF, NITF ``IMODE=S``); one image
+    /// never mixes the two. A list has several entries only for a chunk split
+    /// into fragments, such as JPEG 2000 tile-parts scattered through the file.
+    ///
+    /// Returns ``None`` for providers without a backing file (e.g. in-memory
+    /// images created with :class:`BufferedImageAssetProvider`) or without fixed
+    /// per-chunk ranges (masked NITF blocks).
+    ///
+    /// :returns: Mapping of chunk keys to byte range lists, or ``None``.
+    /// :rtype: dict[tuple[int, int, int | None], list[tuple[int, int]]] | None
+    fn tile_index<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyAny>>> {
+        let Some(index) = self.inner.tile_index() else {
+            return Ok(None);
+        };
+        let dict = PyDict::new(py);
+        for (key, location) in index.iter() {
+            let ranges: Vec<(u64, u64)> = location
+                .ranges()
+                .iter()
+                .map(|r| (r.start, r.end - r.start))
+                .collect();
+            dict.set_item((key.row, key.col, key.band), ranges)?;
+        }
+        Ok(Some(dict.into_any().unbind()))
     }
 
     /// Return per-tile byte ranges relative to the source file.
     ///
     /// Returns a dictionary mapping ``(block_row, block_col)`` tuples to
     /// a list of ``(byte_offset, byte_length)`` tuples, where offsets are
-    /// relative to the start of the source file. Each list contains one
-    /// entry per tile-part; for most formats this is a single-element list.
+    /// relative to the start of the source file. For an image whose bands are
+    /// stored separately (planar TIFF, NITF ``IMODE=S``) the list has one range
+    /// per band, in band order; otherwise it is the tile's fragments to
+    /// concatenate, usually one. :meth:`tile_index` states the band axis
+    /// explicitly.
     ///
     /// Returns ``None`` for providers without a backing file (e.g. in-memory
     /// images created with :class:`BufferedImageAssetProvider`).
@@ -303,17 +397,14 @@ impl PyImageAssetProvider {
     /// :returns: Mapping of tile coordinates to byte range lists, or ``None``.
     /// :rtype: dict[tuple[int, int], list[tuple[int, int]]] | None
     fn tile_byte_ranges<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyAny>>> {
-        match self.inner.tile_byte_ranges() {
-            None => Ok(None),
-            Some(ranges) => {
-                let dict = PyDict::new(py);
-                for ((row, col), range_list) in ranges {
-                    let py_list: Vec<(u64, u64)> = range_list;
-                    dict.set_item((row, col), py_list.into_pyobject(py)?)?;
-                }
-                Ok(Some(dict.into_any().unbind()))
-            }
+        let Some(index) = self.inner.tile_index() else {
+            return Ok(None);
+        };
+        let dict = PyDict::new(py);
+        for ((row, col), range_list) in index.legacy_byte_ranges() {
+            dict.set_item((row, col), range_list.into_pyobject(py)?)?;
         }
+        Ok(Some(dict.into_any().unbind()))
     }
 
     /// Return opaque codec configuration for independent tile decoding.
@@ -329,129 +420,13 @@ impl PyImageAssetProvider {
     /// :returns: Codec parameters, or ``None``.
     /// :rtype: dict[str, bytes] | None
     fn codec_configuration<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyAny>>> {
-        match self.inner.codec_configuration() {
-            None => Ok(None),
-            Some(config) => {
-                let dict = PyDict::new(py);
-                for (key, value) in config {
-                    dict.set_item(key, PyBytes::new(py, &value))?;
-                }
-                Ok(Some(dict.into_any().unbind()))
-            }
+        let Some(config) = self.inner.codec_config().and_then(|c| c.legacy_map()) else {
+            return Ok(None);
+        };
+        let dict = PyDict::new(py);
+        for (key, value) in config {
+            dict.set_item(key, PyBytes::new(py, &value))?;
         }
-    }
-}
-
-/// Creates a numpy array from raw bytes with the appropriate dtype.
-///
-/// The shape is expected in CHW format: [bands, rows, cols].
-/// The returned numpy array will also be in CHW format.
-pub fn create_numpy_array(
-    py: Python<'_>,
-    data: &[u8],
-    shape: [u32; 3],
-    pixel_type: PixelType,
-) -> PyResult<Py<PyAny>> {
-    // Shape is [bands, rows, cols] (CHW format)
-    let bands = shape[0] as usize;
-    let rows = shape[1] as usize;
-    let cols = shape[2] as usize;
-
-    match pixel_type {
-        PixelType::UInt8 => {
-            let array = numpy::PyArray1::<u8>::from_slice(py, data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
-        PixelType::Int8 => {
-            let typed_data: Vec<i8> = data.iter().map(|&b| b as i8).collect();
-            let array = numpy::PyArray1::<i8>::from_slice(py, &typed_data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
-        PixelType::UInt16 => {
-            // All decoders produce native-endian bytes internally
-            let typed_data: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|chunk| u16::from_ne_bytes([chunk[0], chunk[1]]))
-                .collect();
-            let array = numpy::PyArray1::<u16>::from_slice(py, &typed_data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
-        PixelType::Int16 => {
-            let typed_data: Vec<i16> = data
-                .chunks_exact(2)
-                .map(|chunk| i16::from_ne_bytes([chunk[0], chunk[1]]))
-                .collect();
-            let array = numpy::PyArray1::<i16>::from_slice(py, &typed_data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
-        PixelType::UInt32 => {
-            let typed_data: Vec<u32> = data
-                .chunks_exact(4)
-                .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-            let array = numpy::PyArray1::<u32>::from_slice(py, &typed_data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
-        PixelType::Int32 => {
-            let typed_data: Vec<i32> = data
-                .chunks_exact(4)
-                .map(|chunk| i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-            let array = numpy::PyArray1::<i32>::from_slice(py, &typed_data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
-        PixelType::Float32 => {
-            let typed_data: Vec<f32> = data
-                .chunks_exact(4)
-                .map(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-            let array = numpy::PyArray1::<f32>::from_slice(py, &typed_data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
-        PixelType::Float64 => {
-            let typed_data: Vec<f64> = data
-                .chunks_exact(8)
-                .map(|chunk| {
-                    f64::from_ne_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ])
-                })
-                .collect();
-            let array = numpy::PyArray1::<f64>::from_slice(py, &typed_data);
-            let reshaped = array.reshape([bands, rows, cols])?;
-            reshaped
-                .into_pyobject(py)
-                .map(|a| a.into_any().unbind())
-                .map_err(|e| e.into())
-        }
+        Ok(Some(dict.into_any().unbind()))
     }
 }

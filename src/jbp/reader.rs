@@ -23,7 +23,8 @@ use crate::jbp::types::{
 };
 use crate::owned_buffer::OwnedBuffer;
 use crate::parser::{StructureAccessor, StructureDefinition, StructureRegistry};
-use crate::traits::{AssetProvider, DatasetReader, MetadataProvider};
+use crate::role::Role;
+use crate::traits::{AssetProvider, DatasetReaderImpl, MetadataProvider};
 use crate::types::AssetType;
 
 /// Reader for NITF/NSIF files implementing the DatasetReader trait.
@@ -520,7 +521,7 @@ impl JBPDatasetReader {
                     key,
                     format!("Image Segment {}", index),
                     format!("NITF image segment at index {}", index),
-                    vec!["data".to_string()],
+                    vec![crate::Role::DATA],
                     *location,
                     self.source_data.clone(),
                     metadata,
@@ -575,7 +576,7 @@ impl JBPDatasetReader {
                     key,
                     title,
                     format!("NITF text segment at index {}", index),
-                    vec!["metadata".to_string()],
+                    vec![crate::Role::METADATA],
                     *location,
                     self.source_data.clone(),
                     metadata,
@@ -633,7 +634,7 @@ impl JBPDatasetReader {
                         key,
                         title,
                         description,
-                        vec!["graphic".to_string()],
+                        vec![crate::Role::new("graphic")],
                         *location,
                         self.source_data.clone(),
                         metadata,
@@ -660,7 +661,7 @@ impl JBPDatasetReader {
                     key,
                     format!("DES Segment {}", index),
                     format!("NITF data extension segment at index {}", index),
-                    vec!["metadata".to_string()],
+                    vec![crate::Role::METADATA],
                     *location,
                     self.source_data.clone(),
                     metadata,
@@ -686,7 +687,7 @@ impl JBPDatasetReader {
                     key,
                     format!("RES Segment {}", index),
                     format!("NITF reserved extension segment at index {}", index),
-                    vec!["metadata".to_string()],
+                    vec![crate::Role::METADATA],
                     *location,
                     self.source_data.clone(),
                     metadata,
@@ -914,7 +915,7 @@ impl JBPDatasetReader {
     }
 }
 
-impl DatasetReader for JBPDatasetReader {
+impl DatasetReaderImpl for JBPDatasetReader {
     /// Returns an AssetProvider for the specified asset key.
     ///
     /// Segment subheaders are parsed on-demand and cached for subsequent access.
@@ -950,11 +951,7 @@ impl DatasetReader for JBPDatasetReader {
     }
 
     /// Returns a list of asset keys matching the filter criteria.
-    fn get_asset_keys(
-        &self,
-        asset_type: Option<AssetType>,
-        roles: Option<&[String]>,
-    ) -> Vec<String> {
+    fn get_asset_keys(&self, asset_type: Option<AssetType>, roles: Option<&[Role]>) -> Vec<String> {
         let mut keys = Vec::new();
 
         // Helper to check if segment type matches asset type filter
@@ -1993,7 +1990,7 @@ pub(in crate::jbp) mod tests {
 #[cfg(test)]
 mod remote_tests {
     use super::*;
-    use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+    use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
     use std::path::Path;
 
     const NC_UNIT_FILE: &str = "data/unit/nitf21-256x256-3band-8bit-nc.ntf";
@@ -2006,7 +2003,7 @@ mod remote_tests {
     fn remote_buffer(data: &[u8]) -> (OwnedBuffer, FetchLog) {
         let reader = FakeReader::new(data.to_vec());
         let log = reader.log_handle();
-        let fetcher = StreamFetcher::with_policy(
+        let fetcher = RangeFetcher::with_policy(
             Box::new(reader),
             Box::new(HeaderAwarePolicy::new(64 * 1024)),
         );
@@ -2064,13 +2061,16 @@ mod remote_tests {
             .expect("an image asset");
         let asset = reader.get_asset(&key).unwrap();
         let image = asset.as_image().expect("image variant");
-        let (remote_px, remote_shape) = image.get_block(0, 0, 0, None).expect("remote get_block");
+        let (remote_px, remote_shape) = image
+            .get_block(0, 0, 0, None)
+            .expect("remote get_block")
+            .into_test_parts();
 
         // Resident reference.
         let resident = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes.clone())).unwrap();
         let r_asset = resident.get_asset(&key).unwrap();
         let r_image = r_asset.as_image().unwrap();
-        let (res_px, res_shape) = r_image.get_block(0, 0, 0, None).unwrap();
+        let (res_px, res_shape) = r_image.get_block(0, 0, 0, None).unwrap().into_test_parts();
 
         assert_eq!(remote_shape, res_shape);
         assert_eq!(remote_px, res_px, "remote NC pixels differ from resident");

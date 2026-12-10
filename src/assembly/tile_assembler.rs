@@ -1,8 +1,16 @@
+use crate::assembly::pad_pixel_bytes;
 use crate::error::CodecError;
+use crate::tensor::{resolve_bands, DlTensor};
 use crate::traits::ImageAssetProvider;
+use crate::types::PixelType;
+use crate::window::Window;
 
 /// Assembles output tiles from a source provider with a potentially
 /// different block grid.
+///
+/// An output tile is a window over the source, so tiles are built by the same
+/// routine as [`ImageAssetProvider::read_window`] ([`assemble_window`]), at level 0
+/// with every band and a zero fill.
 pub struct TileAssembler<'a> {
     source: &'a dyn ImageAssetProvider,
     output_tile_width: u32,
@@ -11,8 +19,7 @@ pub struct TileAssembler<'a> {
     source_tile_height: u32,
     image_width: u32,
     image_height: u32,
-    num_bands: u32,
-    bytes_per_pixel: usize,
+    pixel_type: PixelType,
 }
 
 impl<'a> TileAssembler<'a> {
@@ -31,8 +38,7 @@ impl<'a> TileAssembler<'a> {
             source_tile_height: source.num_pixels_per_block_vertical(),
             image_width: source.num_columns(),
             image_height: source.num_rows(),
-            num_bands: source.num_bands(),
-            bytes_per_pixel: source.num_bits_per_pixel().div_ceil(8) as usize,
+            pixel_type: source.pixel_value_type(),
         }
     }
 
@@ -57,12 +63,15 @@ impl<'a> TileAssembler<'a> {
         start_x < self.image_width && start_y < self.image_height
     }
 
-    /// Assemble one output tile. Returns (data, [bands, rows, cols]).
+    /// Assemble one output tile as a `[bands, rows, cols]` tensor.
+    ///
+    /// Every overlapping source block is read (no `has_block` check); pixels no
+    /// source block covers are zero.
     pub fn get_output_tile(
         &self,
         output_row: u32,
         output_col: u32,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         let (grid_rows, grid_cols) = self.output_grid_size();
         if output_row >= grid_rows || output_col >= grid_cols {
             return Err(CodecError::InvalidBlockCoordinates(
@@ -72,108 +81,21 @@ impl<'a> TileAssembler<'a> {
 
         // Fast path: grids match, just delegate
         if self.grids_match() {
-            return self.source.get_block(output_row, output_col, 0, None);
+            return self
+                .source
+                .get_block(output_row, output_col, 0, None)
+                .map_err(Into::into);
         }
 
-        // Compute pixel region for this output tile
+        // The output tile's pixel region, clipped to the image.
         let start_x = output_col * self.output_tile_width;
         let start_y = output_row * self.output_tile_height;
         let end_x = (start_x + self.output_tile_width).min(self.image_width);
         let end_y = (start_y + self.output_tile_height).min(self.image_height);
-        let tile_width = end_x - start_x;
-        let tile_height = end_y - start_y;
+        let window = Window::new(start_x, start_y, end_x - start_x, end_y - start_y);
 
-        // Determine which source blocks overlap
-        let src_start_col = start_x / self.source_tile_width;
-        let src_end_col = (end_x.saturating_sub(1)) / self.source_tile_width + 1;
-        let src_start_row = start_y / self.source_tile_height;
-        let src_end_row = (end_y.saturating_sub(1)) / self.source_tile_height + 1;
-
-        // Allocate output buffer (BSQ format)
-        let tile_pixels = (tile_width as usize) * (tile_height as usize);
-        let mut output = vec![0u8; tile_pixels * (self.num_bands as usize) * self.bytes_per_pixel];
-
-        // Read source tiles and copy relevant pixels
-        for src_row in src_start_row..src_end_row {
-            for src_col in src_start_col..src_end_col {
-                let (src_data, src_shape) = self.source.get_block(src_row, src_col, 0, None)?;
-
-                self.copy_tile_region(
-                    &src_data,
-                    src_shape,
-                    src_row,
-                    src_col,
-                    &mut output,
-                    start_x,
-                    start_y,
-                    tile_width,
-                    tile_height,
-                );
-            }
-        }
-
-        Ok((output, [self.num_bands, tile_height, tile_width]))
-    }
-
-    fn copy_tile_region(
-        &self,
-        src_data: &[u8],
-        src_shape: [u32; 3],
-        src_row: u32,
-        src_col: u32,
-        output: &mut [u8],
-        out_start_x: u32,
-        out_start_y: u32,
-        out_width: u32,
-        out_height: u32,
-    ) {
-        let src_rows = src_shape[1];
-        let src_cols = src_shape[2];
-
-        let src_start_x = src_col * self.source_tile_width;
-        let src_start_y = src_row * self.source_tile_height;
-
-        let overlap_start_x = out_start_x.max(src_start_x);
-        let overlap_start_y = out_start_y.max(src_start_y);
-        let overlap_end_x = (out_start_x + out_width).min(src_start_x + src_cols);
-        let overlap_end_y = (out_start_y + out_height).min(src_start_y + src_rows);
-
-        if overlap_start_x >= overlap_end_x || overlap_start_y >= overlap_end_y {
-            return;
-        }
-
-        let overlap_width = overlap_end_x - overlap_start_x;
-
-        let src_offset_x = overlap_start_x - src_start_x;
-        let src_offset_y = overlap_start_y - src_start_y;
-        let out_offset_x = overlap_start_x - out_start_x;
-        let out_offset_y = overlap_start_y - out_start_y;
-
-        let bpp = self.bytes_per_pixel;
-        let src_pixels_per_band = (src_rows as usize) * (src_cols as usize);
-        let out_pixels_per_band = (out_height as usize) * (out_width as usize);
-
-        for band in 0..self.num_bands {
-            let src_band_offset = (band as usize) * src_pixels_per_band * bpp;
-            let out_band_offset = (band as usize) * out_pixels_per_band * bpp;
-
-            for row in 0..(overlap_end_y - overlap_start_y) {
-                let src_row_idx = (src_offset_y + row) as usize;
-                let out_row_idx = (out_offset_y + row) as usize;
-
-                let src_row_offset = src_band_offset
-                    + src_row_idx * (src_cols as usize) * bpp
-                    + (src_offset_x as usize) * bpp;
-                let out_row_offset = out_band_offset
-                    + out_row_idx * (out_width as usize) * bpp
-                    + (out_offset_x as usize) * bpp;
-
-                let copy_bytes = (overlap_width as usize) * bpp;
-
-                output[out_row_offset..out_row_offset + copy_bytes]
-                    .copy_from_slice(&src_data[src_row_offset..src_row_offset + copy_bytes]);
-            }
-        }
+        let zero = vec![0u8; self.pixel_type.bytes_per_pixel()];
+        assemble_window(self.source, window, 0, None, &zero, false)
     }
 }
 
@@ -181,17 +103,222 @@ impl<'a> TileAssembler<'a> {
 /// contiguous BSQ buffer. Convenience wrapper over TileAssembler.
 pub(crate) fn reassemble_full_image(
     source: &dyn ImageAssetProvider,
-) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+) -> Result<DlTensor, CodecError> {
     let w = source.num_columns();
     let h = source.num_rows();
     let assembler = TileAssembler::new(source, w, h);
     assembler.get_output_tile(0, 0)
 }
 
+/// The default [`ImageAssetProvider::read_window`]: assembles the window from
+/// `has_block` / `get_block`, filling pixels outside the image and in missing blocks.
+pub(crate) fn read_window_default<P: ImageAssetProvider + ?Sized>(
+    source: &P,
+    window: Window,
+    resolution_level: u32,
+    bands: Option<&[u32]>,
+    fill: Option<f64>,
+) -> Result<DlTensor, CodecError> {
+    let available = source.num_resolution_levels();
+    if resolution_level >= available {
+        return Err(CodecError::InvalidResolutionLevelRange {
+            requested: resolution_level,
+            available,
+            max_valid: available.saturating_sub(1),
+        });
+    }
+    let fill = fill.unwrap_or_else(|| source.pad_pixel_value());
+    let fill = pad_pixel_bytes(fill, source.pixel_value_type());
+    assemble_window(source, window, resolution_level, bands, &fill, true)
+}
+
+/// A provider's pixel and block geometry at one resolution level.
+///
+/// Reduced levels halve each dimension per level, rounding up. That matches JPEG
+/// 2000's reduced-resolution tile geometry exactly for power-of-two tile sizes with
+/// zero image and tile origins; other tilings make interior tiles alternate in size
+/// at deeper levels, which this does not model. A block size of 0 means the whole
+/// image is one block. The block grid is the provider's
+/// `block_grid_size()`, the same at every level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LevelGeometry {
+    pub width: u64,
+    pub height: u64,
+    pub block_width: u64,
+    pub block_height: u64,
+    pub grid_rows: u32,
+    pub grid_cols: u32,
+}
+
+impl LevelGeometry {
+    pub(crate) fn of<P: ImageAssetProvider + ?Sized>(source: &P, level: u32) -> Self {
+        let reduce = |d: u32| -> u64 {
+            let d = u64::from(d);
+            if level >= 32 {
+                d.min(1)
+            } else {
+                d.div_ceil(1u64 << level)
+            }
+        };
+        let (width, height) = (source.num_columns(), source.num_rows());
+        let bw = match source.num_pixels_per_block_horizontal() {
+            0 => width,
+            bw => bw,
+        };
+        let bh = match source.num_pixels_per_block_vertical() {
+            0 => height,
+            bh => bh,
+        };
+        let (grid_rows, grid_cols) = source.block_grid_size();
+        Self {
+            width: reduce(width),
+            height: reduce(height),
+            block_width: reduce(bw).max(1),
+            block_height: reduce(bh).max(1),
+            grid_rows,
+            grid_cols,
+        }
+    }
+}
+
+/// Assembles `window` (pixels at `level`) from the source's blocks into a new
+/// `[bands, height, width]` tensor that starts out filled with `fill` (one pixel's
+/// native-endian bytes).
+///
+/// Only blocks overlapping both the window and the image are read; with
+/// `skip_missing`, blocks whose `has_block` is false are left as fill. Each block's
+/// pixels are placed at its nominal grid origin and clipped by the shape `get_block`
+/// returned, so a provider whose edge blocks are smaller than predicted never reads
+/// out of bounds.
+pub(crate) fn assemble_window<P: ImageAssetProvider + ?Sized>(
+    source: &P,
+    window: Window,
+    level: u32,
+    bands: Option<&[u32]>,
+    fill: &[u8],
+    skip_missing: bool,
+) -> Result<DlTensor, CodecError> {
+    if window.is_empty() {
+        return Err(CodecError::InvalidInput(format!(
+            "window {}x{} at ({}, {}) has a zero dimension",
+            window.width, window.height, window.x, window.y
+        )));
+    }
+    let ty = source.pixel_value_type();
+    let num_bands = resolve_bands(bands, source.num_bands())?.len() as u32;
+    let mut out = DlTensor::filled_block([num_bands, window.height, window.width], ty, fill)?;
+
+    let g = LevelGeometry::of(source, level);
+    let dst_rect = Rect::from(window);
+    let x_end = dst_rect.x_end().min(g.width);
+    let y_end = dst_rect.y_end().min(g.height);
+    if dst_rect.x >= x_end || dst_rect.y >= y_end {
+        return Ok(out); // entirely outside the image
+    }
+    let col_start = (dst_rect.x / g.block_width) as u32;
+    let col_end = (((x_end - 1) / g.block_width) as u32 + 1).min(g.grid_cols);
+    let row_start = (dst_rect.y / g.block_height) as u32;
+    let row_end = (((y_end - 1) / g.block_height) as u32 + 1).min(g.grid_rows);
+
+    let bpp = ty.bytes_per_pixel();
+    let dst = out.as_mut_bytes()?;
+    for block_row in row_start..row_end {
+        for block_col in col_start..col_end {
+            if skip_missing && !source.has_block(block_row, block_col, level)? {
+                continue;
+            }
+            let block = source.get_block(block_row, block_col, level, bands)?;
+            let [b, rows, cols] = block.shape();
+            if b != num_bands as usize || block.pixel_type() != Some(ty) {
+                return Err(CodecError::Decode(format!(
+                    "block ({block_row}, {block_col}) at level {level} is {b} bands of {:?}, \
+                     expected {num_bands} bands of {ty:?}",
+                    block.pixel_type()
+                )));
+            }
+            let src_rect = Rect {
+                x: u64::from(block_col) * g.block_width,
+                y: u64::from(block_row) * g.block_height,
+                width: cols as u64,
+                height: rows as u64,
+            };
+            copy_overlap(dst, dst_rect, block.as_bytes()?, src_rect, b, bpp);
+        }
+    }
+    Ok(out)
+}
+
+/// A pixel rectangle in one level's coordinates, wide enough that `x + width`
+/// cannot overflow.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rect {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+impl Rect {
+    fn x_end(&self) -> u64 {
+        self.x + self.width
+    }
+    fn y_end(&self) -> u64 {
+        self.y + self.height
+    }
+}
+
+impl From<Window> for Rect {
+    fn from(w: Window) -> Self {
+        Self {
+            x: u64::from(w.x),
+            y: u64::from(w.y),
+            width: u64::from(w.width),
+            height: u64::from(w.height),
+        }
+    }
+}
+
+/// Copies the intersection of two compact BSQ rasters (`[bands, height, width]`,
+/// `bpp` bytes per pixel) placed at `dst_rect` / `src_rect` in a shared pixel
+/// space, from `src` into `dst`, band by band and row by row. No-op if they do not
+/// overlap. The one copy routine behind windowed reads and output-tile assembly.
+pub(crate) fn copy_overlap(
+    dst: &mut [u8],
+    dst_rect: Rect,
+    src: &[u8],
+    src_rect: Rect,
+    bands: usize,
+    bpp: usize,
+) {
+    let x0 = dst_rect.x.max(src_rect.x);
+    let y0 = dst_rect.y.max(src_rect.y);
+    let x1 = dst_rect.x_end().min(src_rect.x_end());
+    let y1 = dst_rect.y_end().min(src_rect.y_end());
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let row_bytes = (x1 - x0) as usize * bpp;
+    let dst_stride = dst_rect.width as usize * bpp;
+    let src_stride = src_rect.width as usize * bpp;
+    let dst_band = dst_stride * dst_rect.height as usize;
+    let src_band = src_stride * src_rect.height as usize;
+    let dst_x = (x0 - dst_rect.x) as usize * bpp;
+    let src_x = (x0 - src_rect.x) as usize * bpp;
+    for band in 0..bands {
+        for y in y0..y1 {
+            let d = band * dst_band + (y - dst_rect.y) as usize * dst_stride + dst_x;
+            let s = band * src_band + (y - src_rect.y) as usize * src_stride + src_x;
+            dst[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::CodecError;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
     use crate::traits::asset::AssetMetadata;
     use crate::traits::metadata::MetadataProvider;
     use crate::types::PixelType;
@@ -254,14 +381,14 @@ mod tests {
         fn media_type(&self) -> &str {
             "application/octet-stream"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             Arc::new(EmptyMetadataProvider)
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(vec![])
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(bytes::Bytes::new())
         }
     }
 
@@ -271,7 +398,7 @@ mod tests {
             block_row: u32,
             block_col: u32,
             _resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             let (grid_rows, grid_cols) = self.block_grid_size();
             Ok(block_row < grid_rows && block_col < grid_cols)
         }
@@ -282,10 +409,10 @@ mod tests {
             block_col: u32,
             _resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+        ) -> crate::Result<DlTensor> {
             let (grid_rows, grid_cols) = self.block_grid_size();
             if block_row >= grid_rows || block_col >= grid_cols {
-                return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
+                return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0).into());
             }
 
             let start_x = block_col * self.block_width;
@@ -314,7 +441,8 @@ mod tests {
                 }
             }
 
-            Ok((data, [self.num_bands, h, w]))
+            DlTensor::block_from_bytes([self.num_bands, h, w], self.pixel_value_type(), &data)
+                .map_err(Into::into)
         }
 
         fn num_resolution_levels(&self) -> u32 {
@@ -397,8 +525,9 @@ mod tests {
         let provider = MockProvider::new(64, 64, 32, 32);
         let assembler = TileAssembler::new(&provider, 32, 32);
 
-        let (data, shape) = assembler.get_output_tile(0, 0).unwrap();
-        let (expected, expected_shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = assembler.get_output_tile(0, 0).unwrap().into_test_parts();
+        let (expected, expected_shape) =
+            provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, expected_shape);
         assert_eq!(data, expected);
     }
@@ -411,8 +540,14 @@ mod tests {
 
         for row in 0..rows {
             for col in 0..cols {
-                let (data, shape) = assembler.get_output_tile(row, col).unwrap();
-                let (expected, expected_shape) = provider.get_block(row, col, 0, None).unwrap();
+                let (data, shape) = assembler
+                    .get_output_tile(row, col)
+                    .unwrap()
+                    .into_test_parts();
+                let (expected, expected_shape) = provider
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, expected_shape);
                 assert_eq!(data, expected);
             }
@@ -437,7 +572,10 @@ mod tests {
         // Check each output tile
         for out_row in 0..2u32 {
             for out_col in 0..2u32 {
-                let (data, shape) = assembler.get_output_tile(out_row, out_col).unwrap();
+                let (data, shape) = assembler
+                    .get_output_tile(out_row, out_col)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 8, 8]);
 
                 // Verify pixel values against reference
@@ -471,7 +609,10 @@ mod tests {
 
         for out_row in 0..4u32 {
             for out_col in 0..4u32 {
-                let (data, shape) = assembler.get_output_tile(out_row, out_col).unwrap();
+                let (data, shape) = assembler
+                    .get_output_tile(out_row, out_col)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 4, 4]);
 
                 for row in 0..4usize {
@@ -500,7 +641,10 @@ mod tests {
 
         for out_row in 0..2u32 {
             for out_col in 0..3u32 {
-                let (data, shape) = assembler.get_output_tile(out_row, out_col).unwrap();
+                let (data, shape) = assembler
+                    .get_output_tile(out_row, out_col)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 4, 4]);
 
                 for row in 0..4usize {
@@ -528,7 +672,7 @@ mod tests {
 
         assert_eq!(assembler.output_grid_size(), (2, 3));
 
-        let (data, shape) = assembler.get_output_tile(0, 2).unwrap();
+        let (data, shape) = assembler.get_output_tile(0, 2).unwrap().into_test_parts();
         assert_eq!(shape, [1, 4, 2]); // partial width
 
         let reference = build_reference_image(&provider);
@@ -551,7 +695,7 @@ mod tests {
 
         assert_eq!(assembler.output_grid_size(), (3, 2));
 
-        let (data, shape) = assembler.get_output_tile(2, 0).unwrap();
+        let (data, shape) = assembler.get_output_tile(2, 0).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 4]); // partial height
 
         let reference = build_reference_image(&provider);
@@ -574,7 +718,7 @@ mod tests {
 
         assert_eq!(assembler.output_grid_size(), (3, 3));
 
-        let (data, shape) = assembler.get_output_tile(2, 2).unwrap();
+        let (data, shape) = assembler.get_output_tile(2, 2).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 2]);
 
         let reference = build_reference_image(&provider);
@@ -600,7 +744,7 @@ mod tests {
 
         assert_eq!(assembler.output_grid_size(), (1, 1));
 
-        let (data, shape) = assembler.get_output_tile(0, 0).unwrap();
+        let (data, shape) = assembler.get_output_tile(0, 0).unwrap().into_test_parts();
         assert_eq!(shape, [3, 8, 8]);
 
         let reference = build_reference_image(&provider);
@@ -612,7 +756,7 @@ mod tests {
         let provider = MockProvider::new(10, 10, 10, 10).with_bands(2);
         let assembler = TileAssembler::new(&provider, 4, 4);
 
-        let (data, shape) = assembler.get_output_tile(0, 0).unwrap();
+        let (data, shape) = assembler.get_output_tile(0, 0).unwrap().into_test_parts();
         assert_eq!(shape, [2, 4, 4]);
 
         let reference = build_reference_image(&provider);
@@ -640,7 +784,7 @@ mod tests {
         let provider = MockProvider::new(8, 8, 4, 4).with_bits_per_pixel(16);
         let assembler = TileAssembler::new(&provider, 8, 8);
 
-        let (data, shape) = assembler.get_output_tile(0, 0).unwrap();
+        let (data, shape) = assembler.get_output_tile(0, 0).unwrap().into_test_parts();
         assert_eq!(shape, [1, 8, 8]);
         assert_eq!(data.len(), 8 * 8 * 2); // 16 bits = 2 bytes per pixel
     }
@@ -712,29 +856,23 @@ mod tests {
         fn media_type(&self) -> &str {
             "application/octet-stream"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             Arc::new(EmptyMetadataProvider)
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(vec![])
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(bytes::Bytes::new())
         }
     }
 
     impl ImageAssetProvider for ErrorProvider {
-        fn has_block(&self, _: u32, _: u32, _: u32) -> Result<bool, CodecError> {
+        fn has_block(&self, _: u32, _: u32, _: u32) -> crate::Result<bool> {
             Ok(true)
         }
-        fn get_block(
-            &self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
-            Err(CodecError::Decode("mock error".to_string()))
+        fn get_block(&self, _: u32, _: u32, _: u32, _: Option<&[u32]>) -> crate::Result<DlTensor> {
+            Err(CodecError::Decode("mock error".to_string()).into())
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -789,17 +927,17 @@ mod tests {
     #[test]
     fn reassemble_full_image_single_block() {
         let provider = MockProvider::new(8, 8, 8, 8);
-        let (data, shape) = reassemble_full_image(&provider).unwrap();
+        let (data, shape) = reassemble_full_image(&provider).unwrap().into_test_parts();
         assert_eq!(shape, [1, 8, 8]);
 
-        let (expected, _) = provider.get_block(0, 0, 0, None).unwrap();
+        let (expected, _) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(data, expected);
     }
 
     #[test]
     fn reassemble_full_image_multi_block() {
         let provider = MockProvider::new(16, 16, 4, 4);
-        let (data, shape) = reassemble_full_image(&provider).unwrap();
+        let (data, shape) = reassemble_full_image(&provider).unwrap().into_test_parts();
         assert_eq!(shape, [1, 16, 16]);
 
         let reference = build_reference_image(&provider);
@@ -809,7 +947,7 @@ mod tests {
     #[test]
     fn reassemble_full_image_multi_band() {
         let provider = MockProvider::new(8, 8, 4, 4).with_bands(3);
-        let (data, shape) = reassemble_full_image(&provider).unwrap();
+        let (data, shape) = reassemble_full_image(&provider).unwrap().into_test_parts();
         assert_eq!(shape, [3, 8, 8]);
 
         let reference = build_reference_image(&provider);
@@ -819,7 +957,7 @@ mod tests {
     #[test]
     fn reassemble_full_image_non_divisible() {
         let provider = MockProvider::new(10, 10, 4, 4);
-        let (data, shape) = reassemble_full_image(&provider).unwrap();
+        let (data, shape) = reassemble_full_image(&provider).unwrap().into_test_parts();
         assert_eq!(shape, [1, 10, 10]);
 
         let reference = build_reference_image(&provider);
@@ -848,7 +986,10 @@ mod tests {
 
         for out_row in 0..2u32 {
             for out_col in 0..2u32 {
-                let (data, shape) = assembler.get_output_tile(out_row, out_col).unwrap();
+                let (data, shape) = assembler
+                    .get_output_tile(out_row, out_col)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 4, 4]);
 
                 for row in 0..4usize {

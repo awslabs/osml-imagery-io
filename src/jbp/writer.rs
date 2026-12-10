@@ -42,7 +42,8 @@ use crate::jbp::tre::{
 use crate::jbp::tre_fields::serialize_tre_groups_to_envelopes;
 use crate::jbp::types::{NitfFormat, SegmentType};
 use crate::parser::StructureRegistry;
-use crate::traits::{AssetProvider, DatasetWriter, ImageAssetProvider, MetadataProvider};
+use crate::role::Role;
+use crate::traits::{AssetProvider, DatasetWriterImpl, ImageAssetProvider, MetadataProvider};
 // Used only by the test submodules (imported via `use super::*`).
 #[cfg(test)]
 use crate::traits::AssetMetadata;
@@ -409,7 +410,7 @@ struct QueuedAsset {
     /// Captured from `AssetMetadata`; no corresponding NITF subheader field, so
     /// not written to output.
     #[allow(dead_code)]
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Segment type derived from asset type
     segment_type: SegmentType,
 }
@@ -1458,6 +1459,8 @@ impl JBPDatasetWriter {
             PixelType::UInt8 | PixelType::UInt16 | PixelType::UInt32 => "INT".to_string(),
             PixelType::Int8 | PixelType::Int16 | PixelType::Int32 => "SI".to_string(),
             PixelType::Float32 | PixelType::Float64 => "R".to_string(),
+            // JBP Table 5.13-1: PVTYPE = C, complex (NBPP = 64: two 32-bit floats).
+            PixelType::Complex64 => "C".to_string(),
         }
     }
 
@@ -1503,6 +1506,11 @@ impl JBPDatasetWriter {
 
         // Determine if pixel values are signed
         let is_signed = props.pvtype == "SI";
+
+        // Complex (PVTYPE=C) pixels are two big-endian f32s, real then imaginary
+        // (MIL-STD-2500C Table A-3, PVTYPE), so they byte-swap in 4-byte units
+        // rather than as one 8-byte value.
+        let is_complex = provider.pixel_value_type() == crate::types::PixelType::Complex64;
 
         // For masked compressed images (M8, MD, M3), we don't need the initial multi-tile encoder
         // because we create per-block single-tile encoders later. Skip creating it
@@ -1587,13 +1595,15 @@ impl JBPDatasetWriter {
                             mask.block_offsets[block_index] = encoded_data.len() as u32;
 
                             // Get the tile data
-                            let (tile_data, shape) =
-                                assembler.get_output_tile(block_row, block_col)?;
+                            let tile = assembler.get_output_tile(block_row, block_col)?;
+                            let tile_data = tile.as_bytes()?;
+                            let shape = tile.block_shape();
 
                             // NITF mandates big-endian for uncompressed multi-byte pixel data
                             // (JBP Section 4.6.2, requirement JBP-2021.2-013). Convert from
                             // native-endian (internal contract) to big-endian before writing.
-                            let be_data = swap_ne_to_be(&tile_data, bpp);
+                            let swap_width = if is_complex { bpp / 2 } else { bpp };
+                            let be_data = swap_ne_to_be(tile_data, swap_width);
 
                             // Convert from BSQ to target IMODE and append
                             let converted = crate::jbp::image::interleave::from_band_sequential(
@@ -1639,8 +1649,9 @@ impl JBPDatasetWriter {
                             mask.block_offsets[block_index] = encoded_data.len() as u32;
 
                             // Get the tile data
-                            let (tile_data, shape) =
-                                assembler.get_output_tile(block_row, block_col)?;
+                            let tile = assembler.get_output_tile(block_row, block_col)?;
+                            let tile_data = tile.as_bytes()?;
+                            let shape = tile.block_shape();
 
                             // Create a single-block JPEG encoder for this block
                             let block_height = shape[1];
@@ -1669,7 +1680,7 @@ impl JBPDatasetWriter {
                             #[cfg(feature = "libjpeg-turbo")]
                             {
                                 // Encode the single block (tile 0,0 in this single-tile image)
-                                block_encoder.encode_block(0, 0, &tile_data, shape)?;
+                                block_encoder.encode_block(0, 0, tile_data, shape)?;
 
                                 // Finalize to get the JPEG stream for this block
                                 let block_jpeg = block_encoder.finalize()?;
@@ -1714,8 +1725,9 @@ impl JBPDatasetWriter {
                             mask.block_offsets[block_index] = encoded_data.len() as u32;
 
                             // Get the tile data
-                            let (tile_data, shape) =
-                                assembler.get_output_tile(block_row, block_col)?;
+                            let tile = assembler.get_output_tile(block_row, block_col)?;
+                            let tile_data = tile.as_bytes()?;
+                            let shape = tile.block_shape();
 
                             // Create a single-tile encoder for this block
                             // The tile dimensions are the actual block dimensions
@@ -1786,7 +1798,7 @@ impl JBPDatasetWriter {
                             )?;
 
                             // Encode the single block (tile 0,0 in this single-tile image)
-                            block_encoder.encode_block(0, 0, &tile_data, shape)?;
+                            block_encoder.encode_block(0, 0, tile_data, shape)?;
 
                             // Finalize to get the codestream for this block
                             let block_codestream = block_encoder.finalize()?;
@@ -1814,8 +1826,18 @@ impl JBPDatasetWriter {
             let mut encoder = encoder.expect("encoder should be Some for non-masked images");
             for block_row in 0..grid_rows {
                 for block_col in 0..grid_cols {
-                    let (tile_data, shape) = assembler.get_output_tile(block_row, block_col)?;
-                    encoder.encode_block(block_row, block_col, &tile_data, shape)?;
+                    let tile = assembler.get_output_tile(block_row, block_col)?;
+                    let tile_data = tile.as_bytes()?;
+                    let shape = tile.block_shape();
+                    if is_complex {
+                        // Block encoders swap 8-byte pixels whole; pre-swapping each
+                        // pixel's f32 halves makes that two independent 4-byte swaps.
+                        let mut fixed = tile_data.to_vec();
+                        crate::jbp::image::decoder::swap_complex_halves(&mut fixed);
+                        encoder.encode_block(block_row, block_col, &fixed, shape)?;
+                    } else {
+                        encoder.encode_block(block_row, block_col, tile_data, shape)?;
+                    }
                 }
             }
 
@@ -2551,7 +2573,7 @@ impl JBPDatasetWriter {
     }
 }
 
-impl DatasetWriter for JBPDatasetWriter {
+impl DatasetWriterImpl for JBPDatasetWriter {
     /// Adds an asset to the dataset.
     ///
     /// Assets are queued for writing when `close()` is called. The segment type
@@ -2572,7 +2594,7 @@ impl DatasetWriter for JBPDatasetWriter {
         provider: AssetProvider,
         title: &str,
         description: &str,
-        roles: &[String],
+        roles: &[Role],
     ) -> Result<(), CodecError> {
         if self.closed {
             return Err(CodecError::Encode("Writer has been closed".to_string()));
@@ -2648,7 +2670,7 @@ impl DatasetWriter for JBPDatasetWriter {
                 Self::encode_image_with_block_encoder(image_provider.as_ref(), &hints, &props)?
             } else {
                 // Non-image providers pass through raw data as-is
-                asset.provider.raw_asset()?
+                asset.provider.raw_asset()?.to_vec()
             };
 
             image_info.push((subheader.len(), data.len()));
@@ -2738,7 +2760,7 @@ impl DatasetWriter for JBPDatasetWriter {
 
             des_info.push((overflow_subheader.len(), overflow_des_data.len()));
             des_subheaders.push(overflow_subheader);
-            des_data.push(overflow_des_data);
+            des_data.push(overflow_des_data.into());
         }
 
         // Calculate segment counts (including overflow DES)
@@ -2844,6 +2866,8 @@ unsafe impl Sync for JBPDatasetWriter {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
     use std::collections::HashMap;
     use tempfile::tempdir;
 
@@ -2852,7 +2876,7 @@ mod tests {
         key: String,
         title: String,
         description: String,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         asset_type: AssetType,
         data: Vec<u8>,
     }
@@ -2863,7 +2887,7 @@ mod tests {
                 key: key.to_string(),
                 title: format!("Test {}", key),
                 description: format!("Test asset {}", key),
-                roles: vec!["data".to_string()],
+                roles: vec![crate::Role::DATA],
                 asset_type,
                 data,
             }
@@ -2892,12 +2916,12 @@ mod tests {
             }
         }
 
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &self.roles
         }
 
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(self.data.clone())
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(self.data.clone().into())
         }
 
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -2911,7 +2935,7 @@ mod tests {
             _block_row: u32,
             _block_col: u32,
             _resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
         fn get_block(
@@ -2920,9 +2944,10 @@ mod tests {
             _block_col: u32,
             _resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+        ) -> crate::Result<DlTensor> {
             let len = self.data.len() as u32;
-            Ok((self.data.clone(), [1, 1, len]))
+            DlTensor::block_from_bytes([1, 1, len], self.pixel_value_type(), &self.data.clone())
+                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -2996,11 +3021,11 @@ mod tests {
         fn media_type(&self) -> &str {
             "text/plain"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(self.data.clone())
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(self.data.clone().into())
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             Arc::new(TestMetadataProvider)
@@ -3008,7 +3033,7 @@ mod tests {
     }
 
     impl crate::traits::TextAssetProvider for TestTextAssetProvider {
-        fn text(&self) -> Result<String, CodecError> {
+        fn text(&self) -> crate::Result<String> {
             Ok(String::from_utf8_lossy(&self.data).to_string())
         }
         fn encoding(&self) -> &str {
@@ -3047,11 +3072,11 @@ mod tests {
         fn media_type(&self) -> &str {
             "image/cgm"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(self.data.clone())
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(self.data.clone().into())
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             Arc::new(TestMetadataProvider)
@@ -3088,11 +3113,11 @@ mod tests {
         fn media_type(&self) -> &str {
             "application/octet-stream"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(self.data.clone())
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(self.data.clone().into())
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             Arc::new(TestMetadataProvider)
@@ -3624,12 +3649,12 @@ mod tests {
             "image/nitf"
         }
 
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
 
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(vec![0u8; 100])
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(vec![0u8; 100].into())
         }
 
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -3643,7 +3668,7 @@ mod tests {
             _block_row: u32,
             _block_col: u32,
             _resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
         fn get_block(
@@ -3652,8 +3677,9 @@ mod tests {
             _block_col: u32,
             _resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
-            Ok((vec![0u8; 1], [1, 1, 1]))
+        ) -> crate::Result<DlTensor> {
+            DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
+                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -4069,7 +4095,7 @@ mod tests {
         use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
         use crate::types::AssetType;
 
         let dir = tempdir().unwrap();
@@ -4091,7 +4117,7 @@ mod tests {
         bsq_data.extend(std::iter::repeat_n(200u8, pixels_per_band));
 
         // Set the full image data
-        provider.set_full_image(&bsq_data).unwrap();
+        provider.set_full_image_bytes(&bsq_data).unwrap();
 
         // Write the NITF file
         let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
@@ -4127,7 +4153,10 @@ mod tests {
         assert_eq!(image_provider.num_bits_per_pixel(), 8);
 
         // Read back the pixel data (block 0,0) - get all bands
-        let (block_data, shape) = image_provider.get_block(0, 0, 0, None).unwrap();
+        let (block_data, shape) = image_provider
+            .get_block(0, 0, 0, None)
+            .unwrap()
+            .into_test_parts();
 
         // Verify shape - [bands, rows, cols] (CHW format)
         assert_eq!(shape, [3, 16, 16]);
@@ -4166,7 +4195,7 @@ mod tests {
         };
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
         use crate::types::AssetType;
 
         let dir = tempdir().unwrap();
@@ -4189,7 +4218,9 @@ mod tests {
 
         let provider =
             BufferedImageAssetProvider::new("test_image", config).with_metadata(Arc::new(metadata));
-        provider.set_full_image(&vec![128u8; 16 * 16]).unwrap();
+        provider
+            .set_full_image_bytes(&vec![128u8; 16 * 16])
+            .unwrap();
 
         let registry = Arc::new(StructureRegistry::new());
         let mut writer =
@@ -4230,7 +4261,7 @@ mod tests {
         };
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
         use crate::types::AssetType;
 
         let dir = tempdir().unwrap();
@@ -4251,7 +4282,9 @@ mod tests {
 
         let provider =
             BufferedImageAssetProvider::new("test_image", config).with_metadata(Arc::new(metadata));
-        provider.set_full_image(&vec![128u8; 16 * 16]).unwrap();
+        provider
+            .set_full_image_bytes(&vec![128u8; 16 * 16])
+            .unwrap();
 
         let registry = Arc::new(StructureRegistry::new());
         let mut writer =
@@ -4359,7 +4392,7 @@ mod tests {
             .with_bands(1)
             .with_block_size(8, 8);
         let provider = BufferedImageAssetProvider::new("test_image", config);
-        provider.set_full_image(&[7u8; 8 * 8]).unwrap();
+        provider.set_full_image_bytes(&[7u8; 8 * 8]).unwrap();
 
         let registry = Arc::new(StructureRegistry::new());
         let mut writer = JBPDatasetWriter::with_registry(path, format, registry).unwrap();
@@ -4572,7 +4605,7 @@ mod tests {
         use crate::buffered::BufferedMetadataProvider;
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
         use file_header_offsets as off;
 
         let dir = tempdir().unwrap();
@@ -4637,7 +4670,7 @@ mod tests {
         use crate::jbp::reader::tests::{create_minimal_nitf_header_with_tres, MinimalNitfTres};
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
         use file_header_offsets as off;
 
         // A synthetic source file with SYSIDA in UDHD and CSDIDA in XHD, built
@@ -4740,7 +4773,7 @@ mod tests {
         use crate::buffered::BufferedMetadataProvider;
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
         use file_header_offsets as off;
 
         // Sized so SECURA alone fits inline but SECURA + CSDIDA (81 bytes) does
@@ -4804,7 +4837,7 @@ mod tests {
         use crate::buffered::BufferedMetadataProvider;
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
         use file_header_offsets as off;
 
         // SECLEN's maximum per STDI-0002 Vol 1 App. AI; the resulting envelope is
@@ -4889,7 +4922,7 @@ mod tests {
     fn checked_in_fixture_exposes_file_header_tres() {
         use crate::jbp::reader::JBPDatasetReader;
         use crate::owned_buffer::OwnedBuffer;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         const FIXTURE: &str = "data/unit/nitf21-8x8-1band-8bit-file-get_all.ntf";
         let path = Path::new(FIXTURE);
@@ -4918,8 +4951,8 @@ mod tests {
 
         // Set only blocks (0,0) and (1,1) - diagonal pattern
         let block_data = vec![128u8; 16 * 16];
-        provider.set_block(0, 0, &block_data).unwrap();
-        provider.set_block(1, 1, &block_data).unwrap();
+        provider.set_block_bytes(0, 0, &block_data).unwrap();
+        provider.set_block_bytes(1, 1, &block_data).unwrap();
 
         let provided = JBPDatasetWriter::collect_provided_blocks(&provider).unwrap();
 
@@ -4944,10 +4977,10 @@ mod tests {
 
         // Set all 4 blocks
         let block_data = vec![128u8; 16 * 16];
-        provider.set_block(0, 0, &block_data).unwrap();
-        provider.set_block(0, 1, &block_data).unwrap();
-        provider.set_block(1, 0, &block_data).unwrap();
-        provider.set_block(1, 1, &block_data).unwrap();
+        provider.set_block_bytes(0, 0, &block_data).unwrap();
+        provider.set_block_bytes(0, 1, &block_data).unwrap();
+        provider.set_block_bytes(1, 0, &block_data).unwrap();
+        provider.set_block_bytes(1, 1, &block_data).unwrap();
 
         // Non-masked IC with all blocks should succeed
         let result = JBPDatasetWriter::validate_blocks_for_ic(&provider, "NC");
@@ -4969,8 +5002,8 @@ mod tests {
 
         // Set only 2 of 4 blocks
         let block_data = vec![128u8; 16 * 16];
-        provider.set_block(0, 0, &block_data).unwrap();
-        provider.set_block(1, 1, &block_data).unwrap();
+        provider.set_block_bytes(0, 0, &block_data).unwrap();
+        provider.set_block_bytes(1, 1, &block_data).unwrap();
 
         // Non-masked IC with missing blocks should fail
         let result = JBPDatasetWriter::validate_blocks_for_ic(&provider, "NC");
@@ -5004,8 +5037,8 @@ mod tests {
 
         // Set only 2 of 4 blocks
         let block_data = vec![128u8; 16 * 16];
-        provider.set_block(0, 0, &block_data).unwrap();
-        provider.set_block(1, 1, &block_data).unwrap();
+        provider.set_block_bytes(0, 0, &block_data).unwrap();
+        provider.set_block_bytes(1, 1, &block_data).unwrap();
 
         // Masked IC with sparse blocks should succeed
         let result = JBPDatasetWriter::validate_blocks_for_ic(&provider, "NM");
@@ -5026,7 +5059,7 @@ mod tests {
 
         // Set only 1 of 4 blocks
         let block_data = vec![128u8; 16 * 16];
-        provider.set_block(0, 0, &block_data).unwrap();
+        provider.set_block_bytes(0, 0, &block_data).unwrap();
 
         // All masked IC values should accept sparse data
         let masked_ics = [
@@ -5055,7 +5088,7 @@ mod tests {
 
         // Set only 1 of 4 blocks
         let block_data = vec![128u8; 16 * 16];
-        provider.set_block(0, 0, &block_data).unwrap();
+        provider.set_block_bytes(0, 0, &block_data).unwrap();
 
         // All non-masked IC values should reject sparse data
         let non_masked_ics = [
@@ -5170,6 +5203,8 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
     use proptest::prelude::*;
     use tempfile::tempdir;
 
@@ -5212,12 +5247,12 @@ mod property_tests {
             }
         }
 
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
 
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(self.data.clone())
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(self.data.clone().into())
         }
 
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -5231,7 +5266,7 @@ mod property_tests {
             _block_row: u32,
             _block_col: u32,
             _resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
         fn get_block(
@@ -5240,9 +5275,10 @@ mod property_tests {
             _block_col: u32,
             _resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+        ) -> crate::Result<DlTensor> {
             let len = self.data.len() as u32;
-            Ok((self.data.clone(), [1, 1, len]))
+            DlTensor::block_from_bytes([1, 1, len], self.pixel_value_type(), &self.data.clone())
+                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -5277,7 +5313,7 @@ mod property_tests {
     }
 
     impl crate::traits::TextAssetProvider for PropTestAssetProvider {
-        fn text(&self) -> Result<String, CodecError> {
+        fn text(&self) -> crate::Result<String> {
             Ok(String::from_utf8_lossy(&self.data).to_string())
         }
         fn encoding(&self) -> &str {
@@ -5337,6 +5373,8 @@ mod property_tests {
     /// **Validates: Requirements 8.1, 8.2, 8.3, 8.4**
     mod prop_10_asset_addition_type_mapping {
         use super::*;
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(100))]
@@ -5383,6 +5421,8 @@ mod property_tests {
     /// **Validates: Requirements 8.5**
     mod prop_11_duplicate_key_rejection {
         use super::*;
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(100))]
@@ -5452,6 +5492,8 @@ mod property_tests {
     /// **Validates: Requirements 8.6**
     mod prop_12_asset_order_preservation {
         use super::*;
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(100))]
@@ -5521,6 +5563,8 @@ mod property_tests {
     /// **Validates: Requirements 9.1, 9.2, 9.4**
     mod prop_13_file_header_length_consistency {
         use super::*;
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(100))]
@@ -5621,6 +5665,8 @@ mod property_tests {
     mod prop_2_unknown_tre_preservation {
         use super::*;
         use crate::jbp::tre::{write_tre_envelopes, TreEnvelope};
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         /// Strategy for generating valid CETAGs (6 alphanumeric characters)
         fn unknown_cetag_strategy() -> impl Strategy<Value = String> {
@@ -5703,6 +5749,8 @@ mod property_tests {
     mod prop_4_tre_field_value_round_trip {
         use super::*;
         use crate::jbp::tre::TreEnvelope;
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(100))]
@@ -5771,6 +5819,8 @@ mod property_tests {
 #[cfg(test)]
 mod bugfix_tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
     use proptest::prelude::*;
     use std::collections::HashMap;
 
@@ -5830,11 +5880,11 @@ mod bugfix_tests {
         fn media_type(&self) -> &str {
             "image/nitf"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(vec![0u8; 64])
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(vec![0u8; 64].into())
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             self.metadata.clone()
@@ -5847,7 +5897,7 @@ mod bugfix_tests {
             _block_row: u32,
             _block_col: u32,
             _resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
         fn get_block(
@@ -5856,8 +5906,9 @@ mod bugfix_tests {
             _block_col: u32,
             _resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
-            Ok((vec![0u8; 1], [1, 1, 1]))
+        ) -> crate::Result<DlTensor> {
+            DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
+                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -6134,6 +6185,8 @@ mod bugfix_tests {
 #[cfg(test)]
 mod metadata_writing_tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
     use std::collections::HashMap;
 
     // --- Shared test helpers ---
@@ -6198,11 +6251,11 @@ mod metadata_writing_tests {
         fn media_type(&self) -> &str {
             "application/octet-stream"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(self.data.clone())
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(self.data.clone().into())
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             self.metadata.clone()
@@ -6215,7 +6268,7 @@ mod metadata_writing_tests {
             _block_row: u32,
             _block_col: u32,
             _resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
         fn get_block(
@@ -6224,8 +6277,9 @@ mod metadata_writing_tests {
             _block_col: u32,
             _resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
-            Ok((vec![0u8; 1], [1, 1, 1]))
+        ) -> crate::Result<DlTensor> {
+            DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
+                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -6260,7 +6314,7 @@ mod metadata_writing_tests {
     }
 
     impl crate::traits::TextAssetProvider for MetaAssetProvider {
-        fn text(&self) -> Result<String, CodecError> {
+        fn text(&self) -> crate::Result<String> {
             Ok(String::from_utf8_lossy(&self.data).to_string())
         }
         fn encoding(&self) -> &str {

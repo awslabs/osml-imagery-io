@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::error::CodecError;
 use crate::png::metadata::PNGMetadataProvider;
+use crate::tensor::{select_bands, DlTensor};
 use crate::traits::asset::AssetMetadata;
 use crate::traits::image::ImageAssetProvider;
 use crate::traits::metadata::MetadataProvider;
@@ -38,7 +39,7 @@ pub struct PNGImageAssetProvider {
     /// Decoded pixels in BSQ format: all band-0 pixels, then band-1, etc.
     pixels: Vec<u8>,
     /// STAC-aligned roles (e.g., "data")
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Per-image metadata
     metadata: Arc<PNGMetadataProvider>,
 }
@@ -66,7 +67,7 @@ impl PNGImageAssetProvider {
         pixel_type: PixelType,
         bit_depth: u8,
         pixels: Vec<u8>,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         metadata: Arc<PNGMetadataProvider>,
     ) -> Self {
         Self {
@@ -85,14 +86,6 @@ impl PNGImageAssetProvider {
     /// Bytes per sample for the stored pixel type.
     fn bytes_per_sample(&self) -> usize {
         self.pixel_type.bytes_per_pixel()
-    }
-
-    /// Resolve the band selection: if None, return all bands [0..N).
-    fn resolve_bands(&self, bands: Option<&[u32]>) -> Vec<u32> {
-        match bands {
-            Some(b) => b.to_vec(),
-            None => (0..self.num_bands).collect(),
-        }
     }
 }
 
@@ -117,14 +110,15 @@ impl AssetMetadata for PNGImageAssetProvider {
         "image/png"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         Err(CodecError::Unsupported(
             "raw_asset() not supported for PNG; use get_block()".to_string(),
-        ))
+        )
+        .into())
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -142,7 +136,7 @@ impl ImageAssetProvider for PNGImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         Ok(resolution_level == 0 && block_row == 0 && block_col == 0)
     }
 
@@ -152,10 +146,10 @@ impl ImageAssetProvider for PNGImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         // Validate resolution level
         if resolution_level > 0 {
-            return Err(CodecError::InvalidResolutionLevel(resolution_level));
+            return Err(CodecError::InvalidResolutionLevel(resolution_level).into());
         }
 
         // Validate block coordinates
@@ -164,36 +158,17 @@ impl ImageAssetProvider for PNGImageAssetProvider {
                 block_row,
                 block_col,
                 resolution_level,
-            ));
+            )
+            .into());
         }
 
-        let requested_bands = self.resolve_bands(bands);
-        let num_out_bands = requested_bands.len() as u32;
-        let bps = self.bytes_per_sample();
-        let band_size = self.width as usize * self.height as usize * bps;
-
-        // If all bands requested in order, return the full buffer
-        if requested_bands.len() == self.num_bands as usize
-            && requested_bands
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| b == i as u32)
-        {
-            return Ok((
-                self.pixels.clone(),
-                [num_out_bands, self.height, self.width],
-            ));
-        }
-
-        // Band subsetting: extract only requested bands
-        let mut output = Vec::with_capacity(requested_bands.len() * band_size);
-        for &band in &requested_bands {
-            let start = band as usize * band_size;
-            let end = start + band_size;
-            output.extend_from_slice(&self.pixels[start..end]);
-        }
-
-        Ok((output, [num_out_bands, self.height, self.width]))
+        select_bands(
+            &self.pixels,
+            [self.num_bands, self.height, self.width],
+            self.pixel_type,
+            bands,
+        )
+        .map_err(Into::into)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -282,7 +257,7 @@ mod tests {
             PixelType::UInt8,
             8,
             pixels.clone(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
@@ -298,7 +273,7 @@ mod tests {
         assert_eq!(provider.num_pixels_per_block_vertical(), 2);
         assert_eq!(provider.media_type(), "image/png");
 
-        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 3]);
         assert_eq!(data, pixels);
     }
@@ -339,7 +314,7 @@ mod tests {
             PixelType::UInt16,
             16,
             pixels.clone(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
@@ -350,7 +325,7 @@ mod tests {
         assert_eq!(provider.num_bits_per_pixel(), 16);
         assert_eq!(provider.actual_bits_per_pixel(), 16);
 
-        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 2, 2]);
         assert_eq!(data.len(), num_bands as usize * 4 * bps);
         assert_eq!(data, pixels);
@@ -371,21 +346,30 @@ mod tests {
             PixelType::UInt8,
             8,
             vec![0; 4],
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
         // block_row=1 is out of bounds for a 1×1 grid
         let err = provider.get_block(1, 0, 0, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidBlockCoordinates(1, 0, 0)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidBlockCoordinates(1, 0, 0)
+        ));
 
         // block_col=1 is out of bounds
         let err = provider.get_block(0, 1, 0, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidBlockCoordinates(0, 1, 0)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidBlockCoordinates(0, 1, 0)
+        ));
 
         // Both out of bounds
         let err = provider.get_block(1, 1, 0, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidBlockCoordinates(1, 1, 0)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidBlockCoordinates(1, 1, 0)
+        ));
     }
 
     // =========================================================================
@@ -403,15 +387,21 @@ mod tests {
             PixelType::UInt8,
             8,
             vec![0; 4],
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
         let err = provider.get_block(0, 0, 1, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidResolutionLevel(1)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidResolutionLevel(1)
+        ));
 
         let err = provider.get_block(0, 0, 5, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidResolutionLevel(5)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidResolutionLevel(5)
+        ));
     }
 
     // =========================================================================
@@ -440,23 +430,32 @@ mod tests {
             PixelType::UInt8,
             8,
             pixels,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
         // Request only bands 0 and 2 (R and B)
-        let (data, shape) = provider.get_block(0, 0, 0, Some(&[0, 2])).unwrap();
+        let (data, shape) = provider
+            .get_block(0, 0, 0, Some(&[0, 2]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [2, 2, 2]);
         // Band 0: [1,2,3,4], Band 2: [9,10,11,12]
         assert_eq!(data, vec![1, 2, 3, 4, 9, 10, 11, 12]);
 
         // Request single band (band 3 = alpha)
-        let (data, shape) = provider.get_block(0, 0, 0, Some(&[3])).unwrap();
+        let (data, shape) = provider
+            .get_block(0, 0, 0, Some(&[3]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [1, 2, 2]);
         assert_eq!(data, vec![13, 14, 15, 16]);
 
         // Request bands in reverse order
-        let (data, shape) = provider.get_block(0, 0, 0, Some(&[2, 0])).unwrap();
+        let (data, shape) = provider
+            .get_block(0, 0, 0, Some(&[2, 0]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [2, 2, 2]);
         assert_eq!(data, vec![9, 10, 11, 12, 1, 2, 3, 4]);
     }
@@ -482,14 +481,14 @@ mod tests {
             PixelType::UInt8,
             8,
             indices.clone(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
         assert_eq!(provider.num_bands(), 1);
         assert_eq!(provider.pixel_value_type(), PixelType::UInt8);
 
-        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 3]);
         // Raw palette indices are returned, not expanded RGB
         assert_eq!(data, indices);
@@ -510,7 +509,7 @@ mod tests {
             PixelType::UInt8,
             8,
             vec![0; 4],
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
@@ -539,7 +538,7 @@ mod tests {
             PixelType::UInt8,
             4,
             pixels.clone(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
@@ -548,7 +547,7 @@ mod tests {
         assert_eq!(provider.num_bits_per_pixel(), 4);
         assert_eq!(provider.actual_bits_per_pixel(), 8); // stored as UInt8
 
-        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 1, 4]);
         assert_eq!(data, pixels);
     }
@@ -568,7 +567,7 @@ mod tests {
             PixelType::UInt8,
             8,
             vec![0; 12],
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
@@ -599,14 +598,14 @@ mod tests {
             PixelType::UInt8,
             8,
             pixels.clone(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         );
 
         assert_eq!(provider.num_bands(), 2);
         assert_eq!(provider.pixel_value_type(), PixelType::UInt8);
 
-        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [2, 2, 2]);
         assert_eq!(data, pixels);
     }

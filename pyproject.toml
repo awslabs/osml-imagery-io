@@ -27,7 +27,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "numpy>=1.20",
+    "numpy>=1.22",
 ]
 
 # Extras are user-facing features. Developer tooling lives in

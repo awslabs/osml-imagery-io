@@ -32,6 +32,7 @@ pub mod buffered_text;
 pub(crate) mod callback_provider;
 pub mod codecs;
 pub mod data;
+pub(crate) mod error;
 pub mod graphics;
 pub mod image;
 pub mod io;
@@ -39,6 +40,7 @@ pub mod metadata;
 pub mod parser;
 pub mod reader;
 pub(crate) mod stream;
+pub(crate) mod tensor;
 pub mod text;
 pub mod writer;
 
@@ -56,3 +58,28 @@ pub use parser::{PyStructureDefinition, PyStructureRegistry};
 pub use reader::PyDatasetReader;
 pub use text::PyTextAssetProvider;
 pub use writer::PyDatasetWriter;
+
+/// Test support shared by the binding test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use pyo3::prelude::*;
+    use pyo3::sync::PyOnceLock;
+
+    /// Import `fsspec` exactly once per test process before a test uses it.
+    ///
+    /// Tests run on parallel threads, and two threads importing `fsspec` for
+    /// the first time at once can trip CPython's import deadlock avoidance,
+    /// which hands one of them a partially initialized module
+    /// (`AttributeError: partially initialized module 'fsspec' has no
+    /// attribute 'utils'`). `PyOnceLock` runs the import on one thread while
+    /// the others wait with the GIL released.
+    pub(crate) fn import_fsspec(py: Python<'_>) {
+        static FSSPEC: PyOnceLock<()> = PyOnceLock::new();
+        FSSPEC.get_or_init(py, || {
+            py.import("fsspec").expect("fsspec is importable");
+            py.import("fsspec.spec").expect("fsspec.spec is importable");
+            py.import("fsspec.implementations.memory")
+                .expect("fsspec memory filesystem is importable");
+        });
+    }
+}

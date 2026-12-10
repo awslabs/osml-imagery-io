@@ -2,7 +2,7 @@
 //!
 //! This module defines the interface for text assets with encoding information.
 
-use crate::error::CodecError;
+use crate::error::Result;
 use crate::traits::asset::AssetMetadata;
 
 /// Trait for text content access.
@@ -19,8 +19,8 @@ pub trait TextAssetProvider: AssetMetadata {
     ///
     /// # Errors
     ///
-    /// Returns a `CodecError` if the text cannot be decoded.
-    fn text(&self) -> Result<String, CodecError>;
+    /// [`ErrorKind::InvalidData`](crate::ErrorKind::InvalidData) if the text cannot be decoded.
+    fn text(&self) -> Result<String>;
 
     /// Returns the character encoding (e.g., "UTF-8", "ASCII").
     fn encoding(&self) -> &str;

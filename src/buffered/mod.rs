@@ -13,6 +13,9 @@ mod image;
 mod metadata;
 mod text;
 
+#[cfg(test)]
+mod round_trip_tests;
+
 pub use data::BufferedDataAssetProvider;
 pub use image::{BufferedImageAssetProvider, MemoryImageConfig};
 pub use metadata::BufferedMetadataProvider;

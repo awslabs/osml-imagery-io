@@ -5,7 +5,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::codec::{CodecConfig, Params, TiffParams, TileIndex};
 use crate::error::CodecError;
+use crate::tensor::{resolve_bands, DlTensor};
 use crate::tiff::ffi::TiffHandle;
 use crate::tiff::metadata::TIFFMetadataProvider;
 use crate::tiff::tags;
@@ -89,7 +91,7 @@ pub struct TIFFImageAssetProvider {
     /// Shared libtiff handle (Arc for thread-safe sharing between providers)
     handle: Arc<Mutex<TiffHandle>>,
     /// STAC-aligned roles (e.g., "data", "overview")
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Per-IFD metadata
     metadata: Arc<TIFFMetadataProvider>,
 }
@@ -107,7 +109,7 @@ impl TIFFImageAssetProvider {
         ifd_index: u32,
         handle: Arc<Mutex<TiffHandle>>,
         metadata: Arc<TIFFMetadataProvider>,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
     ) -> Result<Self, CodecError> {
         let guard = handle.lock().map_err(|e| {
             CodecError::Decode(format!("Failed to acquire TIFF handle lock: {}", e))
@@ -201,15 +203,16 @@ impl AssetMetadata for TIFFImageAssetProvider {
         "image/tiff"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         // Not meaningful for TIFF — callers should use get_block()
         Err(CodecError::Unsupported(
             "raw_asset() not supported for TIFF; use get_block()".to_string(),
-        ))
+        )
+        .into())
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -227,7 +230,7 @@ impl ImageAssetProvider for TIFFImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         if resolution_level > 0 {
             return Ok(false);
         }
@@ -241,10 +244,10 @@ impl ImageAssetProvider for TIFFImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         // Validate resolution level
         if resolution_level > 0 {
-            return Err(CodecError::InvalidResolutionLevel(resolution_level));
+            return Err(CodecError::InvalidResolutionLevel(resolution_level).into());
         }
 
         // Validate block coordinates
@@ -254,13 +257,17 @@ impl ImageAssetProvider for TIFFImageAssetProvider {
                 block_row,
                 block_col,
                 resolution_level,
-            ));
+            )
+            .into());
         }
 
+        let requested_bands = resolve_bands(bands, self.bands)?;
         if self.is_tiled {
-            self.get_block_tiled(block_row, block_col, bands)
+            self.get_block_tiled(block_row, block_col, &requested_bands)
+                .map_err(Into::into)
         } else {
-            self.get_block_stripped(block_row, bands)
+            self.get_block_stripped(block_row, &requested_bands)
+                .map_err(Into::into)
         }
     }
 
@@ -304,7 +311,7 @@ impl ImageAssetProvider for TIFFImageAssetProvider {
         0.0
     }
 
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+    fn tile_index(&self) -> Option<TileIndex> {
         let guard = self.handle.lock().ok()?;
         guard.set_directory(self.ifd_index).ok()?;
 
@@ -333,175 +340,89 @@ impl ImageAssetProvider for TIFFImageAssetProvider {
             return None;
         }
 
-        // For contig planar config, tiles/strips are indexed linearly across the
-        // grid and one entry holds every band, so each spatial key gets exactly
-        // one range.
+        // Chunky: tiles/strips are indexed linearly across the grid and one entry
+        // holds every band, so each grid cell is one chunk with `band: None`.
         //
-        // For separate planar config the tag holds `SamplesPerPixel ×
-        // TilesPerImage` entries laid out band-major — "the offsets for the
-        // first component plane are stored first, followed by all the offsets
-        // for the second component plane, and so on" (TIFF 6.0, tags 324/325,
-        // p. 68) — so the source index for plane `band` of spatial tile
-        // `spatial_idx` is `band * tiles_per_band + spatial_idx`. All N plane
-        // ranges are pushed under the spatial key in band order; the consumer
-        // gives each plane its own chunk. Truncating to the first
-        // `tiles_per_band` here would discard planes 1..N, which are real data
-        // present in the file.
+        // Planar (PlanarConfiguration = 2): the tag holds `SamplesPerPixel ×
+        // TilesPerImage` entries laid out band-major — "the offsets for the first
+        // component plane are stored first, followed by all the offsets for the
+        // second component plane, and so on" (TIFF 6.0, tags 324/325, p. 68) — so
+        // plane `band` of cell `spatial_idx` is entry `band * tiles_per_band +
+        // spatial_idx`, and each is its own chunk with `band: Some(band)`.
         //
         // The same band-major layout governs STRIP_OFFSETS / STRIP_BYTE_COUNTS,
-        // and `block_grid_size()` reports `(strips, 1)` for a stripped IFD, so
-        // the arithmetic below covers both layouts unchanged.
+        // and `block_grid_size()` reports `(strips, 1)` for a stripped IFD, so the
+        // arithmetic covers both layouts.
         let (grid_rows, grid_cols) = self.block_grid_size();
         let tiles_per_band = (grid_rows * grid_cols) as usize;
         let is_planar = self.planar_config == tags::PLANAR_CONFIG_SEPARATE;
         let planes = if is_planar { self.bands as usize } else { 1 };
 
-        let mut ranges = std::collections::HashMap::with_capacity(tiles_per_band);
+        let mut index = TileIndex::new(is_planar);
         for spatial_idx in 0..tiles_per_band {
             let row = spatial_idx as u32 / grid_cols;
             let col = spatial_idx as u32 % grid_cols;
-            let mut plane_ranges = Vec::with_capacity(planes);
-            for band in 0..planes {
-                let idx = band * tiles_per_band + spatial_idx;
-                if idx >= offsets.len() {
-                    break;
-                }
-                // TIFF offsets are already file-relative (no translation needed)
-                plane_ranges.push((offsets[idx], counts[idx]));
-            }
-            // A short tag (fewer entries than the geometry implies) is a
-            // malformed IFD; drop the incomplete key rather than advertise a
-            // chunk whose planes cannot all be resolved.
-            if plane_ranges.len() != planes {
+            // A short tag (fewer entries than the geometry implies) is a malformed
+            // IFD; skip the cell rather than advertise a chunk whose planes cannot
+            // all be resolved.
+            if (planes - 1) * tiles_per_band + spatial_idx >= offsets.len() {
                 continue;
             }
-            ranges.insert((row, col), plane_ranges);
+            for band in 0..planes {
+                // TIFF offsets are already file-relative (no translation needed)
+                let idx = band * tiles_per_band + spatial_idx;
+                let band_key = is_planar.then_some(band as u32);
+                index.insert(row, col, band_key, &[(offsets[idx], counts[idx])]);
+            }
         }
-
-        if ranges.is_empty() {
-            return None;
-        }
-
-        Some(ranges)
+        index.non_empty()
     }
 
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
-        match self.compression {
-            // Compression=1 (None): the tile bytes already *are* pixel data, so
-            // a codec is needed only to reorder samples.
-            //
-            // Single-band tiles need no reordering — per TIFF 6.0 (tag 284,
-            // p. 38) PlanarConfiguration is irrelevant when SamplesPerPixel=1 —
-            // so they return None and Zarr reads the raw bytes directly, which
-            // keeps that read zero-copy.
-            //
-            // Multiband tiles do need the codec. A chunky tile is pixel-
-            // interleaved on disk ("the data is stored as RGBRGBRGB…", ibid.),
-            // so reshaping its bytes straight into (bands, h, w) scrambles the
-            // bands; a planar tile holds a single plane and its bands must be
-            // stacked. Both are the decoder's job, and it never runs unless a
-            // config is attached here.
-            tags::COMPRESSION_NONE if self.bands > 1 => {
-                // No predictor key: TIFF 6.0 Section 13 defines Predictor for
-                // LZW/Deflate only.
-                self.base_codec_config(false)
+    fn codec_config(&self) -> Option<CodecConfig> {
+        // TIFF 6.0 Section 13 defines Predictor for LZW and Deflate only; None and
+        // PackBits carry no Predictor key. Unknown compressions get no config.
+        let include_predictor = match self.compression {
+            tags::COMPRESSION_NONE | tags::COMPRESSION_PACKBITS => false,
+            tags::COMPRESSION_JPEG | tags::COMPRESSION_LZW | tags::COMPRESSION_DEFLATE | 32946 => {
+                true
             }
-            tags::COMPRESSION_NONE => None,
+            _ => return None,
+        };
 
-            // Compression=7 (JPEG): needs JPEGTables for decoding
-            tags::COMPRESSION_JPEG => {
-                // JPEGTables is required — if absent, tiles can't be decoded
-                let jpeg_tables = {
-                    let guard = self.handle.lock().ok()?;
-                    guard.set_directory(self.ifd_index).ok()?;
-                    guard.get_field_u8_array(tags::JPEG_TABLES).ok()?
-                };
-
-                let mut config = self.base_codec_config(true)?;
-                config.insert("jpeg_tables".to_string(), jpeg_tables);
-                Some(config)
-            }
-
-            // Compression=5 (LZW), 8 (Deflate), 32946 (Adobe Deflate): include predictor
-            tags::COMPRESSION_LZW | tags::COMPRESSION_DEFLATE | 32946 => {
-                self.base_codec_config(true)
-            }
-
-            // Compression=32773 (PackBits): no predictor or jpeg_tables
-            tags::COMPRESSION_PACKBITS => self.base_codec_config(false),
-
-            // Unknown compression types: return None
-            _ => None,
-        }
-    }
-}
-
-impl TIFFImageAssetProvider {
-    /// Build the parameter map every `TiffTileCodec` configuration shares.
-    ///
-    /// Reads `SampleFormat` (tag 339) and, when `include_predictor` is set,
-    /// `Predictor` (tag 317) from this IFD, and packs them with the cached
-    /// geometry and photometric tags as little-endian bytes — the wire format
-    /// the Python side decodes into a `TiffTileCodec`.
-    ///
-    /// `samples_per_pixel` is reported truthfully because the horizontal
-    /// predictor's stride for chunky data is `SamplesPerPixel` (TIFF 6.0
-    /// Section 13, p. 64); understating it would corrupt predictor-enabled
-    /// chunky tiles.
-    ///
-    /// Pass `include_predictor = false` for compressions that define no
-    /// predictor (None, PackBits). The JPEG arm appends `jpeg_tables` itself.
-    fn base_codec_config(
-        &self,
-        include_predictor: bool,
-    ) -> Option<std::collections::HashMap<String, Vec<u8>>> {
         let guard = self.handle.lock().ok()?;
         guard.set_directory(self.ifd_index).ok()?;
-
         let predictor = guard.get_field_u16(tags::PREDICTOR).unwrap_or(1);
         let sample_format = guard
             .get_field_u16(tags::SAMPLE_FORMAT)
             .unwrap_or(tags::SAMPLE_FORMAT_UINT);
-
+        // JPEG tiles are abbreviated streams: without JPEGTables they cannot be
+        // decoded on their own.
+        let jpeg_tables = if self.compression == tags::COMPRESSION_JPEG {
+            Some(guard.get_field_u8_array(tags::JPEG_TABLES).ok()?)
+        } else {
+            None
+        };
         drop(guard);
 
-        let mut config = std::collections::HashMap::new();
-        config.insert(
-            "compression".to_string(),
-            self.compression.to_le_bytes().to_vec(),
-        );
-        config.insert(
-            "bits_per_sample".to_string(),
-            (self.bits_per_sample as u16).to_le_bytes().to_vec(),
-        );
-        config.insert(
-            "samples_per_pixel".to_string(),
-            (self.bands as u16).to_le_bytes().to_vec(),
-        );
-        config.insert(
-            "photometric".to_string(),
-            self.photometric.to_le_bytes().to_vec(),
-        );
-        config.insert(
-            "planar_config".to_string(),
-            self.planar_config.to_le_bytes().to_vec(),
-        );
-        if include_predictor {
-            config.insert("predictor".to_string(), predictor.to_le_bytes().to_vec());
-        }
-        config.insert(
-            "tile_width".to_string(),
-            self.block_width.to_le_bytes().to_vec(),
-        );
-        config.insert(
-            "tile_height".to_string(),
-            self.block_height.to_le_bytes().to_vec(),
-        );
-        config.insert(
-            "sample_format".to_string(),
-            sample_format.to_le_bytes().to_vec(),
-        );
-        Some(config)
+        // `samples_per_pixel` is reported truthfully: the horizontal predictor's
+        // stride for chunky data is SamplesPerPixel (TIFF 6.0 Section 13, p. 64).
+        Some(CodecConfig::new(Params::Tiff(TiffParams {
+            compression: self.compression,
+            bits_per_sample: self.bits_per_sample as u16,
+            samples_per_pixel: self.bands as u16,
+            photometric: self.photometric,
+            planar_config: self.planar_config,
+            predictor: include_predictor.then_some(predictor),
+            tile_width: self.block_width,
+            tile_height: self.block_height,
+            sample_format,
+            jpeg_tables,
+            band_separated: self.planar_config == tags::PLANAR_CONFIG_SEPARATE,
+            short_final_rows: match self.height % self.block_height.max(1) {
+                rows if !self.is_tiled && rows != 0 => Some(rows),
+                _ => None,
+            },
+        })))
     }
 }
 
@@ -515,8 +436,8 @@ impl TIFFImageAssetProvider {
         &self,
         block_row: u32,
         block_col: u32,
-        bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+        requested_bands: &[u32],
+    ) -> Result<DlTensor, CodecError> {
         let bps = self.bytes_per_sample();
         let tiles_across = self.width.div_ceil(self.block_width);
 
@@ -542,10 +463,12 @@ impl TIFFImageAssetProvider {
             guard.set_field_u32(tags::TIFFTAG_JPEGCOLORMODE, tags::JPEGCOLORMODE_RGB)?;
         }
 
-        let requested_bands = self.resolve_bands(bands);
         let num_out_bands = requested_bands.len() as u32;
+        let mut tensor =
+            DlTensor::for_block([num_out_bands, actual_rows, actual_cols], self.pixel_type)?;
+        let out = tensor.as_mut_bytes()?;
 
-        let bsq_data = if self.planar_config == tags::PLANAR_CONFIG_CONTIG {
+        if self.planar_config == tags::PLANAR_CONFIG_CONTIG {
             // Chunky: one tile contains all bands interleaved
             let tile_index = block_row * tiles_across + block_col;
             let raw = guard.read_encoded_tile(tile_index)?;
@@ -556,26 +479,23 @@ impl TIFFImageAssetProvider {
             let raw =
                 self.maybe_unpack_subbyte(raw, self.block_width * self.bands, self.block_height);
 
-            deinterleave_chunky_to_bsq(
+            deinterleave_chunky_into(
                 &raw,
+                out,
                 self.block_width,
-                self.block_height,
                 actual_cols,
                 actual_rows,
                 self.bands,
                 bps,
-                &requested_bands,
-            )
+                requested_bands,
+            );
         } else {
             // Planar: separate tile per band
             let tiles_per_band = tiles_across * self.height.div_ceil(self.block_height);
             let base_tile = block_row * tiles_across + block_col;
+            let band_bytes = actual_rows as usize * actual_cols as usize * bps;
 
-            let mut bsq = Vec::with_capacity(
-                num_out_bands as usize * actual_rows as usize * actual_cols as usize * bps,
-            );
-
-            for &band in &requested_bands {
+            for (dst, &band) in out.chunks_exact_mut(band_bytes).zip(requested_bands) {
                 let tile_index = base_tile + band * tiles_per_band;
                 let raw = guard.read_encoded_tile(tile_index)?;
 
@@ -584,29 +504,20 @@ impl TIFFImageAssetProvider {
                 let raw = self.maybe_unpack_subbyte(raw, self.block_width, self.block_height);
 
                 // Extract actual pixels from the (possibly padded) tile
-                extract_actual_pixels(
-                    &raw,
-                    self.block_width,
-                    actual_cols,
-                    actual_rows,
-                    1, // single band per tile in planar mode
-                    bps,
-                    &mut bsq,
-                );
+                extract_actual_pixels(&raw, dst, self.block_width, actual_cols, actual_rows, bps);
             }
             drop(guard);
-            bsq
-        };
+        }
 
-        Ok((bsq_data, [num_out_bands, actual_rows, actual_cols]))
+        Ok(tensor)
     }
 
     /// Read a block from a stripped TIFF.
     fn get_block_stripped(
         &self,
         block_row: u32,
-        bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+        requested_bands: &[u32],
+    ) -> Result<DlTensor, CodecError> {
         let bps = self.bytes_per_sample();
 
         // Actual rows in this strip (last strip may be shorter)
@@ -628,10 +539,12 @@ impl TIFFImageAssetProvider {
             guard.set_field_u32(tags::TIFFTAG_JPEGCOLORMODE, tags::JPEGCOLORMODE_RGB)?;
         }
 
-        let requested_bands = self.resolve_bands(bands);
         let num_out_bands = requested_bands.len() as u32;
+        let mut tensor =
+            DlTensor::for_block([num_out_bands, actual_rows, actual_cols], self.pixel_type)?;
+        let out = tensor.as_mut_bytes()?;
 
-        let bsq_data = if self.planar_config == tags::PLANAR_CONFIG_CONTIG {
+        if self.planar_config == tags::PLANAR_CONFIG_CONTIG {
             let raw = guard.read_encoded_strip(block_row)?;
             drop(guard);
 
@@ -640,25 +553,22 @@ impl TIFFImageAssetProvider {
             let raw = self.maybe_unpack_subbyte(raw, self.width * self.bands, actual_rows);
 
             // For strips, block_width == actual_cols == ImageWidth, no column padding
-            deinterleave_chunky_to_bsq(
+            deinterleave_chunky_into(
                 &raw,
+                out,
                 self.block_width,
-                self.block_height,
                 actual_cols,
                 actual_rows,
                 self.bands,
                 bps,
-                &requested_bands,
-            )
+                requested_bands,
+            );
         } else {
             // Planar: separate strip per band
             let strips_per_band = self.height.div_ceil(self.block_height);
+            let band_bytes = actual_rows as usize * actual_cols as usize * bps;
 
-            let mut bsq = Vec::with_capacity(
-                num_out_bands as usize * actual_rows as usize * actual_cols as usize * bps,
-            );
-
-            for &band in &requested_bands {
+            for (dst, &band) in out.chunks_exact_mut(band_bytes).zip(requested_bands) {
                 let strip_index = band * strips_per_band + block_row;
                 let raw = guard.read_encoded_strip(strip_index)?;
 
@@ -666,17 +576,15 @@ impl TIFFImageAssetProvider {
                 // width samples padded to a byte boundary per row.
                 let raw = self.maybe_unpack_subbyte(raw, self.width, actual_rows);
 
-                // For strips, no column padding — just take actual_rows worth of data
-                let row_bytes = actual_cols as usize * bps;
-                let take = actual_rows as usize * row_bytes;
-                let take = std::cmp::min(take, raw.len());
-                bsq.extend_from_slice(&raw[..take]);
+                // For strips, no column padding — just take actual_rows worth of data.
+                // A short strip leaves the remainder zero.
+                let take = std::cmp::min(band_bytes, raw.len());
+                dst[..take].copy_from_slice(&raw[..take]);
             }
             drop(guard);
-            bsq
-        };
+        }
 
-        Ok((bsq_data, [num_out_bands, actual_rows, actual_cols]))
+        Ok(tensor)
     }
 
     /// Unpack sub-byte samples if this IFD stores fewer than 8 bits per sample.
@@ -702,14 +610,6 @@ impl TIFFImageAssetProvider {
             raw
         }
     }
-
-    /// Resolve the band selection: if None, return all bands [0..N).
-    fn resolve_bands(&self, bands: Option<&[u32]>) -> Vec<u32> {
-        match bands {
-            Some(b) => b.to_vec(),
-            None => (0..self.bands).collect(),
-        }
-    }
 }
 
 // =============================================================================
@@ -720,6 +620,8 @@ impl TIFFImageAssetProvider {
 ///
 /// Handles edge blocks where `actual_cols < block_width` or `actual_rows < block_height`
 /// by extracting only the valid pixel region from the padded tile/strip data.
+/// Allocating test wrapper over [`deinterleave_chunky_into`].
+#[cfg(test)]
 pub(crate) fn deinterleave_chunky_to_bsq(
     raw: &[u8],
     block_width: u32,
@@ -730,10 +632,38 @@ pub(crate) fn deinterleave_chunky_to_bsq(
     bytes_per_sample: usize,
     requested_bands: &[u32],
 ) -> Vec<u8> {
-    let num_out_bands = requested_bands.len();
-    let out_pixels = actual_rows as usize * actual_cols as usize;
-    let mut bsq = vec![0u8; num_out_bands * out_pixels * bytes_per_sample];
+    let out_len =
+        requested_bands.len() * actual_rows as usize * actual_cols as usize * bytes_per_sample;
+    let mut bsq = vec![0u8; out_len];
+    deinterleave_chunky_into(
+        raw,
+        &mut bsq,
+        block_width,
+        actual_cols,
+        actual_rows,
+        total_bands,
+        bytes_per_sample,
+        requested_bands,
+    );
+    bsq
+}
 
+/// Deinterleave chunky (RGBRGB...) data to band-sequential into a caller-supplied,
+/// zero-filled `dst` of
+/// `requested_bands.len() × actual_rows × actual_cols × bytes_per_sample` bytes.
+/// Samples missing from a short `raw` stay zero.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deinterleave_chunky_into(
+    raw: &[u8],
+    dst: &mut [u8],
+    block_width: u32,
+    actual_cols: u32,
+    actual_rows: u32,
+    total_bands: u32,
+    bytes_per_sample: usize,
+    requested_bands: &[u32],
+) {
+    let out_pixels = actual_rows as usize * actual_cols as usize;
     let src_pixel_stride = total_bands as usize * bytes_per_sample;
     let src_row_stride = block_width as usize * src_pixel_stride;
 
@@ -748,49 +678,44 @@ pub(crate) fn deinterleave_chunky_to_bsq(
                     out_band_idx * out_pixels * bytes_per_sample + dst_pixel_idx * bytes_per_sample;
 
                 if src_start + bytes_per_sample <= raw.len()
-                    && dst_start + bytes_per_sample <= bsq.len()
+                    && dst_start + bytes_per_sample <= dst.len()
                 {
-                    bsq[dst_start..dst_start + bytes_per_sample]
+                    dst[dst_start..dst_start + bytes_per_sample]
                         .copy_from_slice(&raw[src_start..src_start + bytes_per_sample]);
                 }
             }
         }
     }
-
-    bsq
 }
 
-/// Extract actual pixels from a (possibly padded) planar tile.
+/// Extract actual pixels from a (possibly padded) planar tile into `dst`
+/// (`actual_rows × actual_cols × bytes_per_sample` bytes, zero-filled).
 ///
 /// In planar mode, each tile contains data for a single band. The tile may be
 /// padded to `block_width × block_height`, but we only want `actual_cols × actual_rows`.
+/// Rows missing from a short `raw` stay zero.
 fn extract_actual_pixels(
     raw: &[u8],
+    dst: &mut [u8],
     block_width: u32,
     actual_cols: u32,
     actual_rows: u32,
-    _bands_in_tile: u32,
     bytes_per_sample: usize,
-    output: &mut Vec<u8>,
 ) {
     let src_row_stride = block_width as usize * bytes_per_sample;
     let dst_row_bytes = actual_cols as usize * bytes_per_sample;
 
-    for row in 0..actual_rows as usize {
+    for (row, out_row) in dst
+        .chunks_exact_mut(dst_row_bytes)
+        .take(actual_rows as usize)
+        .enumerate()
+    {
         let src_start = row * src_row_stride;
-        let src_end = src_start + dst_row_bytes;
-        if src_end <= raw.len() {
-            output.extend_from_slice(&raw[src_start..src_end]);
-        } else if src_start < raw.len() {
-            // Partial row at end of data
-            output.extend_from_slice(&raw[src_start..]);
-            // Pad remaining with zeros
-            let missing = dst_row_bytes - (raw.len() - src_start);
-            output.extend(std::iter::repeat_n(0u8, missing));
-        } else {
-            // No data for this row, pad with zeros
-            output.extend(std::iter::repeat_n(0u8, dst_row_bytes));
+        if src_start >= raw.len() {
+            break;
         }
+        let src_end = (src_start + dst_row_bytes).min(raw.len());
+        out_row[..src_end - src_start].copy_from_slice(&raw[src_start..src_end]);
     }
 }
 
@@ -1070,7 +995,7 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
@@ -1096,7 +1021,7 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
@@ -1124,17 +1049,17 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
         // Read strip 0 (rows 0-1)
-        let (block_data, shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (block_data, shape) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 4]);
         assert_eq!(block_data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 
         // Read strip 1 (rows 2-3)
-        let (block_data, shape) = provider.get_block(1, 0, 0, None).unwrap();
+        let (block_data, shape) = provider.get_block(1, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 4]);
         assert_eq!(block_data, vec![9, 10, 11, 12, 13, 14, 15, 16]);
     }
@@ -1151,13 +1076,13 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
         let result = provider.get_block(2, 0, 0, None);
         assert!(result.is_err());
-        match result.unwrap_err() {
+        match CodecError::from(result.unwrap_err()) {
             CodecError::InvalidBlockCoordinates(r, c, l) => {
                 assert_eq!(r, 2);
                 assert_eq!(c, 0);
@@ -1179,21 +1104,34 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
         let result = provider.get_block(0, 0, 1, None);
         assert!(result.is_err());
-        match result.unwrap_err() {
+        match CodecError::from(result.unwrap_err()) {
             CodecError::InvalidResolutionLevel(l) => assert_eq!(l, 1),
             other => panic!("Expected InvalidResolutionLevel, got: {:?}", other),
         }
     }
 
     // =========================================================================
-    // tile_byte_ranges() Tests
+    // tile_index() Tests (through the legacy Python shapes)
     // =========================================================================
+
+    #[allow(clippy::type_complexity)]
+    fn legacy_ranges(
+        provider: &TIFFImageAssetProvider,
+    ) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+        provider.tile_index().map(|i| i.legacy_byte_ranges())
+    }
+
+    fn legacy_config(
+        provider: &TIFFImageAssetProvider,
+    ) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+        provider.codec_config().and_then(|c| c.legacy_map())
+    }
 
     #[test]
     fn test_stripped_tile_byte_ranges() {
@@ -1207,11 +1145,11 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
-        let ranges = provider.tile_byte_ranges();
+        let ranges = legacy_ranges(&provider);
         assert!(
             ranges.is_some(),
             "tile_byte_ranges() should return Some for stripped TIFF"
@@ -1320,14 +1258,14 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
         assert!(provider.is_tiled);
         assert_eq!(provider.block_grid_size(), (2, 2));
 
-        let ranges = provider.tile_byte_ranges();
+        let ranges = legacy_ranges(&provider);
         assert!(
             ranges.is_some(),
             "tile_byte_ranges() should return Some for tiled TIFF"
@@ -1379,7 +1317,7 @@ mod tests {
         assert_eq!(provider.num_bands(), 3);
         assert_eq!(provider.block_grid_size(), (2, 2));
 
-        let ranges = provider.tile_byte_ranges().unwrap();
+        let ranges = legacy_ranges(&provider).unwrap();
         assert_eq!(ranges.len(), 4, "one key per spatial tile, not per plane");
 
         for (coord, range_list) in &ranges {
@@ -1405,7 +1343,10 @@ mod tests {
         // `band` from tile `band * tiles_per_band + spatial_idx` directly
         // (`get_block_tiled`).
         for (&(row, col), range_list) in &ranges {
-            let (block, shape) = provider.get_block(row, col, 0, None).unwrap();
+            let (block, shape) = provider
+                .get_block(row, col, 0, None)
+                .unwrap()
+                .into_test_parts();
             let band_len = (shape[1] * shape[2]) as usize;
             for (band, &(offset, length)) in range_list.iter().enumerate() {
                 let plane = &data[offset as usize..(offset + length) as usize];
@@ -1437,7 +1378,7 @@ mod tests {
             16,
         );
         let provider = provider_from_bytes(&data);
-        let ranges = provider.tile_byte_ranges().unwrap();
+        let ranges = legacy_ranges(&provider).unwrap();
 
         assert_eq!(ranges.len(), 4);
         for range_list in ranges.values() {
@@ -1463,7 +1404,7 @@ mod tests {
             16,
         );
         let provider = provider_from_bytes(&data);
-        let ranges = provider.tile_byte_ranges().unwrap();
+        let ranges = legacy_ranges(&provider).unwrap();
 
         assert_eq!(ranges.len(), 4);
         for range_list in ranges.values() {
@@ -1486,7 +1427,7 @@ mod tests {
         // 4 rows of 8 columns, 2 rows per strip → 2 strips per band.
         assert_eq!(provider.block_grid_size(), (2, 1));
 
-        let ranges = provider.tile_byte_ranges().unwrap();
+        let ranges = legacy_ranges(&provider).unwrap();
         assert_eq!(ranges.len(), 2);
         for (coord, range_list) in &ranges {
             assert_eq!(
@@ -1505,7 +1446,10 @@ mod tests {
         // same reason as the tiled case above: the tag index is band-major but
         // the byte layout need not be.
         for (&(row, col), range_list) in &ranges {
-            let (block, shape) = provider.get_block(row, col, 0, None).unwrap();
+            let (block, shape) = provider
+                .get_block(row, col, 0, None)
+                .unwrap()
+                .into_test_parts();
             let band_len = (shape[1] * shape[2]) as usize;
             for (band, &(offset, length)) in range_list.iter().enumerate() {
                 let plane = &data[offset as usize..(offset + length) as usize];
@@ -1515,6 +1459,28 @@ mod tests {
                     "range {} of strip ({}, {}) is not band {}",
                     band, row, col, band
                 );
+            }
+        }
+    }
+
+    /// Every strip decodes through `codec::decode_tile` like `get_block`, including
+    /// a final strip stored clipped (5 rows of 2-row strips), chunky and planar,
+    /// uncompressed and LZW.
+    #[test]
+    fn test_stripped_chunks_decode_like_get_block() {
+        for compression in [tags::COMPRESSION_NONE, tags::COMPRESSION_LZW] {
+            for planar in [tags::PLANAR_CONFIG_CONTIG, tags::PLANAR_CONFIG_SEPARATE] {
+                for height in [4, 5] {
+                    let data =
+                        make_compressed_stripped_tiff(compression, 3, planar, 8, 8, height, 2);
+                    let provider = provider_from_bytes(&data);
+                    let index =
+                        crate::codec::tests::assert_chunks_decode_like_get_block(&provider, &data);
+                    assert_eq!(
+                        index.is_band_separated(),
+                        planar == tags::PLANAR_CONFIG_SEPARATE
+                    );
+                }
             }
         }
     }
@@ -1532,7 +1498,7 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap();
 
@@ -1542,11 +1508,11 @@ mod tests {
         // nothing to reorder. Multiband is the opposite case — see
         // `test_codec_config_multiband_uncompressed_returns_some`.
         assert_eq!(provider.num_bands(), 1);
-        assert!(provider.codec_configuration().is_none());
+        assert!(legacy_config(&provider).is_none());
     }
 
     // =========================================================================
-    // codec_configuration() Tests
+    // codec_config() Tests (through the legacy Python map)
     // =========================================================================
 
     /// Helper: build a minimal tiled TIFF with a given compression type.
@@ -1623,7 +1589,7 @@ mod tests {
             0,
             handle,
             metadata,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
         )
         .unwrap()
     }
@@ -1637,7 +1603,7 @@ mod tests {
         let data = make_tiled_tiff_with_compression(tags::COMPRESSION_NONE, None);
         let provider = provider_from_bytes(&data);
         assert_eq!(provider.num_bands(), 1);
-        assert!(provider.codec_configuration().is_none());
+        assert!(legacy_config(&provider).is_none());
     }
 
     /// Helper: build a multiband tiled TIFF via the write path.
@@ -1764,6 +1730,26 @@ mod tests {
         height: u32,
         rows_per_strip: u32,
     ) -> Vec<u8> {
+        make_compressed_stripped_tiff(
+            tags::COMPRESSION_NONE,
+            bands,
+            planar_config,
+            bits_per_sample,
+            width,
+            height,
+            rows_per_strip,
+        )
+    }
+
+    fn make_compressed_stripped_tiff(
+        compression: u16,
+        bands: u16,
+        planar_config: u16,
+        bits_per_sample: u16,
+        width: u32,
+        height: u32,
+        rows_per_strip: u32,
+    ) -> Vec<u8> {
         let handle = TiffHandle::from_write(false).unwrap();
         handle.set_field_u32(tags::IMAGE_WIDTH, width).unwrap();
         handle.set_field_u32(tags::IMAGE_LENGTH, height).unwrap();
@@ -1790,7 +1776,7 @@ mod tests {
             .set_field_u32(tags::ROWS_PER_STRIP, rows_per_strip)
             .unwrap();
         handle
-            .set_field_u16(tags::COMPRESSION, tags::COMPRESSION_NONE)
+            .set_field_u16(tags::COMPRESSION, compression)
             .unwrap();
         handle
             .set_field_u16(tags::PLANAR_CONFIGURATION, planar_config)
@@ -1857,8 +1843,7 @@ mod tests {
         let provider = provider_from_bytes(&data);
         assert_eq!(provider.num_bands(), 3);
 
-        let config = provider
-            .codec_configuration()
+        let config = legacy_config(&provider)
             .expect("multiband uncompressed TIFF must carry a codec config");
 
         assert_eq!(config["compression"], 1u16.to_le_bytes().to_vec());
@@ -1893,8 +1878,7 @@ mod tests {
         let provider = provider_from_bytes(&data);
         assert_eq!(provider.num_bands(), 3);
 
-        let config = provider
-            .codec_configuration()
+        let config = legacy_config(&provider)
             .expect("multiband planar uncompressed TIFF must carry a codec config");
 
         assert_eq!(config["compression"], 1u16.to_le_bytes().to_vec());
@@ -1923,7 +1907,7 @@ mod tests {
         );
         let provider = provider_from_bytes(&data);
 
-        let config = provider.codec_configuration().unwrap();
+        let config = legacy_config(&provider).unwrap();
         assert_eq!(config["samples_per_pixel"], 3u16.to_le_bytes().to_vec());
         assert!(config.contains_key("predictor"));
     }
@@ -1957,7 +1941,7 @@ mod tests {
         let data = handle.into_bytes().unwrap();
 
         let provider = provider_from_bytes(&data);
-        let config = provider.codec_configuration();
+        let config = legacy_config(&provider);
         assert!(config.is_some(), "JPEG with JPEGTables should return Some");
 
         let config = config.unwrap();
@@ -1997,7 +1981,7 @@ mod tests {
         let data = make_tiled_tiff_with_compression(tags::COMPRESSION_JPEG, None);
         let provider = provider_from_bytes(&data);
         assert!(
-            provider.codec_configuration().is_none(),
+            legacy_config(&provider).is_none(),
             "JPEG without JPEGTables should return None"
         );
     }
@@ -2006,7 +1990,7 @@ mod tests {
     fn test_codec_config_lzw_with_predictor() {
         let data = make_tiled_tiff_with_compression(tags::COMPRESSION_LZW, Some(2));
         let provider = provider_from_bytes(&data);
-        let config = provider.codec_configuration();
+        let config = legacy_config(&provider);
         assert!(config.is_some(), "LZW should return Some");
 
         let config = config.unwrap();
@@ -2030,7 +2014,7 @@ mod tests {
     fn test_codec_config_deflate_with_predictor() {
         let data = make_tiled_tiff_with_compression(tags::COMPRESSION_DEFLATE, Some(2));
         let provider = provider_from_bytes(&data);
-        let config = provider.codec_configuration();
+        let config = legacy_config(&provider);
         assert!(config.is_some(), "Deflate should return Some");
 
         let config = config.unwrap();
@@ -2044,7 +2028,7 @@ mod tests {
     fn test_codec_config_adobe_deflate_with_predictor() {
         let data = make_tiled_tiff_with_compression(32946, Some(1));
         let provider = provider_from_bytes(&data);
-        let config = provider.codec_configuration();
+        let config = legacy_config(&provider);
         assert!(config.is_some(), "Adobe Deflate (32946) should return Some");
 
         let config = config.unwrap();
@@ -2134,7 +2118,10 @@ mod tests {
         let bw = provider.num_pixels_per_block_horizontal() as usize;
         for br in 0..grid_rows {
             for bc in 0..grid_cols {
-                let (data, shape) = provider.get_block(br, bc, 0, None).unwrap();
+                let (data, shape) = provider
+                    .get_block(br, bc, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 let rows = shape[1] as usize;
                 let cols = shape[2] as usize;
                 for r in 0..rows {
@@ -2294,7 +2281,7 @@ mod tests {
     fn test_codec_config_packbits_no_predictor() {
         let data = make_tiled_tiff_with_compression(tags::COMPRESSION_PACKBITS, None);
         let provider = provider_from_bytes(&data);
-        let config = provider.codec_configuration();
+        let config = legacy_config(&provider);
         assert!(config.is_some(), "PackBits should return Some");
 
         let config = config.unwrap();

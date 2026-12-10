@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::assembly::reassemble_full_image;
 use crate::error::CodecError;
-use crate::traits::{AssetProvider, DatasetWriter, MetadataProvider};
+use crate::role::Role;
+use crate::traits::{AssetProvider, DatasetWriterImpl, MetadataProvider};
 use crate::types::{AssetType, PixelType};
 
 /// An image asset queued for writing.
@@ -123,14 +124,14 @@ impl JPEGDatasetWriter {
 // DatasetWriter Implementation
 // =============================================================================
 
-impl DatasetWriter for JPEGDatasetWriter {
+impl DatasetWriterImpl for JPEGDatasetWriter {
     fn add_asset(
         &mut self,
         key: &str,
         provider: AssetProvider,
         _title: &str,
         _description: &str,
-        _roles: &[String],
+        _roles: &[Role],
     ) -> Result<(), CodecError> {
         if self.closed {
             return Err(CodecError::Unsupported(
@@ -212,10 +213,11 @@ impl DatasetWriter for JPEGDatasetWriter {
         let num_pixels = (width * height) as usize;
 
         // Read all pixel data (BSQ format) — reassemble from multi-block providers
-        let (bsq_data, _shape) = reassemble_full_image(image)?;
+        let image = reassemble_full_image(image)?;
+        let bsq_data = image.as_bytes()?;
 
         // Convert BSQ to pixel-interleaved for libjpeg-turbo
-        let interleaved = Self::bsq_to_interleaved(&bsq_data, num_pixels, num_bands as usize);
+        let interleaved = Self::bsq_to_interleaved(bsq_data, num_pixels, num_bands as usize);
 
         // Extract quality from metadata hints
         let quality = Self::quality_from_metadata(self.metadata.as_deref());
@@ -256,7 +258,7 @@ mod tests {
     use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
     use crate::jpeg::reader::JPEGDatasetReader;
     use crate::owned_buffer::OwnedBuffer;
-    use crate::traits::reader::DatasetReader;
+    use crate::traits::reader::DatasetReaderImpl;
 
     /// Helper: create a BufferedImageAssetProvider with the given config and BSQ data.
     fn make_image_provider(
@@ -271,7 +273,7 @@ mod tests {
             .with_block_size(width, height)
             .with_pixel_type(pixel_type);
         let provider = BufferedImageAssetProvider::new("image:0", config);
-        provider.set_block(0, 0, bsq_data).unwrap();
+        provider.set_block_bytes(0, 0, bsq_data).unwrap();
         Arc::new(provider)
     }
 
@@ -500,7 +502,7 @@ mod tests {
         assert_eq!(image.num_columns(), 64);
         assert_eq!(image.pixel_value_type(), PixelType::UInt8);
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         // JPEG is lossy — verify dimensions match, not exact pixel values
         assert_eq!(read_pixels.len(), npix);
@@ -545,7 +547,7 @@ mod tests {
         assert_eq!(image.num_rows(), 64);
         assert_eq!(image.num_columns(), 64);
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 64, 64]);
         assert_eq!(read_pixels.len(), npix * 3);
     }
@@ -583,7 +585,7 @@ mod tests {
                         block_bsq.push(((base + band * 30 + i as u32) % 256) as u8);
                     }
                 }
-                provider.set_block(br, bc, &block_bsq).unwrap();
+                provider.set_block_bytes(br, bc, &block_bsq).unwrap();
             }
         }
 
@@ -610,7 +612,7 @@ mod tests {
         assert_eq!(image.num_rows(), 64);
         assert_eq!(image.num_columns(), 64);
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 64, 64]);
         assert_eq!(read_pixels.len(), (width * height * num_bands) as usize);
     }

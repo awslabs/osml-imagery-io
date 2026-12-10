@@ -34,5 +34,8 @@ mod pad;
 mod tile_assembler;
 
 pub use pad::pad_pixel_bytes;
-pub(crate) use tile_assembler::reassemble_full_image;
 pub use tile_assembler::TileAssembler;
+pub(crate) use tile_assembler::{read_window_default, reassemble_full_image};
+
+#[cfg(test)]
+mod window_tests;

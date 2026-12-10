@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::error::CodecError;
-use crate::traits::{AssetProvider, DatasetReader, ImageAssetProvider, MetadataProvider};
+use crate::role::Role;
+use crate::traits::{AssetProvider, DatasetReaderImpl, ImageAssetProvider, MetadataProvider};
 use crate::types::AssetType;
 
 use super::wrapper::OverviewAssetWrapper;
@@ -19,7 +20,7 @@ use super::wrapper::OverviewAssetWrapper;
 /// from separate readers (one per R-set file), re-keyed as `image:0:overview:N`.
 pub struct CompositeDatasetReader {
     /// The base reader (first path)
-    base: Box<dyn DatasetReader>,
+    base: Box<dyn DatasetReaderImpl>,
     /// Overview assets keyed by their new key (e.g., "image:0:overview:1")
     overviews: HashMap<String, Arc<OverviewAssetWrapper>>,
     /// Sorted overview keys for deterministic iteration
@@ -35,8 +36,8 @@ impl CompositeDatasetReader {
     /// * `base` - The base dataset reader (from the first/primary file)
     /// * `overview_entries` - Vec of (overview_level, image_asset_provider) pairs
     ///   from R-set files. The level comes from the `.rN` filename.
-    pub fn new(
-        base: Box<dyn DatasetReader>,
+    pub(crate) fn new(
+        base: Box<dyn DatasetReaderImpl>,
         overview_entries: Vec<(u32, Arc<dyn ImageAssetProvider>)>,
     ) -> Self {
         let mut overviews = HashMap::new();
@@ -66,7 +67,7 @@ impl CompositeDatasetReader {
     }
 }
 
-impl DatasetReader for CompositeDatasetReader {
+impl DatasetReaderImpl for CompositeDatasetReader {
     fn get_asset(&self, key: &str) -> Result<AssetProvider, CodecError> {
         // Check overview assets first
         if let Some(wrapper) = self.overviews.get(key) {
@@ -87,11 +88,7 @@ impl DatasetReader for CompositeDatasetReader {
         self.base.get_asset(key)
     }
 
-    fn get_asset_keys(
-        &self,
-        asset_type: Option<AssetType>,
-        roles: Option<&[String]>,
-    ) -> Vec<String> {
+    fn get_asset_keys(&self, asset_type: Option<AssetType>, roles: Option<&[Role]>) -> Vec<String> {
         let mut keys = self.base.get_asset_keys(asset_type, roles);
 
         // Add overview keys if they match the filter
@@ -124,7 +121,7 @@ impl DatasetReader for CompositeDatasetReader {
 }
 
 // SAFETY: CompositeDatasetReader is Send + Sync because:
-// - base: Box<dyn DatasetReader> is Send + Sync (trait bound)
+// - base: Box<dyn DatasetReaderImpl> is Send + Sync (trait bound)
 // - overviews: HashMap is Send + Sync (values are Arc)
 // - overview_keys: Vec<String> is Send + Sync
 // - cache: RwLock<HashMap> is Send + Sync

@@ -141,8 +141,9 @@ The codec, stream, and codestream info/index types are opaque (zero-sized).
 
 **Risk level: High.** The parameter structs are large and allocated on the Rust side,
 then passed to `opj_set_default_encoder_parameters` / `opj_set_default_decoder_parameters`
-which write the full struct. A size mismatch causes stack corruption. This was the root
-cause of the J2K encode segfault (see `docs/internal/BUG_STATIC_J2K_ENCODE_SEGFAULT.md`).
+which write the full struct. A size mismatch causes stack corruption — this was the root
+cause of a segfault in the statically linked J2K encode path, where the vendored
+OpenJPEG headers disagreed with the struct sizes assumed by `src/j2k/ffi.rs`.
 
 ### libjpeg-turbo (`src/jpeg/sys.rs`)
 

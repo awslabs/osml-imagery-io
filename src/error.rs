@@ -1,11 +1,9 @@
 //! Error types for the osml-imagery-io crate.
 
-use pyo3::exceptions::{PyIOError, PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
-use thiserror::Error;
+use std::fmt;
 
 /// Errors that can occur during image codec operations.
-#[derive(Error, Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum CodecError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -36,6 +34,11 @@ pub enum CodecError {
 
     #[error("Duplicate asset key: {0}")]
     DuplicateKey(String),
+
+    /// Caller misuse of an API: a tensor whose shape, dtype, device, or flags do not
+    /// fit the call. Maps to a Python `ValueError`.
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 
     // =========================================================================
     // J2K-specific error variants (Requirements 16.1, 16.2, 16.5)
@@ -160,76 +163,214 @@ pub enum CodecError {
     #[error("Python error: {0}")]
     Python(String),
 
-    /// Remote range-fetch failure.
+    /// A caller-supplied transport (`RangeReader` / `StreamWriter`) failed, or
+    /// a remote fetch through one could not be satisfied.
     ///
-    /// Returned when a `Remote`-backed [`OwnedBuffer`](crate::owned_buffer::OwnedBuffer)
-    /// cannot fetch a requested byte range from its underlying source (e.g. a
-    /// network error on an fsspec/s3fs stream). It carries the underlying reason
-    /// plus the range that failed, and maps to a Python `IOError`.
-    #[error("Remote fetch error: {0}")]
-    Remote(String),
+    /// Carries the transport's own error unchanged so a consumer can recover it
+    /// through [`std::error::Error::source`] and downcast. Constructed by
+    /// [`Error::transport`]; maps to a Python `IOError`.
+    #[error("Transport error: {0}")]
+    Transport(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 }
 
-impl From<CodecError> for PyErr {
-    fn from(err: CodecError) -> PyErr {
-        match &err {
-            CodecError::AssetNotFound(key) => PyKeyError::new_err(key.clone()),
-            CodecError::DuplicateKey(key) => {
-                PyValueError::new_err(format!("Duplicate key: {}", key))
-            }
-            CodecError::InvalidBlockCoordinates(r, c, l) => {
-                PyIndexError::new_err(format!("Invalid block: row={}, col={}, level={}", r, c, l))
-            }
-            CodecError::InvalidResolutionLevel(l) => {
-                PyValueError::new_err(format!("Invalid resolution level: {}", l))
-            }
-            CodecError::InvalidResolutionLevelRange {
-                requested,
-                available,
-                max_valid,
-            } => PyValueError::new_err(format!(
-                "Invalid resolution level: requested level {}, but only {} levels available (0-{})",
-                requested, available, max_valid
-            )),
-            CodecError::J2KDecode {
-                message,
-                byte_offset,
-            } => PyIOError::new_err(format!(
-                "J2K decode error at byte offset {}: {}",
-                byte_offset, message
-            )),
-            CodecError::J2KEncode {
-                reason,
-                width,
-                height,
-                num_components,
-                bits_per_component,
-                lossless,
-            } => PyIOError::new_err(format!(
-                "J2K encode error: {} (params: {}x{}, {} bands, {} bpp, lossless={})",
-                reason, width, height, num_components, bits_per_component, lossless
-            )),
-            CodecError::BlockNotFound { row, col } => {
-                PyIndexError::new_err(format!("Block not found: row={}, col={}", row, col))
-            }
-            CodecError::MissingBlocks {
-                expected,
-                provided,
-                ic,
-            } => PyValueError::new_err(format!(
-                "Missing blocks for non-masked IC '{}': expected {} blocks, but only {} were provided",
-                ic, expected, provided
-            )),
-            CodecError::InvalidMaskTable { reason } => {
-                PyValueError::new_err(format!("Invalid mask table: {}", reason))
-            }
-            CodecError::Python(msg) => {
-                PyRuntimeError::new_err(format!("Python error: {}", msg))
-            }
-            CodecError::Parse(msg) => PyValueError::new_err(format!("Parse error: {}", msg)),
-            _ => PyIOError::new_err(err.to_string()),
+// =============================================================================
+// Public error
+// =============================================================================
+
+/// The category of an [`Error`].
+///
+/// Callers branch on [`Error::kind`]; messages and the internal representation
+/// may change without a breaking release. New kinds may be added.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// A local file or other `std::io::Error`.
+    Io,
+    /// A caller's `RangeReader` or `StreamWriter` failed.
+    Transport,
+    /// Malformed or corrupt input: parse and decode failures.
+    InvalidData,
+    /// Valid but unsupported, including "built without feature X".
+    Unsupported,
+    /// An asset key was not found.
+    NotFound,
+    /// Block coordinates or resolution level out of range.
+    OutOfRange,
+    /// Caller misuse: duplicate key, bad role, tensor dtype/shape mismatch.
+    InvalidInput,
+    /// The encoder rejected its input.
+    Encode,
+}
+
+impl ErrorKind {
+    /// A short lowercase description of the kind.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ErrorKind::Io => "I/O error",
+            ErrorKind::Transport => "transport error",
+            ErrorKind::InvalidData => "invalid data",
+            ErrorKind::Unsupported => "unsupported",
+            ErrorKind::NotFound => "not found",
+            ErrorKind::OutOfRange => "out of range",
+            ErrorKind::InvalidInput => "invalid input",
+            ErrorKind::Encode => "encode error",
         }
     }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl CodecError {
+    /// The public [`ErrorKind`] this internal error is reported as.
+    pub(crate) fn kind(&self) -> ErrorKind {
+        match self {
+            CodecError::Io(_) => ErrorKind::Io,
+            CodecError::Transport(_) | CodecError::Python(_) => ErrorKind::Transport,
+            CodecError::InvalidFormat(_)
+            | CodecError::Decode(_)
+            | CodecError::Parse(_)
+            | CodecError::J2KDecode { .. }
+            | CodecError::InvalidMaskTable { .. } => ErrorKind::InvalidData,
+            CodecError::Unsupported(_) => ErrorKind::Unsupported,
+            CodecError::AssetNotFound(_) => ErrorKind::NotFound,
+            CodecError::InvalidBlockCoordinates(..)
+            | CodecError::InvalidResolutionLevel(_)
+            | CodecError::InvalidResolutionLevelRange { .. }
+            | CodecError::BlockNotFound { .. } => ErrorKind::OutOfRange,
+            CodecError::DuplicateKey(_)
+            | CodecError::InvalidInput(_)
+            | CodecError::MissingBlocks { .. } => ErrorKind::InvalidInput,
+            CodecError::Encode(_) | CodecError::J2KEncode { .. } => ErrorKind::Encode,
+        }
+    }
+}
+
+/// The error type of the public API.
+///
+/// Opaque, following the `std::io::Error` pattern: the representation is
+/// private and callers branch on [`kind`](Error::kind). [`source`](std::error::Error::source)
+/// chains to the underlying cause — the `std::io::Error` for [`ErrorKind::Io`],
+/// the transport's own error for [`ErrorKind::Transport`].
+pub struct Error {
+    inner: CodecError,
+}
+
+/// `Result` with the public [`Error`] as its default error type.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// The category of this error.
+    pub fn kind(&self) -> ErrorKind {
+        self.inner.kind()
+    }
+
+    /// Wraps a transport's own error, for `RangeReader` / `StreamWriter`
+    /// implementations. The wrapped error is returned by
+    /// [`source`](std::error::Error::source), so it can be downcast back.
+    pub fn transport(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self {
+            inner: CodecError::Transport(e.into()),
+        }
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Error")
+            .field("kind", &self.kind())
+            .field("message", &self.inner.to_string())
+            .finish()
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.inner, f)
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.inner)
+    }
+}
+
+impl From<CodecError> for Error {
+    fn from(inner: CodecError) -> Self {
+        Self { inner }
+    }
+}
+
+impl From<Error> for CodecError {
+    fn from(err: Error) -> Self {
+        err.inner
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self {
+            inner: CodecError::Io(e),
+        }
+    }
+}
+
+impl Error {
+    /// Variant detail beyond [`kind`](Error::kind), for the Python bindings,
+    /// which keep the exception classes and messages they had before the
+    /// public `Error` existed.
+    ///
+    /// **Not part of the semver-stable API**: variants may change in any
+    /// release.
+    #[doc(hidden)]
+    pub fn detail(&self) -> ErrorDetail<'_> {
+        match &self.inner {
+            CodecError::AssetNotFound(key) | CodecError::DuplicateKey(key) => ErrorDetail::Key(key),
+            CodecError::InvalidBlockCoordinates(row, col, level) => ErrorDetail::Block {
+                row: *row,
+                col: *col,
+                level: Some(*level),
+            },
+            CodecError::BlockNotFound { row, col } => ErrorDetail::Block {
+                row: *row,
+                col: *col,
+                level: None,
+            },
+            CodecError::Parse(_) | CodecError::InvalidMaskTable { .. } => ErrorDetail::CallerData,
+            CodecError::Python(_) => ErrorDetail::Callback,
+            _ => ErrorDetail::Other,
+        }
+    }
+}
+
+/// See [`Error::detail`]. **Not part of the semver-stable API.**
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorDetail<'a> {
+    /// Nothing beyond the kind and message.
+    Other,
+    /// An asset key not found ([`ErrorKind::NotFound`]) or already present
+    /// ([`ErrorKind::InvalidInput`]).
+    Key(&'a str),
+    /// A block outside the grid; `level` when the resolution level is known.
+    Block {
+        /// Block row.
+        row: u32,
+        /// Block column.
+        col: u32,
+        /// Resolution level.
+        level: Option<u32>,
+    },
+    /// [`ErrorKind::InvalidData`] in data the caller supplied for parsing or
+    /// encoding (a structure definition, a mask table).
+    CallerData,
+    /// A Python callback raised.
+    Callback,
 }
 
 // =============================================================================
@@ -239,6 +380,8 @@ impl From<CodecError> for PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::exceptions::{PyIOError, PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
+    use pyo3::prelude::*;
 
     // =========================================================================
     // J2K-specific error variant tests (Requirements 16.1, 16.2, 16.5)
@@ -445,6 +588,174 @@ mod tests {
             let py_err: PyErr = err.into();
             let msg = py_err.value(py).to_string();
             assert!(msg.contains("original error message"));
+        });
+    }
+
+    // =========================================================================
+    // Public Error / ErrorKind
+    // =========================================================================
+
+    #[derive(Debug)]
+    struct MyTransportError(u16);
+    impl std::fmt::Display for MyTransportError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HTTP {}", self.0)
+        }
+    }
+    impl std::error::Error for MyTransportError {}
+
+    /// One instance of every `CodecError` variant, with its expected kind. An
+    /// added variant fails `kind()`'s exhaustive match until it is mapped; add it
+    /// here as well.
+    fn every_variant() -> Vec<(CodecError, ErrorKind)> {
+        let s = || "x".to_string();
+        vec![
+            (CodecError::Io(std::io::Error::other("e")), ErrorKind::Io),
+            (CodecError::InvalidFormat(s()), ErrorKind::InvalidData),
+            (CodecError::Unsupported(s()), ErrorKind::Unsupported),
+            (CodecError::Decode(s()), ErrorKind::InvalidData),
+            (CodecError::Encode(s()), ErrorKind::Encode),
+            (CodecError::AssetNotFound(s()), ErrorKind::NotFound),
+            (
+                CodecError::InvalidBlockCoordinates(1, 2, 3),
+                ErrorKind::OutOfRange,
+            ),
+            (CodecError::InvalidResolutionLevel(4), ErrorKind::OutOfRange),
+            (CodecError::Parse(s()), ErrorKind::InvalidData),
+            (CodecError::DuplicateKey(s()), ErrorKind::InvalidInput),
+            (CodecError::InvalidInput(s()), ErrorKind::InvalidInput),
+            (
+                CodecError::InvalidResolutionLevelRange {
+                    requested: 7,
+                    available: 6,
+                    max_valid: 5,
+                },
+                ErrorKind::OutOfRange,
+            ),
+            (
+                CodecError::J2KDecode {
+                    message: s(),
+                    byte_offset: 0,
+                },
+                ErrorKind::InvalidData,
+            ),
+            (
+                CodecError::J2KEncode {
+                    reason: s(),
+                    width: 1,
+                    height: 1,
+                    num_components: 1,
+                    bits_per_component: 8,
+                    lossless: true,
+                },
+                ErrorKind::Encode,
+            ),
+            (
+                CodecError::BlockNotFound { row: 0, col: 0 },
+                ErrorKind::OutOfRange,
+            ),
+            (
+                CodecError::MissingBlocks {
+                    expected: 4,
+                    provided: 1,
+                    ic: "NC".to_string(),
+                },
+                ErrorKind::InvalidInput,
+            ),
+            (
+                CodecError::InvalidMaskTable { reason: s() },
+                ErrorKind::InvalidData,
+            ),
+            (CodecError::Python(s()), ErrorKind::Transport),
+            (
+                CodecError::Transport(Box::new(MyTransportError(503))),
+                ErrorKind::Transport,
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_codec_error_variant_maps_to_a_kind() {
+        for (codec, expected) in every_variant() {
+            let msg = codec.to_string();
+            let err = Error::from(codec);
+            assert_eq!(err.kind(), expected, "{msg}");
+            assert_eq!(err.to_string(), msg, "Display passes through");
+        }
+    }
+
+    #[test]
+    fn error_is_send_sync_static() {
+        fn assert_traits<T: Send + Sync + 'static + std::error::Error>() {}
+        assert_traits::<Error>();
+    }
+
+    #[test]
+    fn io_error_converts_and_chains() {
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let err = Error::from(io);
+        assert_eq!(err.kind(), ErrorKind::Io);
+        let src = std::error::Error::source(&err).expect("io source");
+        let io = src.downcast_ref::<std::io::Error>().expect("is io::Error");
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn question_mark_converts_io_error() {
+        fn f() -> Result<()> {
+            Err(std::io::Error::other("boom"))?;
+            Ok(())
+        }
+        assert_eq!(f().unwrap_err().kind(), ErrorKind::Io);
+    }
+
+    #[test]
+    fn transport_carries_a_recoverable_source() {
+        let err = Error::transport(MyTransportError(503));
+        assert_eq!(err.kind(), ErrorKind::Transport);
+        assert!(err.to_string().contains("HTTP 503"));
+        let src = std::error::Error::source(&err).expect("transport source");
+        let mine = src
+            .downcast_ref::<MyTransportError>()
+            .expect("caller's own error type");
+        assert_eq!(mine.0, 503);
+    }
+
+    #[test]
+    fn transport_accepts_strings() {
+        let err = Error::transport("connection reset");
+        assert_eq!(err.kind(), ErrorKind::Transport);
+        assert!(err.to_string().contains("connection reset"));
+    }
+
+    #[test]
+    fn transport_survives_round_trip_through_codec_error() {
+        // Internals carry the public error as `CodecError` and hand it back.
+        let codec: CodecError = Error::transport(MyTransportError(404)).into();
+        let err = Error::from(codec);
+        let src = std::error::Error::source(&err).unwrap();
+        assert_eq!(src.downcast_ref::<MyTransportError>().unwrap().0, 404);
+    }
+
+    #[test]
+    fn non_chaining_kinds_have_no_source() {
+        let err = Error::from(CodecError::AssetNotFound("image_9".into()));
+        assert!(std::error::Error::source(&err).is_none());
+        assert_eq!(CodecError::from(err).kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn error_to_pyerr_preserves_exception_class() {
+        Python::initialize();
+        Python::attach(|py| {
+            let key: PyErr = Error::from(CodecError::AssetNotFound("k".into())).into();
+            assert!(key.is_instance_of::<PyKeyError>(py));
+            let idx: PyErr = Error::from(CodecError::BlockNotFound { row: 9, col: 9 }).into();
+            assert!(idx.is_instance_of::<PyIndexError>(py));
+            let val: PyErr = Error::from(CodecError::DuplicateKey("k".into())).into();
+            assert!(val.is_instance_of::<PyValueError>(py));
+            let io: PyErr = Error::transport("reset").into();
+            assert!(io.is_instance_of::<PyIOError>(py));
         });
     }
 }

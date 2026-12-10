@@ -7,6 +7,7 @@ mod metadata;
 mod reader;
 pub(crate) mod sys;
 pub(crate) mod tags;
+pub(crate) mod tile_codec;
 mod writer;
 
 pub use image::TIFFImageAssetProvider;

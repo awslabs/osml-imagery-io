@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex};
 use crate::assembly::TileAssembler;
 use crate::error::CodecError;
 use crate::j2k::codec::{J2KCodec, J2KEncodeParams};
-use crate::traits::{AssetProvider, DatasetWriter, MetadataProvider};
+use crate::role::Role;
+use crate::traits::{AssetProvider, DatasetWriterImpl, MetadataProvider};
 use crate::types::{AssetType, PixelType};
 
 #[cfg(feature = "openjpeg")]
@@ -209,7 +210,9 @@ impl J2KDatasetWriter {
             PixelType::UInt32 => (32, false),
             PixelType::Int32 => (32, true),
             PixelType::Float32 => (32, false), // treated as 32-bit unsigned by J2K
-            PixelType::Float64 => (64, false),
+            // No J2K encoding exists for these; mapped as today's Float64 is, so the
+            // encoder's bit-depth check rejects them.
+            PixelType::Float64 | PixelType::Complex64 => (64, false),
         }
     }
 }
@@ -218,14 +221,14 @@ impl J2KDatasetWriter {
 // DatasetWriter Implementation
 // =============================================================================
 
-impl DatasetWriter for J2KDatasetWriter {
+impl DatasetWriterImpl for J2KDatasetWriter {
     fn add_asset(
         &mut self,
         key: &str,
         provider: AssetProvider,
         _title: &str,
         _description: &str,
-        _roles: &[String],
+        _roles: &[Role],
     ) -> Result<(), CodecError> {
         if self.closed {
             return Err(CodecError::Unsupported(
@@ -323,9 +326,10 @@ impl DatasetWriter for J2KDatasetWriter {
         for row in 0..grid_rows {
             for col in 0..grid_cols {
                 let tile_index = row * grid_cols + col;
-                let (tile_data, _shape) = assembler.get_output_tile(row, col)?;
+                let tile = assembler.get_output_tile(row, col)?;
+                let tile_data = tile.as_bytes()?;
                 state
-                    .encode_tile(tile_index, &tile_data)
+                    .encode_tile(tile_index, tile_data)
                     .map_err(|e| CodecError::Encode(format!("J2K encode error: {}", e)))?;
             }
         }
@@ -360,7 +364,7 @@ mod tests {
     use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
     use crate::j2k::reader::J2KDatasetReader;
     use crate::owned_buffer::OwnedBuffer;
-    use crate::traits::reader::DatasetReader;
+    use crate::traits::reader::DatasetReaderImpl;
 
     /// Helper: create a BufferedImageAssetProvider with the given config and BSQ data.
     fn make_image_provider(
@@ -375,7 +379,7 @@ mod tests {
             .with_block_size(width, height)
             .with_pixel_type(pixel_type);
         let provider = BufferedImageAssetProvider::new("image:0", config);
-        provider.set_block(0, 0, bsq_data).unwrap();
+        provider.set_block_bytes(0, 0, bsq_data).unwrap();
         Arc::new(provider)
     }
 
@@ -569,7 +573,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("Expected Image variant");
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(read_pixels, pixels);
     }
@@ -610,7 +614,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("Expected Image variant");
 
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 64, 64]);
         assert_eq!(read_pixels, pixels);
     }
@@ -648,7 +652,7 @@ mod tests {
         let image = asset.as_image().expect("Expected Image variant");
 
         assert_eq!(image.pixel_value_type(), PixelType::UInt16);
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(read_pixels, pixels);
     }
@@ -713,7 +717,10 @@ mod tests {
 
         for tile_row in 0..2u32 {
             for tile_col in 0..2u32 {
-                let (tile_data, shape) = image.get_block(tile_row, tile_col, 0, None).unwrap();
+                let (tile_data, shape) = image
+                    .get_block(tile_row, tile_col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [3, 64, 64]);
 
                 // Copy into reconstructed full image (BSQ)
@@ -766,7 +773,7 @@ mod tests {
                         block.push(((img_y * 128 + img_x) % 256) as u8);
                     }
                 }
-                provider.set_block(br, bc, &block).unwrap();
+                provider.set_block_bytes(br, bc, &block).unwrap();
             }
         }
         let provider = Arc::new(provider);
@@ -802,7 +809,10 @@ mod tests {
         let mut reconstructed = vec![0u8; npix];
         for tile_row in 0..2u32 {
             for tile_col in 0..2u32 {
-                let (tile_data, shape) = image.get_block(tile_row, tile_col, 0, None).unwrap();
+                let (tile_data, shape) = image
+                    .get_block(tile_row, tile_col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 64, 64]);
 
                 for row in 0..64usize {
@@ -870,7 +880,10 @@ mod tests {
         let mut reconstructed = vec![0u8; npix];
         for tile_row in 0..4u32 {
             for tile_col in 0..4u32 {
-                let (tile_data, shape) = image.get_block(tile_row, tile_col, 0, None).unwrap();
+                let (tile_data, shape) = image
+                    .get_block(tile_row, tile_col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 16, 16]);
 
                 for row in 0..16usize {

@@ -10,7 +10,9 @@ use crate::bindings::{
     PyTextAssetProvider,
 };
 use crate::error::CodecError;
-use crate::traits::{AssetProvider, DatasetReader};
+use crate::reader::DatasetReader;
+use crate::role::Role;
+use crate::traits::AssetProvider;
 use crate::types::AssetType;
 
 /// Provides read access to geospatial datasets.
@@ -35,18 +37,20 @@ use crate::types::AssetType;
 /// ```
 #[pyclass(name = "DatasetReader")]
 pub struct PyDatasetReader {
-    inner: Option<Box<dyn DatasetReader>>,
+    /// `None` once closed: Python's `close()` does not consume, so the
+    /// consuming [`DatasetReader::close`] runs on the value taken out.
+    inner: Option<DatasetReader>,
 }
 
 impl PyDatasetReader {
-    /// Creates a new PyDatasetReader wrapping the given trait object.
-    pub fn new(inner: Box<dyn DatasetReader>) -> Self {
+    /// Creates a new PyDatasetReader wrapping `inner`.
+    pub fn new(inner: DatasetReader) -> Self {
         Self { inner: Some(inner) }
     }
 
     /// Returns a reference to the inner DatasetReader, if available.
-    fn get_inner(&self) -> PyResult<&dyn DatasetReader> {
-        self.inner.as_ref().map(|b| b.as_ref()).ok_or_else(|| {
+    fn get_inner(&self) -> PyResult<&DatasetReader> {
+        self.inner.as_ref().ok_or_else(|| {
             CodecError::Io(std::io::Error::other("DatasetReader has been closed")).into()
         })
     }
@@ -121,8 +125,8 @@ impl PyDatasetReader {
         roles: Option<Vec<String>>,
     ) -> PyResult<Vec<String>> {
         let inner = self.get_inner()?;
-        let roles_slice = roles.as_deref();
-        Ok(inner.get_asset_keys(asset_type, roles_slice))
+        let roles: Option<Vec<Role>> = roles.map(|r| r.into_iter().map(Role::from).collect());
+        Ok(inner.get_asset_keys(asset_type, roles.as_deref()))
     }
 
     /// Check whether an asset with the given key exists.
@@ -147,7 +151,7 @@ impl PyDatasetReader {
     ///
     /// After calling this method, the reader should not be used.
     fn close(&mut self) -> PyResult<()> {
-        if let Some(mut inner) = self.inner.take() {
+        if let Some(inner) = self.inner.take() {
             inner.close()?;
         }
         Ok(())

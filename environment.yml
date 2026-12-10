@@ -13,7 +13,7 @@ dependencies:
   - python=3.12
 
   # Core dependencies
-  - numpy>=1.20
+  - numpy>=1.22
 
   # Native libraries for image codec support
   - openjpeg>=2.5  # JPEG 2000 codec (libopenjp2)

@@ -24,6 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::codec::{CodecConfig, TileIndex};
 use crate::error::CodecError;
 use crate::jbp::image::decoder::{create_block_decoder, BlockDecoder};
 use crate::jbp::image::facade::ImageSubheaderFacade;
@@ -34,6 +35,7 @@ use crate::jbp::text::decode_and_normalize;
 use crate::jbp::types::{NitfFormat, SegmentLocation, SegmentType};
 use crate::owned_buffer::OwnedBuffer;
 use crate::parser::StructureRegistry;
+use crate::tensor::{resolve_bands, DlTensor};
 use crate::traits::{
     AssetMetadata, DataAssetProvider, GraphicsAssetProvider, ImageAssetProvider, MetadataProvider,
     TextAssetProvider,
@@ -126,7 +128,7 @@ pub struct JBPImageAssetProvider {
     /// Detailed description
     description: String,
     /// Semantic roles for this asset
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Segment location in the file
     location: SegmentLocation,
     /// Reference to the file data
@@ -170,7 +172,7 @@ impl JBPImageAssetProvider {
         key: String,
         title: String,
         description: String,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         location: SegmentLocation,
         source_data: OwnedBuffer,
         metadata: Arc<JBPSegmentMetadataProvider>,
@@ -326,11 +328,11 @@ impl AssetMetadata for JBPImageAssetProvider {
         "application/vnd.nitf.image"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         let start = self.location.data_offset as usize;
         let end = start + self.location.data_length as usize;
 
@@ -340,10 +342,11 @@ impl AssetMetadata for JBPImageAssetProvider {
                 start,
                 self.location.data_length,
                 self.source_data.len()
-            )));
+            ))
+            .into());
         }
 
-        Ok(self.source_data.try_slice(start..end)?.as_bytes().to_vec())
+        Ok(self.source_data.try_slice(start..end)?.to_bytes()?)
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -357,7 +360,7 @@ impl ImageAssetProvider for JBPImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         if resolution_level != 0 {
             let decoder = self.decoder()?;
             if resolution_level >= decoder.num_resolution_levels() {
@@ -386,7 +389,7 @@ impl ImageAssetProvider for JBPImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         let subheader = self.subheader()?;
         let nbpr = subheader.nbpr()?;
         let nbpc = subheader.nbpc()?;
@@ -396,7 +399,8 @@ impl ImageAssetProvider for JBPImageAssetProvider {
             return Err(CodecError::BlockNotFound {
                 row: block_row,
                 col: block_col,
-            });
+            }
+            .into());
         }
 
         // For masked images, check mask and synthesize fill for absent blocks
@@ -409,9 +413,8 @@ impl ImageAssetProvider for JBPImageAssetProvider {
                 let ncols = subheader.ncols()?;
                 let nppbv = subheader.effective_nppbv()?;
                 let nppbh = subheader.effective_nppbh()?;
-                let nbpp = subheader.nbpp()? as u32;
                 let num_bands = subheader.band_count()? as u32;
-                let bytes_per_pixel = nbpp.div_ceil(8);
+                let pixel_type = self.pixel_value_type();
 
                 // Compute actual block dimensions (edge blocks may be smaller)
                 let start_row = block_row * nppbv;
@@ -427,19 +430,22 @@ impl ImageAssetProvider for JBPImageAssetProvider {
                     nppbh
                 };
 
-                let band_count = bands.map_or(num_bands, |b| b.len() as u32);
-                let block_size = (band_count as usize)
-                    * (actual_rows as usize)
-                    * (actual_cols as usize)
-                    * (bytes_per_pixel as usize);
+                let band_count =
+                    resolve_bands(bands.filter(|b| !b.is_empty()), num_bands)?.len() as u32;
 
-                // Fill with pad pixel value from mask table, or zero
-                let fill_byte = match mask.pad_pixel_value() {
-                    Some(v) if v != 0 && bytes_per_pixel == 1 => v as u8,
-                    _ => 0u8,
-                };
-                let fill_data = vec![fill_byte; block_size];
-                return Ok((fill_data, [band_count, actual_rows, actual_cols]));
+                // Fill with pad pixel value from mask table (single-byte pixels), or zero
+                let mut fill_pixel = vec![0u8; pixel_type.bytes_per_pixel()];
+                if let Some(v) = mask.pad_pixel_value() {
+                    if fill_pixel.len() == 1 {
+                        fill_pixel[0] = v as u8;
+                    }
+                }
+                return DlTensor::filled_block(
+                    [band_count, actual_rows, actual_cols],
+                    pixel_type,
+                    &fill_pixel,
+                )
+                .map_err(Into::into);
             }
 
             // Block is present in mask — decode it
@@ -449,19 +455,22 @@ impl ImageAssetProvider for JBPImageAssetProvider {
                     block_row,
                     block_col,
                     resolution_level,
-                ));
+                )
+                .into());
             }
 
             if let Some(block_offset) = mask.get_block_offset(block_row, block_col, nbpr, 0, imode)
             {
                 let actual_offset = (mask.image_data_offset as u64) + block_offset;
-                return decoder.decode_block_at_offset(
-                    actual_offset,
-                    block_row,
-                    block_col,
-                    resolution_level,
-                    bands,
-                );
+                return decoder
+                    .decode_block_at_offset(
+                        actual_offset,
+                        block_row,
+                        block_col,
+                        resolution_level,
+                        bands,
+                    )
+                    .map_err(Into::into);
             }
         }
 
@@ -472,17 +481,21 @@ impl ImageAssetProvider for JBPImageAssetProvider {
                 block_row,
                 block_col,
                 resolution_level,
-            ));
+            )
+            .into());
         }
 
         if !decoder.has_block(block_row, block_col) {
             return Err(CodecError::BlockNotFound {
                 row: block_row,
                 col: block_col,
-            });
+            }
+            .into());
         }
 
-        decoder.decode_block(block_row, block_col, resolution_level, bands)
+        decoder
+            .decode_block(block_row, block_col, resolution_level, bands)
+            .map_err(Into::into)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -552,29 +565,21 @@ impl ImageAssetProvider for JBPImageAssetProvider {
         0.0
     }
 
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+    fn tile_index(&self) -> Option<TileIndex> {
         // For masked images, return None — mask table provides offsets but not lengths
         if self.mask.is_some() {
             return None;
         }
 
-        // For non-masked images, delegate to BlockDecoder
+        // Delegate to the BlockDecoder, then make its segment-relative offsets
+        // file-relative.
         let decoder = self.decoder().ok()?;
-        let mut ranges = decoder.tile_byte_ranges()?;
-
-        // Translate codestream-relative offsets to file-relative
-        let base_offset = self.location.data_offset;
-        for (_, range_list) in ranges.iter_mut() {
-            for (offset, _) in range_list.iter_mut() {
-                *offset += base_offset;
-            }
-        }
-        Some(ranges)
+        Some(decoder.tile_index()?.offset_by(self.location.data_offset))
     }
 
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+    fn codec_config(&self) -> Option<CodecConfig> {
         let decoder = self.decoder().ok()?;
-        decoder.codec_configuration()
+        decoder.codec_config()
     }
 }
 
@@ -603,7 +608,7 @@ pub struct JBPTextAssetProvider {
     /// Detailed description
     description: String,
     /// Semantic roles for this asset
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Segment location in the file
     location: SegmentLocation,
     /// Reference to the file data
@@ -620,7 +625,7 @@ impl JBPTextAssetProvider {
         key: String,
         title: String,
         description: String,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         location: SegmentLocation,
         source_data: OwnedBuffer,
         metadata: Arc<JBPSegmentMetadataProvider>,
@@ -662,11 +667,11 @@ impl AssetMetadata for JBPTextAssetProvider {
         }
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         let start = self.location.data_offset as usize;
         let end = start + self.location.data_length as usize;
 
@@ -676,10 +681,11 @@ impl AssetMetadata for JBPTextAssetProvider {
                 start,
                 self.location.data_length,
                 self.source_data.len()
-            )));
+            ))
+            .into());
         }
 
-        Ok(self.source_data.try_slice(start..end)?.as_bytes().to_vec())
+        Ok(self.source_data.try_slice(start..end)?.to_bytes()?)
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -688,9 +694,9 @@ impl AssetMetadata for JBPTextAssetProvider {
 }
 
 impl TextAssetProvider for JBPTextAssetProvider {
-    fn text(&self) -> Result<String, CodecError> {
+    fn text(&self) -> crate::Result<String> {
         let raw_bytes = self.raw_asset()?;
-        decode_and_normalize(&raw_bytes, &self.txtfmt)
+        decode_and_normalize(&raw_bytes, &self.txtfmt).map_err(Into::into)
     }
 
     fn encoding(&self) -> &str {
@@ -732,7 +738,7 @@ pub struct JBPGraphicsAssetProvider {
     /// Detailed description
     description: String,
     /// Semantic roles for this asset
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Segment location in the file
     location: SegmentLocation,
     /// Reference to the file data
@@ -747,7 +753,7 @@ impl JBPGraphicsAssetProvider {
         key: String,
         title: String,
         description: String,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         location: SegmentLocation,
         source_data: OwnedBuffer,
         metadata: Arc<JBPSegmentMetadataProvider>,
@@ -781,11 +787,11 @@ impl AssetMetadata for JBPGraphicsAssetProvider {
         "image/cgm"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         let start = self.location.data_offset as usize;
         let end = start + self.location.data_length as usize;
 
@@ -795,10 +801,11 @@ impl AssetMetadata for JBPGraphicsAssetProvider {
                 start,
                 self.location.data_length,
                 self.source_data.len()
-            )));
+            ))
+            .into());
         }
 
-        Ok(self.source_data.try_slice(start..end)?.as_bytes().to_vec())
+        Ok(self.source_data.try_slice(start..end)?.to_bytes()?)
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -832,7 +839,7 @@ pub struct JBPDataAssetProvider {
     /// Detailed description
     description: String,
     /// Semantic roles for this asset
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Segment location in the file
     location: SegmentLocation,
     /// Reference to the file data
@@ -847,7 +854,7 @@ impl JBPDataAssetProvider {
         key: String,
         title: String,
         description: String,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         location: SegmentLocation,
         source_data: OwnedBuffer,
         metadata: Arc<JBPSegmentMetadataProvider>,
@@ -881,11 +888,11 @@ impl AssetMetadata for JBPDataAssetProvider {
         "application/octet-stream"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         let start = self.location.data_offset as usize;
         let end = start + self.location.data_length as usize;
 
@@ -895,10 +902,11 @@ impl AssetMetadata for JBPDataAssetProvider {
                 start,
                 self.location.data_length,
                 self.source_data.len()
-            )));
+            ))
+            .into());
         }
 
-        Ok(self.source_data.try_slice(start..end)?.as_bytes().to_vec())
+        Ok(self.source_data.try_slice(start..end)?.to_bytes()?)
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -1253,7 +1261,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1280,7 +1288,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1307,7 +1315,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1334,7 +1342,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1361,7 +1369,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string(), "thumbnail".to_string()],
+            vec![crate::Role::DATA, crate::Role::THUMBNAIL],
             location,
             file_data,
             metadata,
@@ -1388,7 +1396,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1413,7 +1421,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data.clone(),
             metadata,
@@ -1444,7 +1452,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1473,7 +1481,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1501,7 +1509,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             file_data,
             metadata,
@@ -1526,11 +1534,11 @@ mod tests {
     /// Build a `Remote` `OwnedBuffer` over `data` (no eager header prefetch),
     /// returning it plus a handle to the fake reader's `(offset, len)` fetch log.
     fn make_remote_buffer(data: &[u8]) -> (OwnedBuffer, FetchLog) {
-        use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+        use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
         let reader = FakeReader::new(data.to_vec());
         let log = reader.log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         (OwnedBuffer::from_remote(fetcher), log)
     }
 
@@ -1553,7 +1561,7 @@ mod tests {
             "image:0".to_string(),
             "Test Image".to_string(),
             "A test image segment".to_string(),
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             location,
             remote,
             metadata,
@@ -1597,14 +1605,14 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             remote,
             metadata,
             "STA".to_string(),
         );
 
-        assert_eq!(provider.raw_asset().unwrap(), segment_data);
+        assert_eq!(&provider.raw_asset().unwrap()[..], segment_data);
         let fetches = log.lock().unwrap();
         assert!(fetches.iter().all(|&(_, len)| len < file_len));
     }
@@ -1626,13 +1634,13 @@ mod tests {
             "des:0".to_string(),
             "Test DES".to_string(),
             "A test DES segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             remote,
             metadata,
         );
 
-        assert_eq!(provider.raw_asset().unwrap(), segment_data);
+        assert_eq!(&provider.raw_asset().unwrap()[..], segment_data);
         let fetches = log.lock().unwrap();
         assert!(fetches.iter().all(|&(_, len)| len < file_len));
     }
@@ -1650,7 +1658,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1672,7 +1680,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1692,7 +1700,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1700,7 +1708,7 @@ mod tests {
         );
 
         let raw = provider.raw_asset().unwrap();
-        assert_eq!(raw, segment_data);
+        assert_eq!(&raw[..], segment_data);
     }
 
     #[test]
@@ -1715,7 +1723,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1737,7 +1745,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1759,7 +1767,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1781,7 +1789,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1803,7 +1811,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1825,7 +1833,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1847,7 +1855,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1869,7 +1877,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1891,7 +1899,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1913,7 +1921,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1935,7 +1943,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1958,7 +1966,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -1981,7 +1989,7 @@ mod tests {
             "text:0".to_string(),
             "Test Text".to_string(),
             "A test text segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -2010,7 +2018,7 @@ mod tests {
             "graphic:0".to_string(),
             "Test Graphic".to_string(),
             "A test graphic segment".to_string(),
-            vec!["annotation".to_string()],
+            vec![crate::Role::new("annotation")],
             location,
             file_data,
             metadata,
@@ -2031,7 +2039,7 @@ mod tests {
             "graphic:0".to_string(),
             "Test Graphic".to_string(),
             "A test graphic segment".to_string(),
-            vec!["annotation".to_string()],
+            vec![crate::Role::new("annotation")],
             location,
             file_data,
             metadata,
@@ -2050,14 +2058,14 @@ mod tests {
             "graphic:0".to_string(),
             "Test Graphic".to_string(),
             "A test graphic segment".to_string(),
-            vec!["annotation".to_string()],
+            vec![crate::Role::new("annotation")],
             location,
             file_data,
             metadata,
         );
 
         let raw = provider.raw_asset().unwrap();
-        assert_eq!(raw, segment_data);
+        assert_eq!(&raw[..], segment_data);
     }
 
     // JBPDataAssetProvider tests
@@ -2073,7 +2081,7 @@ mod tests {
             "des:0".to_string(),
             "Test DES".to_string(),
             "A test DES segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -2094,7 +2102,7 @@ mod tests {
             "des:0".to_string(),
             "Test DES".to_string(),
             "A test DES segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -2113,14 +2121,14 @@ mod tests {
             "des:0".to_string(),
             "Test DES".to_string(),
             "A test DES segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
         );
 
         let raw = provider.raw_asset().unwrap();
-        assert_eq!(raw, segment_data);
+        assert_eq!(&raw[..], segment_data);
     }
 
     #[test]
@@ -2136,7 +2144,7 @@ mod tests {
             "des:0".to_string(),
             "Test DES".to_string(),
             "A test DES segment".to_string(),
-            vec!["metadata".to_string()],
+            vec![crate::Role::METADATA],
             location,
             file_data,
             metadata,
@@ -2794,7 +2802,7 @@ mod property_tests {
                     "image:0".to_string(),
                     "Test Image".to_string(),
                     "Test".to_string(),
-                    vec!["data".to_string()],
+                    vec![crate::Role::DATA],
                     location,
                     file_data,
                     metadata,
@@ -2837,7 +2845,7 @@ mod property_tests {
                     "image:0".to_string(),
                     "Test Image".to_string(),
                     "Test".to_string(),
-                    vec!["data".to_string()],
+                    vec![crate::Role::DATA],
                     location,
                     file_data,
                     metadata,
@@ -2881,7 +2889,7 @@ mod property_tests {
                     "image:0".to_string(),
                     "Test Image".to_string(),
                     "Test".to_string(),
-                    vec!["data".to_string()],
+                    vec![crate::Role::DATA],
                     location,
                     file_data,
                     metadata,
@@ -2926,7 +2934,7 @@ mod property_tests {
                     "image:0".to_string(),
                     "Test Image".to_string(),
                     "Test".to_string(),
-                    vec!["data".to_string()],
+                    vec![crate::Role::DATA],
                     location,
                     file_data,
                     metadata,
@@ -3008,7 +3016,7 @@ mod property_tests {
                     "graphic:0".to_string(),
                     "Test Graphic".to_string(),
                     "Test graphic segment".to_string(),
-                    vec!["annotation".to_string()],
+                    vec![crate::Role::new("annotation")],
                     location,
                     file_data,
                     metadata,
@@ -3057,7 +3065,7 @@ mod property_tests {
                     "graphic:0".to_string(),
                     "Test Graphic".to_string(),
                     "Test graphic segment".to_string(),
-                    vec!["annotation".to_string()],
+                    vec![crate::Role::new("annotation")],
                     location,
                     file_data,
                     metadata,

@@ -12,9 +12,10 @@ use crate::dted::records::{
     compute_record_checksum, encode_elevation, ACC_SIZE, DSI_SIZE, UHL_SIZE,
 };
 use crate::error::CodecError;
+use crate::role::Role;
 use crate::traits::asset::AssetProvider;
 use crate::traits::metadata::MetadataProvider;
-use crate::traits::writer::DatasetWriter;
+use crate::traits::writer::DatasetWriterImpl;
 use crate::types::{AssetType, PixelType};
 
 struct QueuedDtedAsset {
@@ -266,14 +267,14 @@ impl DTEDDatasetWriter {
     }
 }
 
-impl DatasetWriter for DTEDDatasetWriter {
+impl DatasetWriterImpl for DTEDDatasetWriter {
     fn add_asset(
         &mut self,
         _key: &str,
         provider: AssetProvider,
         _title: &str,
         _description: &str,
-        _roles: &[String],
+        _roles: &[Role],
     ) -> Result<(), CodecError> {
         if self.closed {
             return Err(CodecError::Unsupported(
@@ -342,7 +343,9 @@ impl DatasetWriter for DTEDDatasetWriter {
 
         // Read all pixel data (BSQ, single band, native-endian i16) —
         // reassemble from multi-block providers
-        let (bsq_data, shape) = reassemble_full_image(image)?;
+        let image = reassemble_full_image(image)?;
+        let bsq_data = image.as_bytes()?;
+        let shape = image.block_shape();
         let expected_pixels = num_lon_lines as usize * num_lat_points as usize;
         if bsq_data.len() != expected_pixels * 2 {
             return Err(CodecError::Encode(format!(
@@ -438,7 +441,7 @@ mod tests {
     use crate::dted::reader::DTEDDatasetReader;
     use crate::dted::records::DATA_OFFSET;
     use crate::owned_buffer::OwnedBuffer;
-    use crate::traits::reader::DatasetReader;
+    use crate::traits::reader::DatasetReaderImpl;
     use serde_json::json;
 
     fn make_image_provider(
@@ -451,7 +454,7 @@ mod tests {
             .with_block_size(width, height)
             .with_pixel_type(PixelType::Int16);
         let provider = BufferedImageAssetProvider::new("elevation", config);
-        provider.set_block(0, 0, data).unwrap();
+        provider.set_block_bytes(0, 0, data).unwrap();
         Arc::new(provider)
     }
 
@@ -592,7 +595,7 @@ mod tests {
         let reader = DTEDDatasetReader::from_buffer(OwnedBuffer::from_vec(written)).unwrap();
         let asset = reader.get_asset("elevation").unwrap();
         let image = asset.as_image().unwrap();
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
 
         assert_eq!(shape, [1, 4, 3]);
 
@@ -628,7 +631,7 @@ mod tests {
         let reader = DTEDDatasetReader::from_buffer(OwnedBuffer::from_vec(written)).unwrap();
         let asset = reader.get_asset("elevation").unwrap();
         let image = asset.as_image().unwrap();
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
 
         assert_eq!(shape, [1, 2, 3]);
         let read_values: Vec<i16> = read_pixels
@@ -690,7 +693,7 @@ mod tests {
             .with_block_size(3, 4)
             .with_pixel_type(PixelType::UInt8);
         let provider = BufferedImageAssetProvider::new("elevation", config);
-        provider.set_block(0, 0, &[0; 12]).unwrap();
+        provider.set_block_bytes(0, 0, &[0; 12]).unwrap();
 
         let output: Box<dyn Write + Send> = Box::new(Vec::<u8>::new());
         let mut writer = DTEDDatasetWriter::new_with_output(output).unwrap();
@@ -711,7 +714,7 @@ mod tests {
             .with_block_size(3, 4)
             .with_pixel_type(PixelType::Int16);
         let provider = BufferedImageAssetProvider::new("elevation", config);
-        provider.set_block(0, 0, &[0; 3 * 4 * 3 * 2]).unwrap();
+        provider.set_block_bytes(0, 0, &[0; 3 * 4 * 3 * 2]).unwrap();
 
         let output: Box<dyn Write + Send> = Box::new(Vec::<u8>::new());
         let mut writer = DTEDDatasetWriter::new_with_output(output).unwrap();
@@ -782,8 +785,8 @@ mod tests {
         // Set blocks — top 2 rows and bottom 2 rows
         let top_values: Vec<u8> = values[..6].iter().flat_map(|&v| v.to_ne_bytes()).collect();
         let bot_values: Vec<u8> = values[6..].iter().flat_map(|&v| v.to_ne_bytes()).collect();
-        provider.set_block(0, 0, &top_values).unwrap();
-        provider.set_block(1, 0, &bot_values).unwrap();
+        provider.set_block_bytes(0, 0, &top_values).unwrap();
+        provider.set_block_bytes(1, 0, &bot_values).unwrap();
 
         let provider = Arc::new(provider);
         let metadata = make_metadata(-109.0, 38.0, 30, 30);
@@ -804,7 +807,7 @@ mod tests {
         let reader = DTEDDatasetReader::from_buffer(OwnedBuffer::from_vec(written)).unwrap();
         let asset = reader.get_asset("elevation").unwrap();
         let image = asset.as_image().unwrap();
-        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (read_pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
 
         assert_eq!(shape, [1, 4, 3]);
 
