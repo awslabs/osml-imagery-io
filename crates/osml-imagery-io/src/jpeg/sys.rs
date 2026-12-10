@@ -166,17 +166,6 @@ extern "C" {
         flags: c_int,
     ) -> c_int;
 
-    /// Get the maximum size of the JPEG buffer for the given parameters.
-    ///
-    /// # Arguments
-    /// * `width` - Image width
-    /// * `height` - Image height
-    /// * `jpegSubsamp` - Chrominance subsampling
-    ///
-    /// # Returns
-    /// Maximum buffer size, or -1 on error.
-    pub fn tjBufSize(width: c_int, height: c_int, jpegSubsamp: c_int) -> c_ulong;
-
     // -------------------------------------------------------------------------
     // Decompression Functions
     // -------------------------------------------------------------------------
@@ -241,15 +230,6 @@ extern "C" {
     /// * `buffer` - Buffer to free
     pub fn tjFree(buffer: *mut c_uchar);
 
-    /// Allocate a buffer for JPEG compression.
-    ///
-    /// # Arguments
-    /// * `bytes` - Number of bytes to allocate
-    ///
-    /// # Returns
-    /// Pointer to allocated buffer, or NULL on error.
-    pub fn tjAlloc(bytes: c_int) -> *mut c_uchar;
-
     // -------------------------------------------------------------------------
     // Error Handling
     // -------------------------------------------------------------------------
@@ -263,14 +243,6 @@ extern "C" {
     /// Pointer to error message string.
     pub fn tjGetErrorStr2(handle: tjhandle) -> *mut c_char;
 
-    /// Get the last error code.
-    ///
-    /// # Arguments
-    /// * `handle` - Compressor/decompressor instance
-    ///
-    /// # Returns
-    /// Error code (0 = no error, negative = error).
-    pub fn tjGetErrorCode(handle: tjhandle) -> c_int;
 }
 
 // =============================================================================

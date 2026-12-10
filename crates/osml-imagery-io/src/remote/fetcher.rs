@@ -21,7 +21,7 @@ use bytes::Bytes;
 
 use crate::error::{CodecError, Error};
 use crate::remote::cache::RangeCache;
-use crate::remote::policy::{HeaderAwarePolicy, PrefetchPolicy};
+use crate::remote::policy::PrefetchPolicy;
 
 /// A positioned, random-access byte source: the transport a
 /// [`ByteSource::ranged`](crate::ByteSource::ranged) reads through.
@@ -171,8 +171,12 @@ pub struct RangeFetcher {
 
 impl RangeFetcher {
     /// Create a fetcher over `reader` using the default header-aware policy.
+    #[cfg(test)]
     pub fn new(reader: Box<dyn RangeReader>) -> Self {
-        Self::with_policy(reader, Box::new(HeaderAwarePolicy::default()))
+        Self::with_policy(
+            reader,
+            Box::new(super::policy::HeaderAwarePolicy::default()),
+        )
     }
 
     /// Create a fetcher over `reader` with an explicit prefetch policy.
@@ -191,14 +195,6 @@ impl RangeFetcher {
     /// Total size of the underlying source in bytes.
     pub fn total_size(&self) -> u64 {
         self.total_size
-    }
-
-    /// Number of bytes currently resident in the cache.
-    pub fn resident_bytes(&self) -> usize {
-        self.state
-            .lock()
-            .map(|s| s.cache.resident_bytes())
-            .unwrap_or(0)
     }
 
     /// Validate `[offset, offset + len)` against `total_size`, returning `end`.
@@ -328,6 +324,7 @@ impl RangeFetcher {
     /// Returns one `Bytes` per input range, in order, each exactly its requested
     /// length. An out-of-bounds range is a `CodecError::Decode`; a reader failure
     /// surfaces unchanged.
+    #[cfg(any(test, all(feature = "nitf", feature = "jpeg2000")))]
     pub fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Bytes>, CodecError> {
         if ranges.is_empty() {
             return Ok(Vec::new());
@@ -386,6 +383,7 @@ fn coalesce(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::remote::policy::HeaderAwarePolicy;
     use std::sync::{Arc, Mutex};
 
     /// Shared log of per-range `(offset, len)` reads, in call order.

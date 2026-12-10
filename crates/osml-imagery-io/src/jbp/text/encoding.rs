@@ -58,6 +58,7 @@ use crate::error::CodecError;
 /// - 4.3: U8S decoded as UTF-8 with CR/LF normalization
 /// - 4.4: UT1 decoded using ECS mapping with CR/LF normalization
 /// - 4.5: Invalid encoding sequences return CodecError
+#[cfg(any(test, feature = "nitf"))]
 pub fn decode_and_normalize(bytes: &[u8], txtfmt: &str) -> Result<String, CodecError> {
     let text = match txtfmt {
         "STA" => decode_sta(bytes)?,
@@ -78,6 +79,7 @@ pub fn decode_and_normalize(bytes: &[u8], txtfmt: &str) -> Result<String, CodecE
 ///
 /// STA text must contain only valid ASCII characters (0x00-0x7F).
 /// Returns an error if any byte is outside the ASCII range.
+#[cfg(any(test, feature = "nitf"))]
 fn decode_sta(bytes: &[u8]) -> Result<String, CodecError> {
     // Check for non-ASCII bytes
     for (i, &byte) in bytes.iter().enumerate() {
@@ -99,6 +101,7 @@ fn decode_sta(bytes: &[u8]) -> Result<String, CodecError> {
 ///
 /// U8S text must be valid UTF-8.
 /// Returns an error if the bytes are not valid UTF-8.
+#[cfg(any(test, feature = "nitf"))]
 fn decode_u8s(bytes: &[u8]) -> Result<String, CodecError> {
     String::from_utf8(bytes.to_vec())
         .map_err(|e| CodecError::Decode(format!("Invalid UTF-8: {}", e)))
@@ -109,6 +112,7 @@ fn decode_u8s(bytes: &[u8]) -> Result<String, CodecError> {
 /// UT1 uses ISO-8859-1 encoding where each byte maps directly to a Unicode
 /// code point. This is a lossless conversion since ISO-8859-1 code points
 /// 0x00-0xFF map directly to Unicode U+0000-U+00FF.
+#[cfg(any(test, feature = "nitf"))]
 fn decode_ut1(bytes: &[u8]) -> String {
     // ISO-8859-1: each byte maps directly to Unicode code point
     bytes.iter().map(|&b| b as char).collect()
@@ -118,6 +122,7 @@ fn decode_ut1(bytes: &[u8]) -> String {
 ///
 /// MTF is ASCII-based per STANAG 5500/MIL-STD-6040.
 /// Returns an error if any byte is outside the ASCII range.
+#[cfg(any(test, feature = "nitf"))]
 fn decode_mtf(bytes: &[u8]) -> Result<String, CodecError> {
     // MTF is ASCII-based
     for (i, &byte) in bytes.iter().enumerate() {
@@ -144,6 +149,7 @@ fn decode_mtf(bytes: &[u8]) -> Result<String, CodecError> {
 /// # Returns
 ///
 /// Text with platform-native line endings.
+#[cfg(any(test, feature = "nitf"))]
 pub fn normalize_line_endings(text: &str) -> String {
     #[cfg(windows)]
     {

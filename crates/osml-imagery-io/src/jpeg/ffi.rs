@@ -183,6 +183,7 @@ unsafe impl Send for TjCompressor {}
 ///
 /// NITF files may pad JPEG data with 0xFF bytes before the actual stream
 /// (e.g., for word-alignment). This function returns a slice starting at SOI.
+#[cfg(any(test, feature = "nitf"))]
 fn skip_to_soi(data: &[u8]) -> Result<&[u8], CodecError> {
     // Fast path: already starts with SOI
     if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
@@ -407,6 +408,7 @@ pub fn compress_8bit(
 /// When the JPEG stream is smaller than expected, we decompress at the stream's
 /// native dimensions and zero-pad the result to the full block size. The caller
 /// (`JpegNitfBlockDecoder::decode_block`) then crops to actual image dimensions.
+#[cfg(any(test, feature = "nitf"))]
 pub fn decompress_8bit(
     jpeg_data: &[u8],
     expected_width: usize,
@@ -510,6 +512,7 @@ pub fn compress_12bit(
 /// 1. Compile libjpeg with `-DBITS_IN_JSAMPLE=12`
 /// 2. Link against the resulting library (typically named libjpeg12)
 /// 3. Enable the `jpeg-12bit` feature flag
+#[cfg(any(test, feature = "nitf"))]
 pub fn decompress_12bit(
     _jpeg_data: &[u8],
     _expected_width: usize,

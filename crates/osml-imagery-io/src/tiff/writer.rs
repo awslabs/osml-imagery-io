@@ -5,9 +5,7 @@
 //! via `TIFFClientOpen` with custom write callbacks, then flushes to disk on `close()`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use crate::assembly::TileAssembler;
@@ -685,10 +683,10 @@ impl TIFFDatasetWriter {
     /// then delegated to `new_with_output`. This is a behavioral change
     /// from earlier versions that deferred file opening to `close()`; the
     /// eager-open pattern is consistent with the PNG/JPEG/J2K writers.
-    pub fn new(path: impl AsRef<Path>) -> Result<Self, CodecError> {
-        let file = File::create(path.as_ref()).map_err(CodecError::Io)?;
-        let buf_writer = BufWriter::new(file);
-        Self::new_with_output(Box::new(buf_writer))
+    #[cfg(test)]
+    pub fn new(path: impl AsRef<std::path::Path>) -> Result<Self, CodecError> {
+        let file = std::fs::File::create(path.as_ref()).map_err(CodecError::Io)?;
+        Self::new_with_output(Box::new(std::io::BufWriter::new(file)))
     }
 
     /// Create a new writer targeting the given output writer.

@@ -54,60 +54,15 @@ pub enum OverflowSource {
     FileHeaderXhd,
     /// Image subheader user-defined image data (UDID) overflow
     ImageUdid,
-    /// Image extended subheader data (IXSHD) overflow
-    ImageIxshd,
-    /// Graphic extended subheader data (SXSHD) overflow
-    GraphicSxshd,
-    /// Text extended subheader data (TXSHD) overflow
-    TextTxshd,
 }
 
 impl OverflowSource {
-    /// Convert to the 6-character DESOFLW field value.
-    ///
-    /// Returns the DESOFLW value as specified in the NITF 2.1 standard.
-    /// The value is left-justified and space-padded to 6 characters.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use osml_imagery_io::jbp::overflow::OverflowSource;
-    ///
-    /// assert_eq!(OverflowSource::FileHeaderUdhd.to_desoflw(), "UDHD  ");
-    /// assert_eq!(OverflowSource::ImageIxshd.to_desoflw(), "IXSHD ");
     /// ```
     pub fn to_desoflw(self) -> &'static str {
         match self {
             OverflowSource::FileHeaderUdhd => "UDHD  ",
             OverflowSource::FileHeaderXhd => "UDHDX ",
             OverflowSource::ImageUdid => "UDID  ",
-            OverflowSource::ImageIxshd => "IXSHD ",
-            OverflowSource::GraphicSxshd => "SXSHD ",
-            OverflowSource::TextTxshd => "TXSHD ",
-        }
-    }
-
-    /// Parse a DESOFLW field value into an OverflowSource.
-    ///
-    /// # Arguments
-    ///
-    /// * `desoflw` - The 6-character DESOFLW field value
-    ///
-    /// # Returns
-    ///
-    /// The corresponding OverflowSource variant, or an error if the value is invalid.
-    pub fn from_desoflw(desoflw: &str) -> Result<Self, JBPError> {
-        match desoflw.trim() {
-            "UDHD" => Ok(OverflowSource::FileHeaderUdhd),
-            "UDHDX" => Ok(OverflowSource::FileHeaderXhd),
-            "XHD" => Ok(OverflowSource::FileHeaderXhd), // Alternative name
-            "UDID" => Ok(OverflowSource::ImageUdid),
-            "IXSHD" => Ok(OverflowSource::ImageIxshd),
-            "SXSHD" => Ok(OverflowSource::GraphicSxshd),
-            "TXSHD" => Ok(OverflowSource::TextTxshd),
-            _ => Err(JBPError::InvalidFormat {
-                message: format!("Invalid DESOFLW value: '{}'", desoflw),
-            }),
         }
     }
 }
@@ -685,9 +640,6 @@ mod tests {
         assert_eq!(OverflowSource::FileHeaderUdhd.to_desoflw(), "UDHD  ");
         assert_eq!(OverflowSource::FileHeaderXhd.to_desoflw(), "UDHDX ");
         assert_eq!(OverflowSource::ImageUdid.to_desoflw(), "UDID  ");
-        assert_eq!(OverflowSource::ImageIxshd.to_desoflw(), "IXSHD ");
-        assert_eq!(OverflowSource::GraphicSxshd.to_desoflw(), "SXSHD ");
-        assert_eq!(OverflowSource::TextTxshd.to_desoflw(), "TXSHD ");
     }
 
     #[test]
@@ -696,80 +648,6 @@ mod tests {
         assert_eq!(OverflowSource::FileHeaderUdhd.to_desoflw().len(), 6);
         assert_eq!(OverflowSource::FileHeaderXhd.to_desoflw().len(), 6);
         assert_eq!(OverflowSource::ImageUdid.to_desoflw().len(), 6);
-        assert_eq!(OverflowSource::ImageIxshd.to_desoflw().len(), 6);
-        assert_eq!(OverflowSource::GraphicSxshd.to_desoflw().len(), 6);
-        assert_eq!(OverflowSource::TextTxshd.to_desoflw().len(), 6);
-    }
-
-    #[test]
-    fn overflow_source_from_desoflw_valid() {
-        assert_eq!(
-            OverflowSource::from_desoflw("UDHD  ").unwrap(),
-            OverflowSource::FileHeaderUdhd
-        );
-        assert_eq!(
-            OverflowSource::from_desoflw("UDHDX ").unwrap(),
-            OverflowSource::FileHeaderXhd
-        );
-        assert_eq!(
-            OverflowSource::from_desoflw("XHD").unwrap(),
-            OverflowSource::FileHeaderXhd
-        );
-        assert_eq!(
-            OverflowSource::from_desoflw("UDID  ").unwrap(),
-            OverflowSource::ImageUdid
-        );
-        assert_eq!(
-            OverflowSource::from_desoflw("IXSHD ").unwrap(),
-            OverflowSource::ImageIxshd
-        );
-        assert_eq!(
-            OverflowSource::from_desoflw("SXSHD ").unwrap(),
-            OverflowSource::GraphicSxshd
-        );
-        assert_eq!(
-            OverflowSource::from_desoflw("TXSHD ").unwrap(),
-            OverflowSource::TextTxshd
-        );
-    }
-
-    #[test]
-    fn overflow_source_from_desoflw_trimmed() {
-        // Should handle trimmed values
-        assert_eq!(
-            OverflowSource::from_desoflw("UDHD").unwrap(),
-            OverflowSource::FileHeaderUdhd
-        );
-        assert_eq!(
-            OverflowSource::from_desoflw("IXSHD").unwrap(),
-            OverflowSource::ImageIxshd
-        );
-    }
-
-    #[test]
-    fn overflow_source_from_desoflw_invalid() {
-        assert!(OverflowSource::from_desoflw("INVALID").is_err());
-        assert!(OverflowSource::from_desoflw("").is_err());
-        assert!(OverflowSource::from_desoflw("      ").is_err());
-    }
-
-    #[test]
-    fn overflow_source_round_trip() {
-        // All variants should round-trip through to_desoflw and from_desoflw
-        let variants = [
-            OverflowSource::FileHeaderUdhd,
-            OverflowSource::FileHeaderXhd,
-            OverflowSource::ImageUdid,
-            OverflowSource::ImageIxshd,
-            OverflowSource::GraphicSxshd,
-            OverflowSource::TextTxshd,
-        ];
-
-        for variant in variants {
-            let desoflw = variant.to_desoflw();
-            let parsed = OverflowSource::from_desoflw(desoflw).unwrap();
-            assert_eq!(parsed, variant);
-        }
     }
 
     #[test]
@@ -805,9 +683,6 @@ mod tests {
             (OverflowSource::FileHeaderUdhd, "UDHD  "),
             (OverflowSource::FileHeaderXhd, "UDHDX "),
             (OverflowSource::ImageUdid, "UDID  "),
-            (OverflowSource::ImageIxshd, "IXSHD "),
-            (OverflowSource::GraphicSxshd, "SXSHD "),
-            (OverflowSource::TextTxshd, "TXSHD "),
         ];
 
         for (source, expected_desoflw) in test_cases {
@@ -845,7 +720,7 @@ mod tests {
 
         // First segment (index 0) should have DESITEM = 001
         let (subheader, _) =
-            create_overflow_des(OverflowSource::ImageIxshd, 0, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, None).unwrap();
         let desitem = std::str::from_utf8(&subheader[desitem_offset..desitem_offset + 3]).unwrap();
         assert_eq!(desitem, "001");
     }

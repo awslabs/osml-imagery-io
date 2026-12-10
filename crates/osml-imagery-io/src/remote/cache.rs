@@ -141,6 +141,7 @@ impl RangeCache {
     }
 
     /// Total number of bytes resident in the cache (across all ranges).
+    #[cfg(test)]
     pub fn resident_bytes(&self) -> usize {
         self.ranges.iter().map(|r| r.data.len()).sum()
     }

@@ -16,16 +16,14 @@ pub mod marker_codes {
     /// Image and Tile Size
     pub const SIZ: u16 = 0xFF51;
     /// Coding Style Default
+    #[cfg(test)]
     pub const COD: u16 = 0xFF52;
-    /// Coding Style Component
-    pub const COC: u16 = 0xFF53;
-    /// Quantization Default
-    pub const QCD: u16 = 0xFF5C;
     /// Tile-part Lengths
     pub const TLM: u16 = 0xFF55;
     /// Start of Tile-part
     pub const SOT: u16 = 0xFF90;
     /// Start of Data
+    #[cfg(test)]
     pub const SOD: u16 = 0xFF93;
     /// End of Codestream
     pub const EOC: u16 = 0xFFD9;
@@ -48,7 +46,9 @@ pub type TilePartOffsetTable = Vec<TilePartEntry>;
 /// Result of parsing the J2K main header.
 #[derive(Debug, Clone)]
 pub struct MainHeaderInfo {
-    /// The full main header bytes (SOC through byte before first SOT).
+    /// The full main header bytes (SOC through byte before first SOT); tests
+    /// check TLM stripping against it.
+    #[cfg(test)]
     pub main_header: Vec<u8>,
     /// The decode header: main header with all TLM marker segments removed.
     pub decode_header: Vec<u8>,
@@ -309,6 +309,7 @@ pub fn parse_main_header(codestream: &[u8]) -> Result<MainHeaderInfo, CodecError
     };
 
     Ok(MainHeaderInfo {
+        #[cfg(test)]
         main_header,
         decode_header,
         tlm_offset_table,
@@ -568,6 +569,7 @@ pub fn rewrite_siz_for_tile(decode_header: &[u8], isot: u16) -> Vec<u8> {
 /// * `decode_header` - Main header with TLM markers stripped
 /// * `tile_parts` - Slice of (offset, length) pairs into the original codestream
 /// * `codestream` - The full original codestream (for extracting tile-part bytes)
+#[cfg(test)]
 pub fn build_minimal_codestream(
     decode_header: &[u8],
     tile_parts: &[(u64, u64)],

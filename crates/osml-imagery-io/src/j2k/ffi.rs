@@ -540,29 +540,6 @@ impl OjpCodec {
         Ok(())
     }
 
-    /// Decode image from stream.
-    pub fn decode(&self, stream: &OjpStream, image: &OjpImage) -> Result<(), CodecError> {
-        let result = unsafe { sys::opj_decode(self.ptr, stream.ptr, image.ptr.as_ptr()) };
-        if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
-            return Err(CodecError::Decode(format!("Failed to decode: {}", msg)));
-        }
-        Ok(())
-    }
-
-    /// End decompression.
-    pub fn end_decompress(&self, stream: &OjpStream) -> Result<(), CodecError> {
-        let result = unsafe { sys::opj_end_decompress(self.ptr, stream.ptr) };
-        if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
-            return Err(CodecError::Decode(format!(
-                "Failed to end decompress: {}",
-                msg
-            )));
-        }
-        Ok(())
-    }
-
     /// Start compression.
     pub fn start_compress(&self, image: &OjpImage, stream: &OjpStream) -> Result<(), CodecError> {
         let result = unsafe { sys::opj_start_compress(self.ptr, image.ptr.as_ptr(), stream.ptr) };
@@ -951,7 +928,6 @@ impl OjpImage {
                 height: comp.h,
                 precision: comp.prec as u8,
                 is_signed: comp.sgnd != 0,
-                factor: comp.factor,
                 dx: comp.dx,
                 dy: comp.dy,
             })
@@ -1031,8 +1007,6 @@ pub struct ComponentInfo {
     pub precision: u8,
     /// Whether the component is signed
     pub is_signed: bool,
-    /// Resolution reduction factor
-    pub factor: u32,
     /// Horizontal sub-sampling factor (XRsiz)
     ///
     /// Populated from the codestream for completeness; not yet consumed by the

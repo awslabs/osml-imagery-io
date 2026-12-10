@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::parser::error::AccessError;
 use crate::parser::expression::{EvalContext, EvalResult, ExpressionEvaluator, Node};
 use crate::parser::types::{
-    Encoding, Endian, FieldDefinition, FieldType, RepeatSpec, SizeSpec, StructureDefinition,
+    Endian, FieldDefinition, FieldType, RepeatSpec, SizeSpec, StructureDefinition,
 };
 use crate::parser::value::Value;
 
@@ -32,6 +32,7 @@ use context::{add_value_to_context_impl, build_context_from_definition, get_simp
 use read::{read_field_value_from_bytes, read_float, read_signed, read_unsigned};
 
 /// Information about a field's location and type.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct FieldInfo {
     /// Field type
@@ -40,10 +41,6 @@ pub struct FieldInfo {
     pub size: usize,
     /// Offset from structure start
     pub offset: usize,
-    /// Character encoding (if applicable)
-    pub encoding: Option<Encoding>,
-    /// Documentation string
-    pub doc: Option<String>,
 }
 
 /// Accessor for reading structure fields from binary data.
@@ -86,6 +83,12 @@ pub struct StructureAccessor<'a> {
 }
 
 impl<'a> StructureAccessor<'a> {
+    /// Get the underlying data buffer.
+    #[cfg(test)]
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// Create accessor from definition and data buffer.
     pub fn new(definition: Arc<StructureDefinition>, data: &'a [u8]) -> Result<Self, AccessError> {
         Ok(Self {
@@ -127,27 +130,6 @@ impl<'a> StructureAccessor<'a> {
         })
     }
 
-    /// Create a nested accessor for a sub-structure.
-    pub fn new_nested(
-        definition: Arc<StructureDefinition>,
-        data: &'a [u8],
-        parent: &'a StructureAccessor<'a>,
-        base_offset: usize,
-    ) -> Result<Self, AccessError> {
-        Ok(Self {
-            definition,
-            data,
-            offset_cache: RefCell::new(HashMap::new()),
-            repeat_offsets: RefCell::new(HashMap::new()),
-            parsed_context: RefCell::new(None),
-            parsed: RefCell::new(false),
-            evaluator: ExpressionEvaluator::new(),
-            parent: Some(parent),
-            base_offset,
-            inherited: HashMap::new(),
-        })
-    }
-
     /// Snapshot the scalar field values parsed from this accessor.
     ///
     /// This is the enclosing scope a nested sub-accessor inherits: it combines
@@ -172,11 +154,6 @@ impl<'a> StructureAccessor<'a> {
     /// Get the structure definition.
     pub fn definition(&self) -> &StructureDefinition {
         &self.definition
-    }
-
-    /// Get the underlying data buffer.
-    pub fn data(&self) -> &'a [u8] {
-        self.data
     }
 
     /// Resolve a count/expression repeat count against the current context.
@@ -507,6 +484,7 @@ impl<'a> StructureAccessor<'a> {
     }
 
     /// Get field metadata (type, size, offset).
+    #[cfg(test)]
     pub fn field_info(&self, path: &str) -> Option<FieldInfo> {
         let (field_name, index, _) = self.parse_path(path);
         let field = self.find_field(&field_name).ok()?;
@@ -516,8 +494,6 @@ impl<'a> StructureAccessor<'a> {
             field_type: field.field_type.clone(),
             size,
             offset,
-            encoding: field.encoding,
-            doc: field.doc.clone(),
         })
     }
 
@@ -527,6 +503,7 @@ impl<'a> StructureAccessor<'a> {
     }
 
     /// Get raw byte slice for a field (zero-copy).
+    #[cfg(test)]
     pub fn raw_slice(&self, path: &str) -> Result<&'a [u8], AccessError> {
         let (field_name, index, rest) = self.parse_path(path);
 

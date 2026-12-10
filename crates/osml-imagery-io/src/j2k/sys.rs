@@ -591,52 +591,6 @@ extern "C" {
         p_image: *mut *mut opj_image_t,
     ) -> c_int;
 
-    /// Decode an image from a JPEG 2000 codestream
-    ///
-    /// # Arguments
-    /// * `p_codec` - Decompression codec handle
-    /// * `p_stream` - Input stream
-    /// * `p_image` - Image to decode into
-    ///
-    /// # Returns
-    /// OPJ_TRUE on success, OPJ_FALSE on failure
-    pub fn opj_decode(
-        p_codec: *mut opj_codec_t,
-        p_stream: *mut opj_stream_t,
-        p_image: *mut opj_image_t,
-    ) -> c_int;
-
-    /// End decompression
-    ///
-    /// # Arguments
-    /// * `p_codec` - Decompression codec handle
-    /// * `p_stream` - Input stream
-    ///
-    /// # Returns
-    /// OPJ_TRUE on success, OPJ_FALSE on failure
-    pub fn opj_end_decompress(p_codec: *mut opj_codec_t, p_stream: *mut opj_stream_t) -> c_int;
-
-    /// Set the decode area
-    ///
-    /// # Arguments
-    /// * `p_codec` - Decompression codec handle
-    /// * `p_image` - Image
-    /// * `p_start_x` - Start X coordinate
-    /// * `p_start_y` - Start Y coordinate
-    /// * `p_end_x` - End X coordinate
-    /// * `p_end_y` - End Y coordinate
-    ///
-    /// # Returns
-    /// OPJ_TRUE on success, OPJ_FALSE on failure
-    pub fn opj_set_decode_area(
-        p_codec: *mut opj_codec_t,
-        p_image: *mut opj_image_t,
-        p_start_x: i32,
-        p_start_y: i32,
-        p_end_x: i32,
-        p_end_y: i32,
-    ) -> c_int;
-
     /// Set the decoded resolution factor
     ///
     /// # Arguments
@@ -650,35 +604,6 @@ extern "C" {
     // -------------------------------------------------------------------------
     // Tile Decoding Functions
     // -------------------------------------------------------------------------
-
-    /// Read the header of a tile
-    ///
-    /// # Returns
-    /// OPJ_TRUE on success, OPJ_FALSE on failure
-    pub fn opj_read_tile_header(
-        p_codec: *mut opj_codec_t,
-        p_stream: *mut opj_stream_t,
-        p_tile_index: *mut u32,
-        p_data_size: *mut u32,
-        p_tile_x0: *mut i32,
-        p_tile_y0: *mut i32,
-        p_tile_x1: *mut i32,
-        p_tile_y1: *mut i32,
-        p_nb_comps: *mut u32,
-        p_should_go_on: *mut c_int,
-    ) -> c_int;
-
-    /// Decode tile data
-    ///
-    /// # Returns
-    /// OPJ_TRUE on success, OPJ_FALSE on failure
-    pub fn opj_decode_tile_data(
-        p_codec: *mut opj_codec_t,
-        p_tile_index: u32,
-        p_data: *mut u8,
-        p_data_size: u32,
-        p_stream: *mut opj_stream_t,
-    ) -> c_int;
 
     /// Get a decoded tile
     ///
@@ -802,27 +727,9 @@ extern "C" {
     /// Pointer to allocated memory or null on failure
     pub fn opj_image_data_alloc(size: usize) -> *mut c_void;
 
-    /// Free image component data
-    ///
-    /// # Arguments
-    /// * `ptr` - Pointer to free
-    pub fn opj_image_data_free(ptr: *mut c_void);
-
     // -------------------------------------------------------------------------
     // Info Functions
     // -------------------------------------------------------------------------
-
-    /// Get codestream info
-    pub fn opj_get_cstr_info(p_codec: *mut opj_codec_t) -> *mut opj_cstr_info_t;
-
-    /// Get codestream index
-    pub fn opj_get_cstr_index(p_codec: *mut opj_codec_t) -> *mut opj_cstr_index_t;
-
-    /// Destroy codestream info
-    pub fn opj_destroy_cstr_info(p_cstr_info: *mut *mut opj_cstr_info_t);
-
-    /// Destroy codestream index
-    pub fn opj_destroy_cstr_index(p_cstr_index: *mut *mut opj_cstr_index_t);
 
     // -------------------------------------------------------------------------
     // Message Handler Functions

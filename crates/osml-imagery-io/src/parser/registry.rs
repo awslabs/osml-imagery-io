@@ -117,12 +117,6 @@ impl StructureRegistry {
             }
         }
 
-        // Also check relative to current directory for runtime usage
-        let local_data = PathBuf::from("data").join("structures");
-        if local_data.exists() && !registry.search_paths.contains(&local_data) {
-            registry.search_paths.push(local_data);
-        }
-
         // Add paths from environment variable
         if let Ok(env_paths) = env::var(STRUCTURE_PATH_ENV) {
             for path_str in env_paths.split(':') {

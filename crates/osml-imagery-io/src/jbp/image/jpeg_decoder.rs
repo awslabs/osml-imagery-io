@@ -30,8 +30,6 @@ use crate::owned_buffer::OwnedBuffer;
 use crate::tensor::{resolve_bands, DlTensor};
 use crate::types::PixelType;
 
-use crate::jpeg::JpegCodec;
-
 /// Color space for JPEG decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JpegColorSpace {
@@ -71,9 +69,6 @@ impl JpegColorSpace {
 /// and multiband imagery with IMODE=B or S.
 #[derive(Debug)]
 pub struct JpegBlockDecoder {
-    /// The underlying codec
-    #[allow(dead_code)]
-    codec: JpegCodec,
     /// Bits per pixel (8 or 12)
     bits_per_pixel: u8,
     /// Number of bands
@@ -89,6 +84,24 @@ pub struct JpegBlockDecoder {
 }
 
 impl JpegBlockDecoder {
+    /// Get the bits per pixel.
+    #[cfg(test)]
+    pub fn bits_per_pixel(&self) -> u8 {
+        self.bits_per_pixel
+    }
+
+    /// Get the number of bands.
+    #[cfg(test)]
+    pub fn num_bands(&self) -> usize {
+        self.num_bands
+    }
+
+    /// Get the block dimensions.
+    #[cfg(test)]
+    pub fn block_dimensions(&self) -> (usize, usize) {
+        (self.block_width, self.block_height)
+    }
+
     /// Create a new JPEG block decoder.
     ///
     /// # Arguments
@@ -147,7 +160,6 @@ impl JpegBlockDecoder {
         }
 
         Ok(Self {
-            codec: JpegCodec::new(),
             bits_per_pixel,
             num_bands,
             block_width,
@@ -155,26 +167,6 @@ impl JpegBlockDecoder {
             imode,
             color_space,
         })
-    }
-
-    /// Get the bits per pixel.
-    pub fn bits_per_pixel(&self) -> u8 {
-        self.bits_per_pixel
-    }
-
-    /// Get the number of bands.
-    pub fn num_bands(&self) -> usize {
-        self.num_bands
-    }
-
-    /// Get the block dimensions.
-    pub fn block_dimensions(&self) -> (usize, usize) {
-        (self.block_width, self.block_height)
-    }
-
-    /// Get the interleave mode.
-    pub fn imode(&self) -> InterleaveMode {
-        self.imode
     }
 
     /// Get the color space.
@@ -390,8 +382,6 @@ pub struct JpegNitfBlockDecoder {
     pixel_type: PixelType,
     /// Interleave mode
     imode: InterleaveMode,
-    /// Compression type (C3, M3, or I1)
-    ic: String,
     /// Block offsets (lazily computed for multi-block images)
     /// Each entry is (start_offset, end_offset) for the JPEG stream
     block_offsets: std::sync::OnceLock<Vec<(usize, usize)>>,
@@ -479,7 +469,6 @@ impl JpegNitfBlockDecoder {
             nbpp,
             pixel_type,
             imode,
-            ic,
             block_offsets: std::sync::OnceLock::new(),
         })
     }
@@ -701,10 +690,6 @@ impl BlockDecoder for JpegNitfBlockDecoder {
         block_row < self.nbpc && block_col < self.nbpr
     }
 
-    fn compression_type(&self) -> &str {
-        &self.ic
-    }
-
     fn num_resolution_levels(&self) -> u32 {
         // JPEG DCT only supports a single resolution level
         1
@@ -796,7 +781,7 @@ impl BlockDecoder for JpegNitfBlockDecoder {
 
 // Safety: JpegNitfBlockDecoder is thread-safe
 // - image_data is OwnedBuffer (immutable, shared via Arc internally)
-// - jpeg_decoder contains only primitive types and JpegCodec (which is Send+Sync)
+// - jpeg_decoder contains only primitive types
 // - All other fields are primitive types
 #[cfg(feature = "jpeg")]
 unsafe impl Send for JpegNitfBlockDecoder {}

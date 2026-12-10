@@ -11,6 +11,5 @@ pub mod records;
 mod writer;
 
 pub(crate) use image::decode_dted_chunk;
-pub use image::DTEDImageAssetProvider;
 pub use reader::DTEDDatasetReader;
 pub use writer::DTEDDatasetWriter;

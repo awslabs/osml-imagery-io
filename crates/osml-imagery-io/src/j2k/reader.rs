@@ -20,6 +20,7 @@ use crate::j2k::codec::J2KCodec;
 use crate::j2k::image::J2KImageAssetProvider;
 use crate::j2k::markers::{main_header_extent, parse_main_header, MainHeaderExtent};
 use crate::j2k::metadata::J2KMetadataProvider;
+use crate::j2k::{J2K_SOC, JP2_SIGNATURE};
 use crate::owned_buffer::OwnedBuffer;
 use crate::role::Role;
 use crate::traits::asset::AssetMetadata;
@@ -30,17 +31,6 @@ use crate::types::{AssetType, PixelType};
 
 #[cfg(feature = "jpeg2000")]
 use crate::j2k::openjpeg::get_j2k_codec;
-
-/// JP2 file signature box (first 12 bytes of a JP2 file).
-/// Box length (4) + box type "jP  " (4) + signature (4).
-pub(crate) const JP2_SIGNATURE: [u8; 12] = [
-    0x00, 0x00, 0x00, 0x0C, // Box length = 12
-    0x6A, 0x50, 0x20, 0x20, // Box type = "jP  "
-    0x0D, 0x0A, 0x87, 0x0A, // JP2 signature
-];
-
-/// J2K SOC (Start of Codestream) marker.
-pub(crate) const J2K_SOC: [u8; 2] = [0xFF, 0x4F];
 
 /// Initial number of codestream bytes to materialize when scanning a J2K main
 /// header (SOC/SIZ/COD/TLM) from a `Remote` buffer. Most main headers are far
@@ -463,16 +453,10 @@ mod tests {
         fn capabilities(&self) -> J2KCodecCapabilities {
             unimplemented!("stub: not expected to be called")
         }
-        fn decode(&self, _: &[u8], _: &J2KDecodeParams) -> Result<J2KDecodeResult, CodecError> {
-            unimplemented!("stub: not expected to be called")
-        }
         fn start_encode(&self, _: &J2KEncodeParams) -> Result<Box<dyn J2KEncodeState>, CodecError> {
             unimplemented!("stub: not expected to be called")
         }
         fn get_resolution_levels(&self, _: &[u8]) -> Result<u32, CodecError> {
-            unimplemented!("stub: not expected to be called")
-        }
-        fn get_dimensions(&self, _: &[u8]) -> Result<(u32, u32, u32), CodecError> {
             unimplemented!("stub: not expected to be called")
         }
         fn get_tile_info(&self, _: &[u8]) -> Result<(u32, u32, u32, u32), CodecError> {

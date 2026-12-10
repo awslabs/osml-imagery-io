@@ -10,6 +10,5 @@ pub(crate) mod tags;
 pub(crate) mod tile_codec;
 mod writer;
 
-pub use image::TIFFImageAssetProvider;
 pub use reader::TIFFDatasetReader;
 pub use writer::TIFFDatasetWriter;

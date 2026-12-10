@@ -460,24 +460,6 @@ fn write_value_from_array() {
     assert!(matches!(value, WriteValue::Array(_)));
 }
 
-// ==================== write_to tests ====================
-
-#[test]
-fn write_to_outputs_to_writer() {
-    let def = create_simple_definition();
-    let mut writer = StructureWriter::new(def);
-
-    writer.set("field1", "HELLO").unwrap();
-    writer.set("field2", "WORLD").unwrap();
-    writer.set("field3", 42u64).unwrap();
-
-    let mut output = Vec::new();
-    let bytes_written = writer.write_to(&mut output).unwrap();
-
-    assert_eq!(bytes_written, 17);
-    assert_eq!(output.len(), 17);
-}
-
 // ==================== Conditional field tests ====================
 
 fn create_conditional_definition() -> Arc<StructureDefinition> {

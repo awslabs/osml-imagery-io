@@ -21,9 +21,7 @@
 //! - Only 1 (grayscale) or 3 (RGB) bands are supported
 //! - Only a single image asset per file
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use crate::assembly::reassemble_full_image;
@@ -68,10 +66,10 @@ impl JPEGDatasetWriter {
     ///
     /// The file is opened immediately and wrapped in a `BufWriter<File>`,
     /// then delegated to `new_with_output`.
-    pub fn new(path: impl AsRef<Path>) -> Result<Self, CodecError> {
-        let file = File::create(path.as_ref()).map_err(CodecError::Io)?;
-        let buf_writer = BufWriter::new(file);
-        Self::new_with_output(Box::new(buf_writer))
+    #[cfg(test)]
+    pub fn new(path: impl AsRef<std::path::Path>) -> Result<Self, CodecError> {
+        let file = std::fs::File::create(path.as_ref()).map_err(CodecError::Io)?;
+        Self::new_with_output(Box::new(std::io::BufWriter::new(file)))
     }
 
     /// Create a new writer targeting the given output writer.

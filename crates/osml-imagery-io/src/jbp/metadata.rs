@@ -65,6 +65,7 @@ impl JBPFileMetadataProvider {
     ///
     /// Eagerly parses all fields into a cached HashMap. The definition is consumed
     /// during construction and not retained.
+    #[cfg(test)]
     pub fn from_definition(definition: Arc<StructureDefinition>, raw_bytes: OwnedBuffer) -> Self {
         let fields = parse_fields_from_definition(&definition, raw_bytes.as_bytes(), None);
         Self {

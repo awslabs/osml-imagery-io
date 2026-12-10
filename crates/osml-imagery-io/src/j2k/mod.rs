@@ -20,28 +20,47 @@
 //!
 //! let codec = OpenJpegCodec::new();
 //! let params = J2KDecodeParams::default();
-//! let result = codec.decode(&codestream, &params)?;
+//! let result = codec.decode_tile(&codestream, 0, &params)?;
 //! ```
 
-// Codec trait and types (always available)
-mod codec;
+// Without `jpeg2000` only the format-sniffing signatures below remain, plus
+// the COMRAT vocabulary the NITF writer records (`comrat`, under `nitf`).
+#[cfg(feature = "jpeg2000")]
+pub(crate) mod codec;
+#[cfg(feature = "nitf")]
 pub mod comrat;
+#[cfg(feature = "jpeg2000")]
 pub mod markers;
 
 // Standalone reader/writer components
+#[cfg(feature = "jpeg2000")]
 pub(crate) mod image;
+#[cfg(feature = "jpeg2000")]
 pub(crate) mod metadata;
+#[cfg(feature = "jpeg2000")]
 pub(crate) mod reader;
+#[cfg(feature = "jpeg2000")]
 pub(crate) mod writer;
 
-pub use codec::{
-    J2KCodec, J2KCodecCapabilities, J2KDecodeParams, J2KDecodeResult, J2KEncodeParams,
-    J2KEncodeState,
-};
-pub use comrat::{generate_comrat, hints_to_comrat, J2KComrat, J2KEncodingHints};
+#[cfg(feature = "jpeg2000")]
+pub use codec::{J2KCodec, J2KDecodeParams};
+#[cfg(all(feature = "nitf", feature = "jpeg2000"))]
+pub use codec::{J2KEncodeParams, J2KEncodeState};
+#[cfg(all(feature = "nitf", feature = "jpeg2000"))]
+pub use comrat::J2KEncodingHints;
+
+/// JP2 file signature box (first 12 bytes of a JP2 file).
+/// Box length (4) + box type "jP  " (4) + signature (4).
+pub(crate) const JP2_SIGNATURE: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x0C, // Box length = 12
+    0x6A, 0x50, 0x20, 0x20, // Box type = "jP  "
+    0x0D, 0x0A, 0x87, 0x0A, // JP2 signature
+];
+
+/// J2K SOC (Start of Codestream) marker.
+pub(crate) const J2K_SOC: [u8; 2] = [0xFF, 0x4F];
 
 // Standalone reader/writer types
-pub use image::J2KImageAssetProvider;
 #[cfg(feature = "jpeg2000")]
 pub use reader::J2KDatasetReader;
 #[cfg(feature = "jpeg2000")]
@@ -58,7 +77,7 @@ pub(crate) mod ffi;
 mod openjpeg;
 
 #[cfg(feature = "jpeg2000")]
-pub use openjpeg::{get_j2k_codec, OpenJpegCodec, OpenJpegEncodeState};
+pub use openjpeg::get_j2k_codec;
 
 /// Decodes one JPEG 2000 chunk (see [`crate::codec::decode_tile`]).
 ///
@@ -78,7 +97,6 @@ pub(crate) fn decode_j2k_chunk(
     let codec = get_j2k_codec();
     let params = J2KDecodeParams {
         resolution_level: p.resolution_level,
-        region: None,
     };
     let result = match &p.main_header {
         Some(header) => {

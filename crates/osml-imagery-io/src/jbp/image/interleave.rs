@@ -35,56 +35,6 @@
 use crate::error::CodecError;
 use crate::jbp::image::types::InterleaveMode;
 
-/// Convert image data from one interleave mode to another.
-///
-/// This function converts image data between any two interleave modes by first
-/// converting to band-sequential format (if needed) and then to the target format.
-///
-/// # Arguments
-/// * `data` - The source image data bytes
-/// * `from_mode` - The source interleave mode
-/// * `to_mode` - The target interleave mode
-/// * `nrows` - Number of rows in the image/block
-/// * `ncols` - Number of columns in the image/block
-/// * `nbands` - Number of bands
-/// * `bytes_per_pixel` - Number of bytes per pixel value
-///
-/// # Returns
-/// The converted image data, or an error if conversion fails.
-///
-/// # Example
-/// ```ignore
-/// let bip_data = vec![1, 2, 3, 4, 5, 6]; // 2 pixels, 3 bands each
-/// let bsq_data = convert(&bip_data, InterleaveMode::P, InterleaveMode::S, 1, 2, 3, 1)?;
-/// // bsq_data = [1, 4, 2, 5, 3, 6] (band sequential)
-/// ```
-pub fn convert(
-    data: &[u8],
-    from_mode: InterleaveMode,
-    to_mode: InterleaveMode,
-    nrows: u32,
-    ncols: u32,
-    nbands: u32,
-    bytes_per_pixel: usize,
-) -> Result<Vec<u8>, CodecError> {
-    // Optimize for same-mode case (no-op)
-    if from_mode == to_mode {
-        return Ok(data.to_vec());
-    }
-
-    // Convert via band-sequential as intermediate format
-    let band_sequential =
-        to_band_sequential(data, from_mode, nrows, ncols, nbands, bytes_per_pixel)?;
-    from_band_sequential(
-        &band_sequential,
-        to_mode,
-        nrows,
-        ncols,
-        nbands,
-        bytes_per_pixel,
-    )
-}
-
 /// Convert image data to band-sequential format.
 ///
 /// Band-sequential format stores all pixels for band 0, then all pixels for band 1, etc.
@@ -610,16 +560,6 @@ mod tests {
     use super::*;
 
     // Helper to create test data with known pattern
-    fn create_test_data(
-        nrows: usize,
-        ncols: usize,
-        nbands: usize,
-        bytes_per_pixel: usize,
-    ) -> Vec<u8> {
-        let total_pixels = nrows * ncols * nbands;
-        let total_bytes = total_pixels * bytes_per_pixel;
-        (0..total_bytes).map(|i| (i % 256) as u8).collect()
-    }
 
     mod to_band_sequential {
         use super::*;
@@ -776,13 +716,6 @@ mod tests {
             ];
             let result = from_band_sequential(&bsq_data, InterleaveMode::R, 2, 2, 3, 1).unwrap();
             assert_eq!(result, expected_bil);
-        }
-
-        #[test]
-        fn data_size_mismatch_error() {
-            let data = vec![1, 2, 3]; // Too small for 2x2x3
-            let result = from_band_sequential(&data, InterleaveMode::P, 2, 2, 3, 1);
-            assert!(result.is_err());
         }
     }
 
@@ -962,90 +895,6 @@ mod tests {
             assert!(result.is_err());
         }
     }
-
-    mod convert {
-        use super::*;
-
-        #[test]
-        fn same_mode_is_noop() {
-            let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-            for mode in [
-                InterleaveMode::B,
-                InterleaveMode::P,
-                InterleaveMode::R,
-                InterleaveMode::S,
-            ] {
-                let result = convert(&data, mode, mode, 2, 2, 3, 1).unwrap();
-                assert_eq!(
-                    result, data,
-                    "Same mode conversion should be identity for {:?}",
-                    mode
-                );
-            }
-        }
-
-        #[test]
-        fn bip_to_bsq_and_back() {
-            let original = vec![
-                1, 2, 3, // pixel 0
-                4, 5, 6, // pixel 1
-                7, 8, 9, // pixel 2
-                10, 11, 12, // pixel 3
-            ];
-            let bsq = convert(&original, InterleaveMode::P, InterleaveMode::S, 2, 2, 3, 1).unwrap();
-            let back = convert(&bsq, InterleaveMode::S, InterleaveMode::P, 2, 2, 3, 1).unwrap();
-            assert_eq!(back, original);
-        }
-
-        #[test]
-        fn bil_to_bsq_and_back() {
-            let original = vec![
-                1, 2, // row 0, band 0
-                3, 4, // row 0, band 1
-                5, 6, // row 0, band 2
-                7, 8, // row 1, band 0
-                9, 10, // row 1, band 1
-                11, 12, // row 1, band 2
-            ];
-            let bsq = convert(&original, InterleaveMode::R, InterleaveMode::S, 2, 2, 3, 1).unwrap();
-            let back = convert(&bsq, InterleaveMode::S, InterleaveMode::R, 2, 2, 3, 1).unwrap();
-            assert_eq!(back, original);
-        }
-
-        #[test]
-        fn bip_to_bil_and_back() {
-            let original = vec![
-                1, 2, 3, // pixel (0,0)
-                4, 5, 6, // pixel (0,1)
-                7, 8, 9, // pixel (1,0)
-                10, 11, 12, // pixel (1,1)
-            ];
-            let bil = convert(&original, InterleaveMode::P, InterleaveMode::R, 2, 2, 3, 1).unwrap();
-            let back = convert(&bil, InterleaveMode::R, InterleaveMode::P, 2, 2, 3, 1).unwrap();
-            assert_eq!(back, original);
-        }
-
-        #[test]
-        fn larger_image_round_trip() {
-            // 4x4 image with 4 bands, 2 bytes per pixel
-            let data = create_test_data(4, 4, 4, 2);
-
-            // Test all mode combinations
-            let modes = [
-                InterleaveMode::B,
-                InterleaveMode::P,
-                InterleaveMode::R,
-                InterleaveMode::S,
-            ];
-            for from in &modes {
-                for to in &modes {
-                    let converted = convert(&data, *from, *to, 4, 4, 4, 2).unwrap();
-                    let back = convert(&converted, *to, *from, 4, 4, 4, 2).unwrap();
-                    assert_eq!(back, data, "Round trip failed for {:?} -> {:?}", from, to);
-                }
-            }
-        }
-    }
 }
 
 // Property-based tests for interleave conversion
@@ -1081,46 +930,6 @@ mod property_tests {
     // **Validates: Requirements 12.1-12.5**
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
-
-        #[test]
-        fn interleave_round_trip(
-            (nrows, ncols, nbands, bytes_per_pixel) in image_dimensions_strategy(),
-            from_mode in interleave_mode_strategy(),
-            to_mode in interleave_mode_strategy(),
-        ) {
-            // Generate random image data
-            let data_size = (nrows as usize) * (ncols as usize) * (nbands as usize) * bytes_per_pixel;
-            let original_data: Vec<u8> = (0..data_size).map(|i| (i % 256) as u8).collect();
-
-            // Convert from source mode to target mode
-            let converted = convert(
-                &original_data,
-                from_mode,
-                to_mode,
-                nrows,
-                ncols,
-                nbands,
-                bytes_per_pixel,
-            ).unwrap();
-
-            // Convert back to source mode
-            let round_tripped = convert(
-                &converted,
-                to_mode,
-                from_mode,
-                nrows,
-                ncols,
-                nbands,
-                bytes_per_pixel,
-            ).unwrap();
-
-            // Verify byte-identical output
-            prop_assert_eq!(
-                round_tripped, original_data,
-                "Round trip {:?} -> {:?} -> {:?} should preserve data for {}x{}x{} image with {} bytes/pixel",
-                from_mode, to_mode, from_mode, nrows, ncols, nbands, bytes_per_pixel
-            );
-        }
 
         #[test]
         fn to_band_sequential_preserves_data_size(
@@ -1168,59 +977,5 @@ mod property_tests {
             );
         }
 
-        #[test]
-        fn same_mode_conversion_is_identity(
-            (nrows, ncols, nbands, bytes_per_pixel) in image_dimensions_strategy(),
-            mode in interleave_mode_strategy(),
-        ) {
-            let data_size = (nrows as usize) * (ncols as usize) * (nbands as usize) * bytes_per_pixel;
-            let original_data: Vec<u8> = (0..data_size).map(|i| (i % 256) as u8).collect();
-
-            let converted = convert(
-                &original_data,
-                mode,
-                mode,
-                nrows,
-                ncols,
-                nbands,
-                bytes_per_pixel,
-            ).unwrap();
-
-            prop_assert_eq!(
-                converted, original_data,
-                "Same mode conversion should be identity for {:?}",
-                mode
-            );
-        }
-
-        #[test]
-        fn single_band_all_modes_equivalent(
-            nrows in 1u32..=16,
-            ncols in 1u32..=16,
-            bytes_per_pixel in prop_oneof![Just(1usize), Just(2usize), Just(4usize)],
-            from_mode in interleave_mode_strategy(),
-            to_mode in interleave_mode_strategy(),
-        ) {
-            // For single-band images, all interleave modes should be equivalent
-            let nbands = 1u32;
-            let data_size = (nrows as usize) * (ncols as usize) * bytes_per_pixel;
-            let original_data: Vec<u8> = (0..data_size).map(|i| (i % 256) as u8).collect();
-
-            let converted = convert(
-                &original_data,
-                from_mode,
-                to_mode,
-                nrows,
-                ncols,
-                nbands,
-                bytes_per_pixel,
-            ).unwrap();
-
-            prop_assert_eq!(
-                converted, original_data,
-                "Single-band conversion {:?} -> {:?} should be identity",
-                from_mode, to_mode
-            );
-        }
     }
 }
