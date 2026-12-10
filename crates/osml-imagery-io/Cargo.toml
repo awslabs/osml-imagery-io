@@ -24,7 +24,7 @@ default = ["tiff", "jpeg2000", "jpeg", "png", "dted", "nitf"]
 # JPEG-in-TIFF and the compression libraries).
 tiff = []
 # JPEG 2000 codestreams and JP2 files (OpenJPEG). Also enables NITF IC=C8/M8.
-jpeg2000 = []
+jpeg2000 = ["dep:osml-openjpeg-sys"]
 # JPEG files (libjpeg-turbo). Also enables NITF IC=C3/M3.
 jpeg = []
 # 12-bit JPEG (requires a separately compiled libjpeg12). Unfinished: the
@@ -36,8 +36,9 @@ png = ["dep:png"]
 dted = []
 # NITF/NSIF container and the embedded .ksy structure definitions.
 nitf = ["dep:serde", "dep:serde_yaml"]
-# Static linking of prebuilt native libraries (CI release builds). Replaced by
-# vendored builds in a later release.
+# Static linking of prebuilt libtiff and libjpeg-turbo (CI release builds).
+# OpenJPEG is linked by osml-openjpeg-sys, whose OSML_OPENJPEG_SYS_* variables
+# choose static linking. Retired once every library has its -sys crate.
 static = []
 
 [dependencies]
@@ -49,6 +50,7 @@ memmap2.workspace = true
 png = { workspace = true, optional = true }
 rayon.workspace = true
 bytes.workspace = true
+osml-openjpeg-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

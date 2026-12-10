@@ -20,6 +20,8 @@ dependencies:
 
   # Build tools (maturin from conda-forge — needed before `maturin develop`)
   - maturin>=1.7
+  # The osml-*-sys build scripts find the native libraries with pkg-config.
+  - pkg-config
   - pip
 
   # Documentation (conda-forge builds; not in the `docs` extra's pip form)

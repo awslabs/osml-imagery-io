@@ -46,7 +46,10 @@ fi
 # ---------------------------------------------------------------------------
 cd "$PROJECT_ROOT"
 
-export DEP_OPENJP2_ROOT="$PREFIX/openjpeg"
+# OpenJPEG is linked by osml-openjpeg-sys through its own static switches.
+export OSML_OPENJPEG_SYS_STATIC=1
+export OSML_OPENJPEG_SYS_LIB_DIR="$PREFIX/openjpeg/lib"
+export OSML_OPENJPEG_SYS_INCLUDE_DIR="$PREFIX/openjpeg/include/openjpeg-2.5"
 export DEP_JPEG_ROOT="$PREFIX/jpeg"
 export DEP_TIFF_ROOT="$PREFIX/tiff"
 export DEP_DEFLATE_ROOT="$PREFIX/libdeflate"
@@ -54,7 +57,7 @@ export DEP_ZSTD_ROOT="$PREFIX/zstd"
 export DEP_LERC_ROOT="$PREFIX/lerc"
 
 echo "Building wheel (${PROFILE:-debug})..."
-echo "  DEP_OPENJP2_ROOT=$DEP_OPENJP2_ROOT"
+echo "  OSML_OPENJPEG_SYS_LIB_DIR=$OSML_OPENJPEG_SYS_LIB_DIR"
 echo "  DEP_JPEG_ROOT=$DEP_JPEG_ROOT"
 echo "  DEP_TIFF_ROOT=$DEP_TIFF_ROOT"
 echo "  DEP_DEFLATE_ROOT=$DEP_DEFLATE_ROOT"

@@ -14,11 +14,14 @@ use std::ptr::NonNull;
 use crate::error::CodecError;
 use crate::owned_buffer::OwnedBuffer;
 
-use super::sys::{
-    self, opj_codec_t, opj_cparameters_t, opj_dparameters_t, opj_image_cmptparm_t, opj_image_t,
-    opj_stream_t, OPJ_CLRSPC_GRAY, OPJ_CLRSPC_SRGB, OPJ_CLRSPC_UNSPECIFIED, OPJ_CODEC_J2K,
-    OPJ_FALSE, OPJ_TRUE,
+use osml_openjpeg_sys::{
+    self as sys, opj_codec_t, opj_cparameters_t, opj_dparameters_t, opj_image_cmptparm_t,
+    opj_image_t, opj_stream_t, OPJ_CLRSPC_GRAY, OPJ_CLRSPC_SRGB, OPJ_CLRSPC_UNSPECIFIED,
+    OPJ_CODEC_J2K, OPJ_FALSE, OPJ_TRUE,
 };
+
+/// Size of OpenJPEG's internal stream buffer (1 MiB, the library default).
+pub(super) const STREAM_BUFFER_SIZE: usize = sys::OPJ_J2K_STREAM_CHUNK_SIZE as usize;
 
 // =============================================================================
 // Version Helpers
@@ -663,7 +666,7 @@ impl OjpStream {
     /// The returned stream holds a pointer to the data. The caller must ensure
     /// the data outlives the stream.
     pub fn from_memory_read(data: &[u8]) -> Result<Self, CodecError> {
-        let ptr = unsafe { sys::opj_stream_create(sys::OPJ_STREAM_DEFAULT_BUFFER_SIZE, OPJ_TRUE) };
+        let ptr = unsafe { sys::opj_stream_create(STREAM_BUFFER_SIZE, OPJ_TRUE) };
         if ptr.is_null() {
             return Err(CodecError::Decode("Failed to create read stream".into()));
         }
@@ -701,7 +704,7 @@ impl OjpStream {
     /// for a resident one). The `OwnedBuffer` is cheap to clone (refcount), so
     /// the stream owns its own handle for its whole lifetime.
     pub fn from_owned_buffer(buffer: OwnedBuffer) -> Result<Self, CodecError> {
-        let ptr = unsafe { sys::opj_stream_create(sys::OPJ_STREAM_DEFAULT_BUFFER_SIZE, OPJ_TRUE) };
+        let ptr = unsafe { sys::opj_stream_create(STREAM_BUFFER_SIZE, OPJ_TRUE) };
         if ptr.is_null() {
             return Err(CodecError::Decode("Failed to create read stream".into()));
         }
@@ -734,7 +737,7 @@ impl OjpStream {
 
     /// Create a memory write stream.
     pub fn new_memory_write() -> Result<Self, CodecError> {
-        let ptr = unsafe { sys::opj_stream_create(sys::OPJ_STREAM_DEFAULT_BUFFER_SIZE, OPJ_FALSE) };
+        let ptr = unsafe { sys::opj_stream_create(STREAM_BUFFER_SIZE, OPJ_FALSE) };
         if ptr.is_null() {
             return Err(CodecError::Encode("Failed to create write stream".into()));
         }
