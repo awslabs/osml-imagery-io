@@ -26,7 +26,7 @@ use crate::traits::metadata::MetadataProvider;
 use crate::traits::reader::DatasetReaderImpl;
 use crate::types::AssetType;
 
-use super::sys::TJSAMP_GRAY;
+use osml_libjpeg_turbo_sys::TJSAMP_GRAY;
 
 /// JPEG dataset reader implementing the `DatasetReader` trait.
 ///

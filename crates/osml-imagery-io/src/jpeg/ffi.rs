@@ -12,7 +12,9 @@ use std::ptr;
 
 use crate::error::CodecError;
 
-use super::sys::{self, tjhandle, TJPF_GRAY, TJPF_RGB, TJSAMP_420, TJSAMP_444, TJSAMP_GRAY};
+use osml_libjpeg_turbo_sys::{
+    self as sys, tjhandle, TJPF_GRAY, TJPF_RGB, TJSAMP_420, TJSAMP_444, TJSAMP_GRAY,
+};
 
 // =============================================================================
 // Thread-Local Error Storage
@@ -462,8 +464,10 @@ pub fn decompress_8bit(
 
 /// Compress 12-bit image data to JPEG format.
 ///
-/// Note: 12-bit JPEG requires the libjpeg API (not TurboJPEG).
-/// This is a placeholder that will be implemented when 12-bit support is needed.
+/// Note: 12-bit JPEG requires the libjpeg API (not TurboJPEG): libjpeg-turbo 3
+/// provides it as the `jpeg12_*` entry points in the same `libjpeg` that
+/// `osml-libjpeg-turbo-sys` links. This is a placeholder until the unfinished
+/// `jpeg-12bit` feature is completed.
 ///
 /// # Arguments
 /// * `src` - Source pixel data (u16 values packed as bytes, little-endian)
@@ -480,9 +484,8 @@ pub fn compress_12bit(
     _height: usize,
     _quality: u8,
 ) -> Result<Vec<u8>, CodecError> {
-    // 12-bit JPEG compression requires the libjpeg API with 12-bit precision.
-    // This is more complex and requires a specially compiled libjpeg library.
-    // For now, return an error indicating this is not yet implemented.
+    // 12-bit JPEG compression drives the libjpeg API with `data_precision = 12`
+    // and `jpeg12_write_scanlines`. Not yet implemented.
     Err(CodecError::Unsupported(
         "12-bit JPEG compression is not yet implemented".into(),
     ))
@@ -490,9 +493,10 @@ pub fn compress_12bit(
 
 /// Decompress 12-bit JPEG data.
 ///
-/// 12-bit JPEG requires a specially compiled libjpeg library with 12-bit sample
-/// precision (libjpeg12). The standard libjpeg/libjpeg-turbo libraries are
-/// compiled for 8-bit precision and cannot decode 12-bit JPEG streams.
+/// 12-bit JPEG cannot go through the TurboJPEG API, which is 8-bit only. It
+/// needs the libjpeg API's 12-bit entry points (`jpeg12_read_scanlines`), which
+/// libjpeg-turbo 3 builds into the same `libjpeg` that `osml-libjpeg-turbo-sys`
+/// links — no separately compiled library is needed.
 ///
 /// # Arguments
 /// * `jpeg_data` - The JPEG compressed data
@@ -506,31 +510,21 @@ pub fn compress_12bit(
 /// - 1.3: Decode 12-bit monochrome JPEG blocks
 ///
 /// # Note
-/// This function currently returns an error because 12-bit JPEG support requires
-/// linking against a specially compiled libjpeg12 library, which is not commonly
-/// available. To enable 12-bit support:
-/// 1. Compile libjpeg with `-DBITS_IN_JSAMPLE=12`
-/// 2. Link against the resulting library (typically named libjpeg12)
-/// 3. Enable the `jpeg-12bit` feature flag
+/// This function currently returns an error: the `jpeg-12bit` feature is
+/// unfinished, and the decode path below is not written yet.
 #[cfg(any(test, feature = "nitf"))]
 pub fn decompress_12bit(
     _jpeg_data: &[u8],
     _expected_width: usize,
     _expected_height: usize,
 ) -> Result<Vec<u8>, CodecError> {
-    // 12-bit JPEG decompression requires a specially compiled libjpeg library
-    // with 12-bit sample precision. The standard libjpeg/libjpeg-turbo libraries
-    // are compiled for 8-bit precision.
-    //
-    // To support 12-bit JPEG:
-    // 1. A separate libjpeg12 library must be compiled with BITS_IN_JSAMPLE=12
-    // 2. The library must be linked separately (it has different symbol names)
-    // 3. The jpeg12_read_scanlines function must be used instead of jpeg_read_scanlines
-    //
-    // For now, return an error indicating this limitation.
+    // To support 12-bit JPEG: jpeg_CreateDecompress + jpeg_mem_src +
+    // jpeg_read_header (which sets data_precision = 12), jpeg_start_decompress,
+    // then jpeg12_read_scanlines into J12SAMPLE rows instead of
+    // jpeg_read_scanlines.
     Err(CodecError::Unsupported(
-        "12-bit JPEG decompression requires a specially compiled libjpeg12 library. \
-         Standard libjpeg/libjpeg-turbo only supports 8-bit JPEG."
+        "12-bit JPEG decompression is not yet implemented (the jpeg-12bit feature is \
+         unfinished)"
             .into(),
     ))
 }
@@ -617,14 +611,25 @@ mod tests {
 
     #[test]
     fn test_12bit_decompress_not_implemented() {
-        // 12-bit JPEG requires a specially compiled libjpeg12 library
         let result = decompress_12bit(&[], 8, 8);
         assert!(result.is_err());
 
-        // Verify the error message mentions the library requirement
         if let Err(CodecError::Unsupported(msg)) = result {
-            assert!(msg.contains("libjpeg12") || msg.contains("12-bit"));
+            assert!(msg.contains("12-bit"));
         }
+    }
+
+    /// The 12-bit entry points come from the same libjpeg as the 8-bit API, so
+    /// `jpeg-12bit` needs no separately built library. Taking the addresses
+    /// makes the linker resolve them.
+    #[cfg(feature = "jpeg-12bit")]
+    #[test]
+    fn test_12bit_entry_points_link() {
+        let entry_points = [
+            sys::jpeg12_read_scanlines as usize,
+            sys::jpeg12_write_scanlines as usize,
+        ];
+        assert!(entry_points.iter().all(|&p| p != 0));
     }
 
     #[test]

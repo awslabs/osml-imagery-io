@@ -182,7 +182,7 @@ check_native_libs() {
                 echo_success "libjpeg-turbo ${jpeg_turbo_ver:-unknown} (JPEG_LIB_VERSION=$jpeg_lib_ver)"
             else
                 echo_error "libjpeg-turbo JPEG_LIB_VERSION=$jpeg_lib_ver, expected $EXPECTED_JPEG_LIB_VERSION"
-                echo "  The Rust FFI structs in src/jpeg/sys.rs are written for ABI version $EXPECTED_JPEG_LIB_VERSION."
+                echo "  The generated declarations in crates/osml-libjpeg-turbo-sys/src/lib.rs are for ABI version $EXPECTED_JPEG_LIB_VERSION."
                 echo "  The installed library uses ABI version $jpeg_lib_ver (struct layouts differ)."
                 echo "  This will cause incorrect field offsets when using the libjpeg API."
                 echo "  See docs/design/native-library-ffi.md for details."

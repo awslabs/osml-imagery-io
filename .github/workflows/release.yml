@@ -86,6 +86,7 @@ jobs:
           fetch_extract "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${LIBJPEG_TURBO_VERSION}/libjpeg-turbo-${LIBJPEG_TURBO_VERSION}.tar.gz"
           cmake -S "libjpeg-turbo-${LIBJPEG_TURBO_VERSION}" -B build-jpeg \
             -DCMAKE_INSTALL_PREFIX="${PREFIX}/jpeg" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DENABLE_SHARED=OFF \
             -DWITH_JPEG8=1 \
             -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
@@ -144,7 +145,9 @@ jobs:
           OSML_OPENJPEG_SYS_STATIC: "1"
           OSML_OPENJPEG_SYS_LIB_DIR: ${{ runner.temp }}/deps/openjpeg/lib
           OSML_OPENJPEG_SYS_INCLUDE_DIR: ${{ runner.temp }}/deps/openjpeg/include/openjpeg-2.5
-          DEP_JPEG_ROOT: ${{ runner.temp }}/deps/jpeg
+          OSML_LIBJPEG_TURBO_SYS_STATIC: "1"
+          OSML_LIBJPEG_TURBO_SYS_LIB_DIR: ${{ runner.temp }}/deps/jpeg/lib
+          OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR: ${{ runner.temp }}/deps/jpeg/include
           DEP_TIFF_ROOT: ${{ runner.temp }}/deps/tiff
           DEP_DEFLATE_ROOT: ${{ runner.temp }}/deps/libdeflate
           DEP_ZSTD_ROOT: ${{ runner.temp }}/deps/zstd
@@ -270,6 +273,7 @@ jobs:
             fetch_extract "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${LIBJPEG_TURBO_VERSION}/libjpeg-turbo-${LIBJPEG_TURBO_VERSION}.tar.gz"
             cmake -S "libjpeg-turbo-${LIBJPEG_TURBO_VERSION}" -B build-jpeg \
               -DCMAKE_INSTALL_PREFIX="${PREFIX}/jpeg" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
               -DENABLE_SHARED=OFF \
               -DWITH_JPEG8=1 \
               -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
@@ -327,7 +331,9 @@ jobs:
             export OSML_OPENJPEG_SYS_STATIC=1
             export OSML_OPENJPEG_SYS_LIB_DIR="${PREFIX}/openjpeg/lib"
             export OSML_OPENJPEG_SYS_INCLUDE_DIR="${PREFIX}/openjpeg/include/openjpeg-2.5"
-            export DEP_JPEG_ROOT="${PREFIX}/jpeg"
+            export OSML_LIBJPEG_TURBO_SYS_STATIC=1
+            export OSML_LIBJPEG_TURBO_SYS_LIB_DIR="${PREFIX}/jpeg/lib"
+            export OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR="${PREFIX}/jpeg/include"
             export DEP_TIFF_ROOT="${PREFIX}/tiff"
             export DEP_DEFLATE_ROOT="${PREFIX}/libdeflate"
             export DEP_ZSTD_ROOT="${PREFIX}/zstd"
@@ -340,7 +346,9 @@ jobs:
           OSML_OPENJPEG_SYS_STATIC: "1"
           OSML_OPENJPEG_SYS_LIB_DIR: /tmp/deps/openjpeg/lib
           OSML_OPENJPEG_SYS_INCLUDE_DIR: /tmp/deps/openjpeg/include/openjpeg-2.5
-          DEP_JPEG_ROOT: /tmp/deps/jpeg
+          OSML_LIBJPEG_TURBO_SYS_STATIC: "1"
+          OSML_LIBJPEG_TURBO_SYS_LIB_DIR: /tmp/deps/jpeg/lib
+          OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR: /tmp/deps/jpeg/include
           DEP_TIFF_ROOT: /tmp/deps/tiff
           DEP_DEFLATE_ROOT: /tmp/deps/libdeflate
           DEP_ZSTD_ROOT: /tmp/deps/zstd

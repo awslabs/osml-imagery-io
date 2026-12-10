@@ -106,6 +106,7 @@ if [[ ! -f "$PREFIX/jpeg/lib/libjpeg.a" ]]; then
     fetch_extract "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${LIBJPEG_TURBO_VERSION}/libjpeg-turbo-${LIBJPEG_TURBO_VERSION}.tar.gz"
     cmake -S "$BUILD_DIR/libjpeg-turbo-${LIBJPEG_TURBO_VERSION}" -B "$BUILD_DIR/build-jpeg" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX/jpeg" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
         -DENABLE_SHARED=OFF \
         -DWITH_JPEG8=1 \
         -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA

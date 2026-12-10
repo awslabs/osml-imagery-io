@@ -12,7 +12,10 @@
 //!
 //! # Feature Flags
 //!
-//! - `libjpeg-turbo` (default): Enables the libjpeg-turbo-based codec implementation
+//! - `jpeg` (default): Enables the libjpeg-turbo-based codec implementation,
+//!   linked through `osml-libjpeg-turbo-sys`
+//! - `jpeg-12bit` (off, unfinished): 12-bit JPEG through libjpeg-turbo's
+//!   `jpeg12_*` entry points
 //!
 //! # Example
 //!
@@ -41,9 +44,6 @@ pub use reader::JPEGDatasetReader;
 #[cfg(feature = "jpeg")]
 pub use writer::JPEGDatasetWriter;
 
-// FFI bindings (feature-gated)
-#[cfg(feature = "jpeg")]
-mod sys;
-
+// Safe wrappers over the raw declarations in `osml-libjpeg-turbo-sys`.
 #[cfg(feature = "jpeg")]
 pub(crate) mod ffi;

@@ -138,7 +138,7 @@ impl OwnedBuffer {
     }
 
     /// True if the buffer is empty.
-    #[cfg(any(test, feature = "tiff"))]
+    #[cfg(any(test, feature = "tiff", all(feature = "nitf", feature = "jpeg")))]
     pub fn is_empty(&self) -> bool {
         self.range.is_empty()
     }

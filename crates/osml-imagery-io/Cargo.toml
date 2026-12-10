@@ -26,9 +26,10 @@ tiff = []
 # JPEG 2000 codestreams and JP2 files (OpenJPEG). Also enables NITF IC=C8/M8.
 jpeg2000 = ["dep:osml-openjpeg-sys"]
 # JPEG files (libjpeg-turbo). Also enables NITF IC=C3/M3.
-jpeg = []
-# 12-bit JPEG (requires a separately compiled libjpeg12). Unfinished: the
-# encode/decode scaffolding is present but not wired into codec dispatch.
+jpeg = ["dep:osml-libjpeg-turbo-sys"]
+# 12-bit JPEG through libjpeg-turbo's jpeg12_* entry points (in the same
+# library as the 8-bit API). Unfinished: the encode/decode scaffolding is
+# present but not wired into codec dispatch.
 jpeg-12bit = ["jpeg"]
 # PNG reader and writer (pure Rust).
 png = ["dep:png"]
@@ -36,10 +37,12 @@ png = ["dep:png"]
 dted = []
 # NITF/NSIF container and the embedded .ksy structure definitions.
 nitf = ["dep:serde", "dep:serde_yaml"]
-# Static linking of prebuilt libtiff and libjpeg-turbo (CI release builds).
-# OpenJPEG is linked by osml-openjpeg-sys, whose OSML_OPENJPEG_SYS_* variables
-# choose static linking. Retired once every library has its -sys crate.
-static = []
+# Static linking of prebuilt libtiff and its compression libraries (CI release
+# builds). OpenJPEG and libjpeg-turbo are linked by their -sys crates, whose
+# OSML_*_SYS_* variables choose static linking. Retired once every library has
+# its -sys crate. Implies `jpeg`: the static libtiff calls libjpeg, which only
+# osml-libjpeg-turbo-sys links.
+static = ["jpeg"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
@@ -51,6 +54,7 @@ png = { workspace = true, optional = true }
 rayon.workspace = true
 bytes.workspace = true
 osml-openjpeg-sys = { workspace = true, optional = true }
+osml-libjpeg-turbo-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

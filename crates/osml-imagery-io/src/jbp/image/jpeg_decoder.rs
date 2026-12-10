@@ -894,8 +894,8 @@ mod tests {
     #[cfg(feature = "jpeg")]
     #[test]
     fn test_12bit_decode_returns_unsupported_error() {
-        // 12-bit JPEG decoding requires a specially compiled libjpeg12 library
-        // which is not commonly available. Verify we get a clear error message.
+        // 12-bit JPEG decoding is not implemented yet (the `jpeg-12bit` feature
+        // is unfinished). Verify we get a clear error message.
         let decoder =
             JpegBlockDecoder::new(12, 1, 8, 8, InterleaveMode::B, JpegColorSpace::Grayscale)
                 .unwrap();
@@ -905,11 +905,10 @@ mod tests {
         let result = decoder.decode_block(&fake_jpeg);
         assert!(result.is_err());
 
-        // Verify the error mentions the library requirement
         if let Err(CodecError::Unsupported(msg)) = result {
             assert!(
-                msg.contains("12-bit") || msg.contains("libjpeg12"),
-                "Error message should mention 12-bit or libjpeg12: {}",
+                msg.contains("12-bit"),
+                "Error message should mention 12-bit: {}",
                 msg
             );
         }

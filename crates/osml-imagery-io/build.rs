@@ -2,8 +2,8 @@
 //!
 //! This script handles:
 //! 1. Generating the built-in structure definitions table from `structures/`
-//! 2. Finding and linking libtiff and libjpeg-turbo. OpenJPEG is linked by the
-//!    `osml-openjpeg-sys` crate, never here.
+//! 2. Finding and linking libtiff. OpenJPEG and libjpeg-turbo are linked by the
+//!    `osml-openjpeg-sys` and `osml-libjpeg-turbo-sys` crates, never here.
 
 fn main() {
     // Generate built-in structure definitions (always, regardless of feature flags)
@@ -17,9 +17,6 @@ fn main() {
     // Dynamic linking path for local development
     #[cfg(all(not(feature = "static"), feature = "tiff"))]
     configure_libtiff();
-
-    #[cfg(all(not(feature = "static"), feature = "jpeg"))]
-    configure_libjpeg_turbo();
 }
 
 /// Scan `structures/` for `.ksy` files and generate a Rust source file
@@ -130,15 +127,18 @@ fn rerun_if_changed_recursive(dir: &std::path::Path) {
 
 /// Configure static linking of native C libraries for release wheel builds.
 ///
-/// Reads `DEP_JPEG_ROOT`, `DEP_TIFF_ROOT`, and the codec `DEP_*_ROOT` environment variables
+/// Reads `DEP_TIFF_ROOT` and the codec `DEP_*_ROOT` environment variables
 /// to locate pre-compiled static archives (.a files), then emits the appropriate
 /// `cargo:rustc-link-lib=static=...` and `cargo:rustc-link-search=native=...` directives.
+///
+/// libjpeg-turbo, which libtiff calls for JPEG-in-TIFF, is linked by
+/// `osml-libjpeg-turbo-sys` (set `OSML_LIBJPEG_TURBO_SYS_STATIC=1`). On Linux
+/// its archives are also listed again after libtiff here — see below.
 ///
 /// Panics with a descriptive error if any required env var is unset or a `.a` file is missing.
 #[cfg(feature = "static")]
 fn configure_static_linking() {
     let mut args: Vec<String> = Vec::new();
-    let jpeg_root = required_env("DEP_JPEG_ROOT", "libjpeg-turbo");
     let tiff_root = required_env("DEP_TIFF_ROOT", "libtiff");
     let deflate_root = required_env("DEP_DEFLATE_ROOT", "libdeflate");
     let zstd_root = required_env("DEP_ZSTD_ROOT", "zstd");
@@ -146,13 +146,7 @@ fn configure_static_linking() {
 
     // Search paths — include both lib/ and lib64/ for all libraries
     // since cmake may install to either depending on the platform.
-    for root in [
-        &jpeg_root,
-        &tiff_root,
-        &deflate_root,
-        &zstd_root,
-        &lerc_root,
-    ] {
+    for root in [&tiff_root, &deflate_root, &zstd_root, &lerc_root] {
         println!("cargo:rustc-link-search=native={}/lib", root);
         println!("cargo:rustc-link-search=native={}/lib64", root);
     }
@@ -167,8 +161,6 @@ fn configure_static_linking() {
     }
 
     // Verify static archives exist before linking
-    require_static_lib(&jpeg_root, "turbojpeg");
-    require_static_lib(&jpeg_root, "jpeg");
     require_static_lib(&tiff_root, "tiff");
     require_static_lib(&deflate_root, "deflate");
     require_static_lib(&zstd_root, "zstd");
@@ -188,8 +180,8 @@ fn configure_static_linking() {
         println!("cargo:rustc-link-lib=static=Lerc");
         println!("cargo:rustc-link-lib=static=zstd");
         println!("cargo:rustc-link-lib=static=deflate");
-        println!("cargo:rustc-link-lib=static=turbojpeg");
-        println!("cargo:rustc-link-lib=static=jpeg");
+        // libjpeg comes from osml-libjpeg-turbo-sys's bundled archives; ld64
+        // resolves archive members regardless of command-line order.
 
         // Transitive dependencies of libtiff and LERC
         println!("cargo:rustc-link-lib=z");
@@ -220,10 +212,30 @@ fn configure_static_linking() {
             find_static_lib(&lerc_root, "Lerc"),
             find_static_lib(&zstd_root, "zstd"),
             find_static_lib(&deflate_root, "deflate"),
-            find_static_lib(&jpeg_root, "turbojpeg"),
-            find_static_lib(&jpeg_root, "jpeg"),
         ] {
             link_arg(&mut args, lib);
+        }
+
+        // libjpeg-turbo is linked by osml-libjpeg-turbo-sys, but its archives
+        // reach the link line inside that crate's rlib, *before* these
+        // link-args — so GNU ld would have passed them by the time libtiff.a
+        // asks for jpeg_*. List the same archives again after libtiff. Only
+        // members still undefined are pulled from the second listing, so no
+        // object is linked twice. Removed when osml-libtiff-sys (which depends
+        // on osml-libjpeg-turbo-sys, and so links before it) takes libtiff over.
+        let turbojpeg_lib_dir = std::env::var("DEP_OSML_TURBOJPEG_LIB_DIR").unwrap_or_else(|_| {
+            panic!(
+                "static feature enabled but osml-libjpeg-turbo-sys reported no library \
+                 directory; set OSML_LIBJPEG_TURBO_SYS_STATIC=1 and \
+                 OSML_LIBJPEG_TURBO_SYS_LIB_DIR"
+            )
+        });
+        for name in ["turbojpeg", "jpeg"] {
+            let archive = std::path::Path::new(&turbojpeg_lib_dir).join(format!("lib{name}.a"));
+            if !archive.is_file() {
+                panic!("static feature enabled but {} not found", archive.display());
+            }
+            link_arg(&mut args, archive.to_string_lossy().into_owned());
         }
 
         // Transitive dependencies of libtiff and LERC. `--no-as-needed` keeps the
@@ -400,44 +412,4 @@ fn try_system_library_libtiff() -> bool {
     // Last resort: just try to link and let the linker find it
     println!("cargo:rustc-link-lib=tiff");
     true
-}
-
-/// Adds a search path for libjpeg-turbo. The libraries themselves are named by
-/// `#[link]` attributes in `src/jpeg/sys.rs`, so only the directory is needed
-/// here. Without this, a `jpeg`-only build relied on the libtiff search path.
-#[cfg(all(not(feature = "static"), feature = "jpeg"))]
-fn configure_libjpeg_turbo() {
-    if let Ok(output) = std::process::Command::new("pkg-config")
-        .args(["--libs-only-L", "libturbojpeg"])
-        .output()
-    {
-        if output.status.success() {
-            for flag in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-                if let Some(path) = flag.strip_prefix("-L") {
-                    println!("cargo:rustc-link-search=native={}", path);
-                }
-            }
-            return;
-        }
-    }
-
-    let conda = std::env::var("CONDA_PREFIX").map(|p| format!("{p}/lib"));
-    let candidates = conda.iter().map(String::as_str).chain([
-        "/usr/local/lib",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/opt/homebrew/lib",
-        "/opt/homebrew/opt/jpeg-turbo/lib",
-        "/usr/local/opt/jpeg-turbo/lib",
-    ]);
-    for dir in candidates {
-        let dir_path = std::path::Path::new(dir);
-        if ["libturbojpeg.dylib", "libturbojpeg.so", "libturbojpeg.a"]
-            .iter()
-            .any(|f| dir_path.join(f).exists())
-        {
-            println!("cargo:rustc-link-search=native={}", dir);
-            return;
-        }
-    }
 }
