@@ -8,8 +8,6 @@ description = "Geospatial image format codecs (NITF, GeoTIFF) for the OversightM
 readme = "../../README.md"
 keywords = ["geospatial", "nitf", "geotiff", "imagery", "remote-sensing"]
 categories = ["multimedia::images", "science::geo"]
-# Carries no metadata any more; removed together with the `static` feature.
-links = "osml_imagery_io_native"
 
 [lib]
 name = "osml_imagery_io"
@@ -38,10 +36,6 @@ png = ["dep:png"]
 dted = []
 # NITF/NSIF container and the embedded .ksy structure definitions.
 nitf = ["dep:serde", "dep:serde_yaml"]
-# No effect: every native library is linked by its -sys crate, whose
-# OSML_*_SYS_* variables choose static linking. Kept only until the release
-# tooling stops passing it.
-static = []
 
 [dependencies]
 serde = { workspace = true, optional = true }

@@ -14,11 +14,11 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Required for building as a Python extension; must be off for `cargo test`.
 extension-module = ["pyo3/extension-module"]
-# No effect (see the core crate's `static`); kept until the release tooling stops passing it.
-static = ["osml-imagery-io/static"]
 
 [dependencies]
 # The wheel ships every format: features are a Rust-consumer concern only.
+# Linking is chosen by each -sys crate's OSML_*_SYS_* variables, which the
+# release build sets (see scripts/build-wheel.sh).
 osml-imagery-io = { workspace = true, features = ["tiff", "jpeg2000", "jpeg", "png", "dted", "nitf"] }
 pyo3.workspace = true
 numpy.workspace = true

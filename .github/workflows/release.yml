@@ -144,7 +144,7 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --features static,extension-module
+          args: --release --features extension-module
         env:
           OSML_OPENJPEG_SYS_STATIC: "1"
           OSML_OPENJPEG_SYS_LIB_DIR: ${{ runner.temp }}/deps/openjpeg/lib
@@ -181,7 +181,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: "2_28"
-          args: --release --features static,extension-module
+          args: --release --features extension-module
           before-script-linux: |
             set -euo pipefail
 

@@ -67,7 +67,7 @@ echo "  OSML_LIBJPEG_TURBO_SYS_LIB_DIR=$OSML_LIBJPEG_TURBO_SYS_LIB_DIR"
 echo "  OSML_LIBTIFF_SYS_LIB_DIR=$OSML_LIBTIFF_SYS_LIB_DIR"
 echo ""
 
-maturin build $PROFILE --features static,extension-module
+maturin build $PROFILE --features extension-module
 
 echo ""
 echo "Wheel(s) built:"
