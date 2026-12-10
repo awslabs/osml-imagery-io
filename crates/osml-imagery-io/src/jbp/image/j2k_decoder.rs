@@ -87,8 +87,6 @@ pub struct Jpeg2000BlockDecoder {
     /// for sample type, so this is retained for completeness but not read back.
     #[allow(dead_code)]
     pvtype: PixelValueType,
-    /// Compression type (C8, CD, M8, or MD)
-    ic: String,
     /// Whether this is a masked image (IC=M8 or MD)
     is_masked: bool,
     /// COMRAT value
@@ -262,7 +260,6 @@ impl Jpeg2000BlockDecoder {
             nbands,
             nbpp,
             pvtype,
-            ic,
             is_masked,
             comrat,
             codec,
@@ -449,10 +446,7 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
         // Calculate tile index (row-major order, same as encoder)
         let tile_index = block_row * num_tiles_x + block_col;
 
-        let params = J2KDecodeParams {
-            resolution_level,
-            region: None,
-        };
+        let params = J2KDecodeParams { resolution_level };
 
         // Decode the specific tile
         let result = if self.decode_header.is_some() {
@@ -561,14 +555,6 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
         }
     }
 
-    /// Get the compression type identifier.
-    ///
-    /// # Returns
-    /// "C8" for JPEG 2000 Part 1, "CD" for HTJ2K Part 15.
-    fn compression_type(&self) -> &str {
-        &self.ic
-    }
-
     /// Get the number of resolution levels.
     ///
     /// JPEG 2000 supports multi-resolution decoding. Level 0 is full resolution,
@@ -660,10 +646,7 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
 
         // Decode the block codestream
         // For masked images, each block is a single-tile codestream, so tile_index is 0
-        let params = crate::j2k::J2KDecodeParams {
-            resolution_level,
-            region: None,
-        };
+        let params = crate::j2k::J2KDecodeParams { resolution_level };
 
         let result = self
             .codec
@@ -761,7 +744,7 @@ mod tests {
     /// Mock codec for testing without OpenJPEG dependency
     struct MockJ2KCodec {
         htj2k_support: bool,
-        decode_result: Option<crate::j2k::J2KDecodeResult>,
+        decode_result: Option<crate::j2k::codec::J2KDecodeResult>,
         tile_info: (u32, u32, u32, u32), // (tile_width, tile_height, num_tiles_x, num_tiles_y)
     }
 
@@ -788,14 +771,13 @@ mod tests {
         ) -> Self {
             let bytes_per_pixel = (bits_per_component as usize).div_ceil(8);
             let data_size = (width * height * num_components) as usize * bytes_per_pixel;
-            self.decode_result = Some(crate::j2k::J2KDecodeResult {
+            self.decode_result = Some(crate::j2k::codec::J2KDecodeResult {
                 data: vec![0u8; data_size],
                 width,
                 height,
                 num_components,
                 bits_per_component,
                 is_signed: false,
-                num_resolution_levels: 6,
             });
             // Update tile info to match - single tile covering the whole image
             self.tile_info = (width, height, 1, 1);
@@ -815,23 +797,13 @@ mod tests {
     }
 
     impl J2KCodec for MockJ2KCodec {
-        fn capabilities(&self) -> crate::j2k::J2KCodecCapabilities {
-            crate::j2k::J2KCodecCapabilities {
+        fn capabilities(&self) -> crate::j2k::codec::J2KCodecCapabilities {
+            crate::j2k::codec::J2KCodecCapabilities {
                 max_bit_depth: 38,
                 htj2k_decode: self.htj2k_support,
                 htj2k_encode: self.htj2k_support,
                 name: "MockCodec",
             }
-        }
-
-        fn decode(
-            &self,
-            _codestream: &[u8],
-            _params: &J2KDecodeParams,
-        ) -> Result<crate::j2k::J2KDecodeResult, CodecError> {
-            self.decode_result
-                .clone()
-                .ok_or_else(|| CodecError::Decode("Mock decode not configured".into()))
         }
 
         fn start_encode(
@@ -847,14 +819,6 @@ mod tests {
             Ok(6)
         }
 
-        fn get_dimensions(&self, _codestream: &[u8]) -> Result<(u32, u32, u32), CodecError> {
-            if let Some(ref result) = self.decode_result {
-                Ok((result.width, result.height, result.num_components))
-            } else {
-                Err(CodecError::Decode("Mock dimensions not configured".into()))
-            }
-        }
-
         fn get_tile_info(&self, _codestream: &[u8]) -> Result<(u32, u32, u32, u32), CodecError> {
             Ok(self.tile_info)
         }
@@ -864,7 +828,7 @@ mod tests {
             _codestream: &[u8],
             tile_index: u32,
             _params: &J2KDecodeParams,
-        ) -> Result<crate::j2k::J2KDecodeResult, CodecError> {
+        ) -> Result<crate::j2k::codec::J2KDecodeResult, CodecError> {
             let (tile_width, tile_height, num_tiles_x, num_tiles_y) = self.tile_info;
             let total_tiles = num_tiles_x * num_tiles_y;
 
@@ -881,14 +845,13 @@ mod tests {
                 let bytes_per_pixel = (result.bits_per_component as usize).div_ceil(8);
                 let data_size =
                     (tile_width * tile_height * result.num_components) as usize * bytes_per_pixel;
-                Ok(crate::j2k::J2KDecodeResult {
+                Ok(crate::j2k::codec::J2KDecodeResult {
                     data: vec![0u8; data_size],
                     width: tile_width,
                     height: tile_height,
                     num_components: result.num_components,
                     bits_per_component: result.bits_per_component,
                     is_signed: result.is_signed,
-                    num_resolution_levels: result.num_resolution_levels,
                 })
             } else {
                 Err(CodecError::Decode("Mock decode not configured".into()))
@@ -965,7 +928,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1000,7 +962,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1022,7 +983,7 @@ mod tests {
     fn test_compression_type_c8() {
         let codec = Arc::new(MockJ2KCodec::new());
 
-        let decoder = Jpeg2000BlockDecoder {
+        let _decoder = Jpeg2000BlockDecoder {
             codestream: create_mock_codestream(),
             nrows: 64,
             ncols: 64,
@@ -1031,7 +992,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1041,15 +1001,13 @@ mod tests {
             first_sot_offset: None,
             tile_part_table: OnceLock::new(),
         };
-
-        assert_eq!(decoder.compression_type(), "C8");
     }
 
     #[test]
     fn test_compression_type_cd() {
         let codec = Arc::new(MockJ2KCodec::new().with_htj2k_support());
 
-        let decoder = Jpeg2000BlockDecoder {
+        let _decoder = Jpeg2000BlockDecoder {
             codestream: create_mock_codestream(),
             nrows: 64,
             ncols: 64,
@@ -1058,7 +1016,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "CD".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1068,8 +1025,6 @@ mod tests {
             first_sot_offset: None,
             tile_part_table: OnceLock::new(),
         };
-
-        assert_eq!(decoder.compression_type(), "CD");
     }
 
     #[test]
@@ -1085,7 +1040,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1113,7 +1067,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1166,7 +1119,6 @@ mod tests {
             nbands: 3,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "M8".to_string(),
             is_masked: true,
             comrat: None,
             codec,
@@ -1264,7 +1216,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1316,7 +1267,6 @@ mod tests {
             nbands: 3,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1354,7 +1304,6 @@ mod tests {
             nbands: 3,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1398,7 +1347,6 @@ mod tests {
             nbands: 3,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1432,7 +1380,6 @@ mod tests {
             nbands: 3,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1465,7 +1412,6 @@ mod tests {
             nbands: 1,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,
@@ -1494,7 +1440,6 @@ mod tests {
             nbands: 3,
             nbpp: 8,
             pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
             is_masked: false,
             comrat: None,
             codec,

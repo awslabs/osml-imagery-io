@@ -170,32 +170,6 @@ impl J2KComrat {
             J2KComrat::Unknown => "----".to_string(),
         }
     }
-
-    /// Check if this COMRAT represents lossless compression.
-    ///
-    /// # Returns
-    /// `true` if numerically lossless, `false` otherwise.
-    pub fn is_lossless(&self) -> bool {
-        matches!(self, J2KComrat::NumericallyLossless)
-    }
-
-    /// Get the approximate bits per pixel for this COMRAT.
-    ///
-    /// For numerically lossless, returns `None` as the bpp varies by image content.
-    /// For visually lossless, returns an estimated bpp based on typical ratios.
-    /// For target bpp, returns the specified value.
-    pub fn bits_per_pixel(&self) -> Option<f32> {
-        match self {
-            J2KComrat::NumericallyLossless => None,
-            J2KComrat::VisuallyLossless(quality) => {
-                // Rough estimate: visually lossless typically achieves 2-4 bpp
-                // Higher quality factor = higher bpp
-                Some(quality.clamp(0.5, 8.0))
-            }
-            J2KComrat::TargetBpp(bpp) => Some(*bpp),
-            J2KComrat::Unknown => None,
-        }
-    }
 }
 
 impl fmt::Display for J2KComrat {
@@ -227,17 +201,20 @@ pub struct J2KEncodingHints {
     ///
     /// Determines the number of resolution levels available in the codestream.
     /// More levels = more resolution options but slightly larger file.
+    #[cfg(any(test, feature = "jpeg2000"))]
     pub decomposition_levels: u8,
 
     /// Number of quality layers (default 1).
     ///
     /// Multiple quality layers allow progressive quality refinement.
+    #[cfg(any(test, feature = "jpeg2000"))]
     pub quality_layers: u8,
 
     /// Use HTJ2K (Part 15) encoding.
     ///
     /// HTJ2K provides faster encoding/decoding at the cost of slightly
     /// reduced compression efficiency.
+    #[cfg(any(test, feature = "jpeg2000"))]
     pub htj2k: bool,
 }
 
@@ -246,8 +223,11 @@ impl Default for J2KEncodingHints {
         Self {
             compression_ratio: Some(10.0),
             lossless: false,
+            #[cfg(any(test, feature = "jpeg2000"))]
             decomposition_levels: 5,
+            #[cfg(any(test, feature = "jpeg2000"))]
             quality_layers: 1,
+            #[cfg(any(test, feature = "jpeg2000"))]
             htj2k: false,
         }
     }
@@ -255,6 +235,7 @@ impl Default for J2KEncodingHints {
 
 impl J2KEncodingHints {
     /// Create hints for lossless compression.
+    #[cfg(test)]
     pub fn lossless() -> Self {
         Self {
             compression_ratio: None,
@@ -269,6 +250,7 @@ impl J2KEncodingHints {
     ///
     /// # Arguments
     /// * `ratio` - Target compression ratio (e.g., 10.0 for 10:1)
+    #[cfg(test)]
     pub fn lossy(ratio: f64) -> Self {
         Self {
             compression_ratio: Some(ratio),
@@ -283,6 +265,7 @@ impl J2KEncodingHints {
     ///
     /// # Arguments
     /// * `lossless` - Whether to use lossless compression
+    #[cfg(any(test, feature = "jpeg2000"))]
     pub fn htj2k(lossless: bool) -> Self {
         Self {
             compression_ratio: if lossless { None } else { Some(10.0) },
@@ -348,26 +331,6 @@ pub fn generate_comrat(hints: &J2KEncodingHints) -> String {
     } else {
         // Default to lossless if no ratio specified
         "N1.0".to_string()
-    }
-}
-
-/// Generate a J2KComrat enum from encoding hints.
-///
-/// Similar to `generate_comrat` but returns the enum type instead of a string.
-///
-/// # Arguments
-/// * `hints` - The encoding hints specifying compression parameters
-///
-/// # Returns
-/// The corresponding J2KComrat value.
-pub fn hints_to_comrat(hints: &J2KEncodingHints) -> J2KComrat {
-    if hints.lossless {
-        J2KComrat::NumericallyLossless
-    } else if let Some(ratio) = hints.compression_ratio {
-        let bpp = (8.0 / ratio) as f32;
-        J2KComrat::TargetBpp(bpp.clamp(0.0, 99.9))
-    } else {
-        J2KComrat::NumericallyLossless
     }
 }
 
@@ -614,22 +577,6 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // hints_to_comrat tests
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn test_hints_to_comrat_lossless() {
-        let hints = J2KEncodingHints::lossless();
-        assert_eq!(hints_to_comrat(&hints), J2KComrat::NumericallyLossless);
-    }
-
-    #[test]
-    fn test_hints_to_comrat_lossy() {
-        let hints = J2KEncodingHints::lossy(10.0);
-        assert_eq!(hints_to_comrat(&hints), J2KComrat::TargetBpp(0.8));
-    }
-
-    // -------------------------------------------------------------------------
     // Edge case tests (for task 4.3)
     // -------------------------------------------------------------------------
 
@@ -658,23 +605,6 @@ mod tests {
     fn test_parse_only_whitespace() {
         let result = J2KComrat::parse("    ");
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_is_lossless() {
-        assert!(J2KComrat::NumericallyLossless.is_lossless());
-        assert!(!J2KComrat::VisuallyLossless(1.0).is_lossless());
-        assert!(!J2KComrat::TargetBpp(0.5).is_lossless());
-        assert!(!J2KComrat::Unknown.is_lossless());
-    }
-
-    #[test]
-    fn test_bits_per_pixel() {
-        assert!(J2KComrat::NumericallyLossless.bits_per_pixel().is_none());
-        assert_eq!(J2KComrat::TargetBpp(0.5).bits_per_pixel(), Some(0.5));
-        // Visually lossless returns clamped quality factor
-        assert!(J2KComrat::VisuallyLossless(2.0).bits_per_pixel().is_some());
-        assert!(J2KComrat::Unknown.bits_per_pixel().is_none());
     }
 
     #[test]

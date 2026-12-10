@@ -25,7 +25,6 @@ pub struct Uhl {
 /// Parsed Data Set Identification record (648 bytes).
 #[derive(Debug, Clone)]
 pub struct Dsi {
-    pub security_code: String,
     pub product_level: String,
     pub edition_number: String,
     pub compilation_date: String,
@@ -100,7 +99,6 @@ impl Dsi {
             )));
         }
 
-        let security_code = ascii_field(dsi, 3, 1);
         let product_level = ascii_field(dsi, 59, 5);
         let edition_number = ascii_field(dsi, 87, 2);
         let compilation_date = ascii_field(dsi, 93, 4);
@@ -110,7 +108,6 @@ impl Dsi {
         let partial_cell_indicator = ascii_field(dsi, 289, 2);
 
         Ok(Dsi {
-            security_code,
             product_level,
             edition_number,
             compilation_date,
@@ -490,7 +487,6 @@ mod tests {
         data[dsi_start + 289..dsi_start + 291].copy_from_slice(b"00");
 
         let result = Dsi::parse(&data).unwrap();
-        assert_eq!(result.security_code, "U");
         assert_eq!(result.product_level, "DTED1");
         assert_eq!(result.edition_number, "02");
         assert_eq!(result.compilation_date, "0502");

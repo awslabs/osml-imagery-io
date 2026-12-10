@@ -6,6 +6,7 @@
 use std::str::FromStr;
 
 use crate::error::CodecError;
+#[cfg(any(test, feature = "nitf"))]
 use crate::types::PixelType;
 
 /// Pixel value type (PVTYPE field) indicating the data type of pixel values.
@@ -55,6 +56,7 @@ impl PixelValueType {
     }
 
     /// Convert to `PixelType` based on NBPP (number of bits per pixel).
+    #[cfg(any(test, feature = "nitf"))]
     pub fn to_pixel_type(self, nbpp: u8) -> PixelType {
         match self {
             PixelValueType::UnsignedInt => match nbpp {
@@ -82,6 +84,7 @@ impl PixelValueType {
     }
 }
 
+#[cfg(any(test, all(feature = "nitf", feature = "jpeg")))]
 /// Image representation (IREP field) describing how the image should be displayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageRepresentation {
@@ -105,6 +108,7 @@ pub enum ImageRepresentation {
     YCbCr601,
 }
 
+#[cfg(any(test, all(feature = "nitf", feature = "jpeg")))]
 impl FromStr for ImageRepresentation {
     type Err = CodecError;
 
@@ -121,34 +125,6 @@ impl FromStr for ImageRepresentation {
             "VPH" => Ok(ImageRepresentation::Vph),
             "YCbCr601" => Ok(ImageRepresentation::YCbCr601),
             _ => Err(CodecError::Parse(format!("Invalid IREP value: '{}'", s))),
-        }
-    }
-}
-
-impl ImageRepresentation {
-    /// Convert to IREP string for writing (8 characters, space-padded).
-    pub fn to_str(self) -> &'static str {
-        match self {
-            ImageRepresentation::Mono => "MONO    ",
-            ImageRepresentation::Rgb => "RGB     ",
-            ImageRepresentation::RgbLut => "RGB/LUT ",
-            ImageRepresentation::Multi => "MULTI   ",
-            ImageRepresentation::NoDisplay => "NODISPLY",
-            ImageRepresentation::NVector => "NVECTOR ",
-            ImageRepresentation::Polar => "POLAR   ",
-            ImageRepresentation::Vph => "VPH     ",
-            ImageRepresentation::YCbCr601 => "YCbCr601",
-        }
-    }
-
-    /// Get the expected band count for this representation.
-    pub fn expected_band_count(&self) -> Option<usize> {
-        match self {
-            ImageRepresentation::Mono => Some(1),
-            ImageRepresentation::Rgb => Some(3),
-            ImageRepresentation::RgbLut => Some(1),
-            ImageRepresentation::YCbCr601 => Some(3),
-            _ => None,
         }
     }
 }
@@ -230,141 +206,9 @@ impl PixelJustification {
     }
 }
 
-/// Look-up table for indexed color mapping.
-///
-/// A LUT maps pixel values to display values. In NITF, each band can have
-/// up to 4 LUTs, and for RGB/LUT images, there are typically 3 LUTs (R, G, B).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LookUpTable {
-    /// LUT entries (raw bytes)
-    pub entries: Vec<u8>,
-}
-
-impl LookUpTable {
-    /// Create a new LookUpTable from raw bytes.
-    ///
-    /// # Arguments
-    /// * `data` - The raw LUT data bytes
-    ///
-    /// # Returns
-    /// A new `LookUpTable` containing the provided data.
-    pub fn from_bytes(data: &[u8]) -> Self {
-        Self {
-            entries: data.to_vec(),
-        }
-    }
-
-    /// Apply the LUT to a pixel value.
-    ///
-    /// # Arguments
-    /// * `value` - The pixel value to look up (index into the LUT)
-    ///
-    /// # Returns
-    /// The mapped value from the LUT, or an error if the value exceeds the LUT size.
-    pub fn apply(&self, value: u8) -> Result<u8, CodecError> {
-        let index = value as usize;
-        if index >= self.entries.len() {
-            return Err(CodecError::Parse(format!(
-                "LUT index {} out of range (LUT size: {})",
-                index,
-                self.entries.len()
-            )));
-        }
-        Ok(self.entries[index])
-    }
-
-    /// Get the number of entries in the LUT.
-    ///
-    /// # Returns
-    /// The number of entries in the LUT.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Check if the LUT is empty.
-    ///
-    /// # Returns
-    /// `true` if the LUT has no entries, `false` otherwise.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Get the raw bytes of the LUT.
-    ///
-    /// # Returns
-    /// A slice of the LUT entries.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.entries
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // LookUpTable tests
-    mod look_up_table {
-        use super::*;
-
-        #[test]
-        fn from_bytes_creates_lut() {
-            let data = vec![0, 10, 20, 30, 40];
-            let lut = LookUpTable::from_bytes(&data);
-            assert_eq!(lut.len(), 5);
-            assert_eq!(lut.entries, data);
-        }
-
-        #[test]
-        fn from_bytes_empty() {
-            let lut = LookUpTable::from_bytes(&[]);
-            assert!(lut.is_empty());
-            assert_eq!(lut.len(), 0);
-        }
-
-        #[test]
-        fn apply_valid_index() {
-            let data = vec![100, 150, 200, 250];
-            let lut = LookUpTable::from_bytes(&data);
-
-            assert_eq!(lut.apply(0).unwrap(), 100);
-            assert_eq!(lut.apply(1).unwrap(), 150);
-            assert_eq!(lut.apply(2).unwrap(), 200);
-            assert_eq!(lut.apply(3).unwrap(), 250);
-        }
-
-        #[test]
-        fn apply_out_of_range() {
-            let data = vec![100, 150, 200];
-            let lut = LookUpTable::from_bytes(&data);
-
-            assert!(lut.apply(3).is_err());
-            assert!(lut.apply(255).is_err());
-        }
-
-        #[test]
-        fn apply_empty_lut() {
-            let lut = LookUpTable::from_bytes(&[]);
-            assert!(lut.apply(0).is_err());
-        }
-
-        #[test]
-        fn as_bytes_returns_entries() {
-            let data = vec![1, 2, 3, 4, 5];
-            let lut = LookUpTable::from_bytes(&data);
-            assert_eq!(lut.as_bytes(), &data[..]);
-        }
-
-        #[test]
-        fn len_and_is_empty() {
-            let lut = LookUpTable::from_bytes(&[1, 2, 3]);
-            assert_eq!(lut.len(), 3);
-            assert!(!lut.is_empty());
-
-            let empty_lut = LookUpTable::from_bytes(&[]);
-            assert_eq!(empty_lut.len(), 0);
-            assert!(empty_lut.is_empty());
-        }
-    }
 
     // PixelValueType tests
     mod pixel_value_type {
@@ -517,36 +361,6 @@ mod tests {
         fn from_str_invalid() {
             assert!(ImageRepresentation::from_str("INVALID").is_err());
             assert!(ImageRepresentation::from_str("").is_err());
-        }
-
-        #[test]
-        fn to_str_round_trip() {
-            let variants = [
-                ImageRepresentation::Mono,
-                ImageRepresentation::Rgb,
-                ImageRepresentation::RgbLut,
-                ImageRepresentation::Multi,
-                ImageRepresentation::NoDisplay,
-                ImageRepresentation::NVector,
-                ImageRepresentation::Polar,
-                ImageRepresentation::Vph,
-                ImageRepresentation::YCbCr601,
-            ];
-            for variant in variants {
-                assert_eq!(
-                    ImageRepresentation::from_str(variant.to_str()).unwrap(),
-                    variant
-                );
-            }
-        }
-
-        #[test]
-        fn expected_band_count() {
-            assert_eq!(ImageRepresentation::Mono.expected_band_count(), Some(1));
-            assert_eq!(ImageRepresentation::Rgb.expected_band_count(), Some(3));
-            assert_eq!(ImageRepresentation::RgbLut.expected_band_count(), Some(1));
-            assert_eq!(ImageRepresentation::YCbCr601.expected_band_count(), Some(3));
-            assert_eq!(ImageRepresentation::Multi.expected_band_count(), None);
         }
     }
 

@@ -45,36 +45,37 @@ pub struct StructValue<'a> {
 
 impl<'a> Value<'a> {
     /// Create a string value from a borrowed string slice.
+    #[cfg(test)]
     pub fn from_borrowed(s: &'a str) -> Self {
         Value::String(Cow::Borrowed(s))
     }
 
-    /// Create a string value from an owned string.
-    pub fn from_string(s: String) -> Self {
-        Value::String(Cow::Owned(s))
-    }
-
     /// Create a bytes value from a byte slice.
+    #[cfg(test)]
     pub fn from_bytes(bytes: &'a [u8]) -> Self {
         Value::Bytes(bytes)
     }
 
     /// Create an unsigned integer value.
+    #[cfg(test)]
     pub fn from_unsigned(n: u64) -> Self {
         Value::Unsigned(n)
     }
 
     /// Create a signed integer value.
+    #[cfg(test)]
     pub fn from_signed(n: i64) -> Self {
         Value::Signed(n)
     }
 
     /// Create a float value.
+    #[cfg(test)]
     pub fn from_float(f: f64) -> Self {
         Value::Float(f)
     }
 
     /// Create an array value.
+    #[cfg(test)]
     pub fn from_array(values: Vec<Value<'a>>) -> Self {
         Value::Array(values)
     }
@@ -150,6 +151,7 @@ impl<'a> Value<'a> {
     /// # Arguments
     ///
     /// * `pad_char` - The padding character to trim from the end
+    #[cfg(test)]
     pub fn as_str_with_pad(&self, pad_char: char) -> Result<&str, ConversionError> {
         match self {
             Value::String(cow) => Ok(cow.trim_end_matches(pad_char)),
@@ -200,6 +202,7 @@ impl<'a> Value<'a> {
     /// let negative = Value::from_borrowed("-456");
     /// assert_eq!(negative.as_i64().unwrap(), -456);
     /// ```
+    #[cfg(test)]
     pub fn as_i64(&self) -> Result<i64, ConversionError> {
         match self {
             Value::String(cow) => {
@@ -345,6 +348,7 @@ impl<'a> Value<'a> {
     /// let int_value = Value::from_borrowed("42");
     /// assert_eq!(int_value.as_f64().unwrap(), 42.0);
     /// ```
+    #[cfg(test)]
     pub fn as_f64(&self) -> Result<f64, ConversionError> {
         match self {
             Value::String(cow) => {
@@ -427,26 +431,31 @@ impl<'a> Value<'a> {
     }
 
     /// Check if this value is a string type.
+    #[cfg(test)]
     pub fn is_string(&self) -> bool {
         matches!(self, Value::String(_))
     }
 
     /// Check if this value is a bytes type.
+    #[cfg(test)]
     pub fn is_bytes(&self) -> bool {
         matches!(self, Value::Bytes(_))
     }
 
     /// Check if this value is an unsigned integer type.
+    #[cfg(test)]
     pub fn is_unsigned(&self) -> bool {
         matches!(self, Value::Unsigned(_))
     }
 
     /// Check if this value is a signed integer type.
+    #[cfg(test)]
     pub fn is_signed(&self) -> bool {
         matches!(self, Value::Signed(_))
     }
 
     /// Check if this value is a float type.
+    #[cfg(test)]
     pub fn is_float(&self) -> bool {
         matches!(self, Value::Float(_))
     }
@@ -457,6 +466,7 @@ impl<'a> Value<'a> {
     }
 
     /// Check if this value is an array type.
+    #[cfg(test)]
     pub fn is_array(&self) -> bool {
         matches!(self, Value::Array(_))
     }
@@ -467,6 +477,7 @@ impl<'a> Value<'a> {
     /// For bytes, returns the byte count.
     /// For arrays, returns the element count.
     /// For unsigned integers and structs, returns 1.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         match self {
             Value::String(cow) => cow.len(),
@@ -480,6 +491,7 @@ impl<'a> Value<'a> {
     }
 
     /// Check if the value is empty.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

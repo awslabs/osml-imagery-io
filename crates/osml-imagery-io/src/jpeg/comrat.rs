@@ -55,18 +55,6 @@ impl JpegComrat {
         }
     }
 
-    /// Convert to a COMRAT string for writing.
-    pub fn to_comrat_string(&self) -> String {
-        match self {
-            Self::Quality(q) => {
-                // Map quality 1-100 back to 00.0-99.9
-                let value = ((*q as f32 - 1.0) / 99.0) * 99.9;
-                format!("{:04.1}", value)
-            }
-            Self::Default => "    ".to_string(), // 4 spaces for default
-        }
-    }
-
     /// Get the JPEG quality value (1-100).
     pub fn quality(&self) -> u8 {
         match self {
@@ -193,14 +181,6 @@ mod tests {
         assert_eq!(comrat.quality(), 75);
     }
 
-    #[test]
-    fn test_default_to_comrat_string() {
-        let comrat = JpegComrat::Default;
-        let s = comrat.to_comrat_string();
-        assert_eq!(s, "    "); // 4 spaces
-        assert_eq!(s.len(), 4);
-    }
-
     // -------------------------------------------------------------------------
     // Edge cases and invalid inputs - Requirements 5.1, 5.2, 5.3
     // -------------------------------------------------------------------------
@@ -279,63 +259,6 @@ mod tests {
         // 99.91 should fail (out of range)
         let result = JpegComrat::parse("99.91");
         assert!(result.is_err());
-    }
-
-    // -------------------------------------------------------------------------
-    // Roundtrip tests
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn test_roundtrip_quality_values() {
-        for q in [1u8, 25, 50, 75, 100] {
-            let original = JpegComrat::Quality(q);
-            let comrat_str = original.to_comrat_string();
-            let parsed = JpegComrat::parse(&comrat_str).unwrap();
-            // Allow small rounding differences due to float conversion
-            assert!(
-                (parsed.quality() as i16 - q as i16).abs() <= 1,
-                "Roundtrip failed for quality {}: got {}",
-                q,
-                parsed.quality()
-            );
-        }
-    }
-
-    #[test]
-    fn test_roundtrip_default() {
-        let original = JpegComrat::Default;
-        let comrat_str = original.to_comrat_string();
-        let parsed = JpegComrat::parse(&comrat_str).unwrap();
-        assert_eq!(parsed, JpegComrat::Default);
-    }
-
-    #[test]
-    fn test_to_comrat_string_format() {
-        // Quality values should produce "nn.n" format (4 chars)
-        let comrat = JpegComrat::Quality(50);
-        let s = comrat.to_comrat_string();
-        assert_eq!(s.len(), 4);
-        assert!(s.contains('.'));
-    }
-
-    #[test]
-    fn test_to_comrat_string_min_quality() {
-        let comrat = JpegComrat::Quality(1);
-        let s = comrat.to_comrat_string();
-        assert_eq!(s.len(), 4);
-        // Should be close to "00.0"
-        let parsed: f32 = s.parse().unwrap();
-        assert!((0.0..=5.0).contains(&parsed));
-    }
-
-    #[test]
-    fn test_to_comrat_string_max_quality() {
-        let comrat = JpegComrat::Quality(100);
-        let s = comrat.to_comrat_string();
-        assert_eq!(s.len(), 4);
-        // Should be close to "99.9"
-        let parsed: f32 = s.parse().unwrap();
-        assert!((95.0..=99.9).contains(&parsed));
     }
 
     // -------------------------------------------------------------------------

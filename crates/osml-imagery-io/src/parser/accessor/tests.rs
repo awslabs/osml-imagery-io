@@ -1,7 +1,7 @@
 //! Unit tests for StructureAccessor.
 
 use super::*;
-use crate::parser::types::{FieldDefinition, FieldType, SizeSpec, StructureDefinition};
+use crate::parser::types::{Encoding, FieldDefinition, FieldType, SizeSpec, StructureDefinition};
 
 fn create_simple_definition() -> StructureDefinition {
     StructureDefinition::new("test_struct")

@@ -22,7 +22,7 @@
 //!
 //! let codec = OpenJpegCodec::new();
 //! let params = J2KDecodeParams::default();
-//! let result = codec.decode(&codestream, &params)?;
+//! let result = codec.decode_tile(&codestream, 0, &params)?;
 //! ```
 
 use std::os::raw::c_int;
@@ -31,10 +31,9 @@ use std::sync::Arc;
 use crate::error::CodecError;
 use crate::owned_buffer::OwnedBuffer;
 
-use super::codec::{
-    J2KCodec, J2KCodecCapabilities, J2KDecodeParams, J2KDecodeResult, J2KEncodeParams,
-    J2KEncodeState,
-};
+#[cfg(any(test, feature = "nitf"))]
+use super::codec::J2KCodecCapabilities;
+use super::codec::{J2KCodec, J2KDecodeParams, J2KDecodeResult, J2KEncodeParams, J2KEncodeState};
 use super::ffi::{OjpCodec, OjpImage, OjpStream};
 use super::sys::{self, opj_cparameters_t, opj_dparameters_t, OPJ_TRUE};
 
@@ -121,7 +120,7 @@ fn bytes_per_sample_for_precision(precision: u8) -> Result<usize, CodecError> {
 /// ```ignore
 /// let codec = OpenJpegCodec::new();
 /// let params = J2KDecodeParams::default();
-/// let result = codec.decode(&codestream, &params)?;
+/// let result = codec.decode_tile(&codestream, 0, &params)?;
 /// ```
 pub struct OpenJpegCodec {
     num_threads: usize,
@@ -144,14 +143,6 @@ impl OpenJpegCodec {
                 .map(|p| p.get())
                 .unwrap_or(1),
         }
-    }
-
-    /// Create with specific thread count.
-    ///
-    /// # Arguments
-    /// * `num_threads` - Number of threads to use (0 = single-threaded)
-    pub fn with_threads(num_threads: usize) -> Self {
-        Self { num_threads }
     }
 
     /// Scan a J2K codestream for the COD marker (0xFF52) and extract the number of
@@ -219,6 +210,7 @@ impl Default for OpenJpegCodec {
 }
 
 impl J2KCodec for OpenJpegCodec {
+    #[cfg(any(test, feature = "nitf"))]
     fn capabilities(&self) -> J2KCodecCapabilities {
         J2KCodecCapabilities {
             max_bit_depth: 38,
@@ -226,119 +218,6 @@ impl J2KCodec for OpenJpegCodec {
             htj2k_encode: false,
             name: "OpenJPEG",
         }
-    }
-
-    fn decode(
-        &self,
-        codestream: &[u8],
-        params: &J2KDecodeParams,
-    ) -> Result<J2KDecodeResult, CodecError> {
-        // Validate codestream magic bytes (SOC marker: 0xFF4F)
-        if codestream.len() < 2 {
-            return Err(CodecError::Decode(
-                "Invalid JPEG 2000 codestream: too short".into(),
-            ));
-        }
-        if codestream[0] != 0xFF || codestream[1] != 0x4F {
-            return Err(CodecError::Decode(format!(
-                "Invalid JPEG 2000 codestream: missing SOC marker at offset 0 (found 0x{:02X}{:02X}, expected 0xFF4F)",
-                codestream[0], codestream[1]
-            )));
-        }
-
-        // Create decoder
-        let codec = OjpCodec::new_decompress()?;
-        codec.set_threads(self.num_threads)?;
-
-        // Set up decoder parameters
-        let mut dparams: opj_dparameters_t = unsafe { std::mem::zeroed() };
-        unsafe {
-            sys::opj_set_default_decoder_parameters(&mut dparams);
-        }
-        dparams.cp_reduce = params.resolution_level;
-
-        codec.setup_decoder(&mut dparams)?;
-
-        // Create input stream
-        let stream = OjpStream::from_memory_read(codestream)?;
-
-        // Read header
-        let image = codec.read_header(&stream)?;
-
-        // Set resolution factor if needed
-        if params.resolution_level > 0 {
-            codec.set_decoded_resolution_factor(params.resolution_level)?;
-        }
-
-        // Decode
-        codec.decode(&stream, &image)?;
-        codec.end_decompress(&stream)?;
-
-        // Extract decoded data
-        let num_components = image.num_components();
-        let comp0 = image
-            .component(0)
-            .ok_or_else(|| CodecError::Decode("No components in decoded image".into()))?;
-
-        let precision = comp0.precision;
-        let is_signed = comp0.is_signed;
-
-        // Reference grid dimensions: the largest component dimensions across all
-        // components (the component with dx=1, dy=1 may not be comp0).
-        let (ref_width, ref_height) =
-            reference_grid_dimensions(&image, num_components, comp0.width, comp0.height);
-
-        // Calculate bytes per sample aligned to PixelType buckets
-        let bytes_per_sample = bytes_per_sample_for_precision(precision)?;
-
-        // Convert to band-sequential byte format
-        let pixels_per_band = (ref_width * ref_height) as usize;
-        let mut output =
-            Vec::with_capacity(pixels_per_band * num_components as usize * bytes_per_sample);
-
-        for comp_idx in 0..num_components {
-            let comp_info = image.component(comp_idx).ok_or_else(|| {
-                CodecError::Decode(format!("Missing info for component {}", comp_idx))
-            })?;
-            let comp_data = image.component_data(comp_idx).ok_or_else(|| {
-                CodecError::Decode(format!("Missing data for component {}", comp_idx))
-            })?;
-
-            let needs_upsample = comp_info.width != ref_width || comp_info.height != ref_height;
-
-            if needs_upsample {
-                let comp_w = comp_info.width as usize;
-                let comp_h = comp_info.height as usize;
-                // Nearest-neighbor upsampling to reference grid
-                for y in 0..ref_height as usize {
-                    let src_y = (y * comp_h) / ref_height as usize;
-                    for x in 0..ref_width as usize {
-                        let src_x = (x * comp_w) / ref_width as usize;
-                        let src_idx = src_y * comp_w + src_x;
-                        let value = comp_data[src_idx];
-                        serialize_sample(value, bytes_per_sample, &mut output)?;
-                    }
-                }
-            } else {
-                for &value in comp_data {
-                    serialize_sample(value, bytes_per_sample, &mut output)?;
-                }
-            }
-        }
-
-        // Calculate number of resolution levels
-        // The factor field indicates how many levels were discarded during decode
-        let num_resolution_levels = comp0.factor + 1 + params.resolution_level;
-
-        Ok(J2KDecodeResult {
-            data: output,
-            width: ref_width,
-            height: ref_height,
-            num_components,
-            bits_per_component: precision,
-            is_signed,
-            num_resolution_levels,
-        })
     }
 
     fn start_encode(
@@ -376,28 +255,6 @@ impl J2KCodec for OpenJpegCodec {
         // Resolution levels = decomposition_levels + 1.
         let decomp_levels = Self::parse_cod_decomposition_levels(codestream)?;
         Ok(decomp_levels as u32 + 1)
-    }
-
-    fn get_dimensions(&self, codestream: &[u8]) -> Result<(u32, u32, u32), CodecError> {
-        // Validate codestream
-        if codestream.len() < 2 || codestream[0] != 0xFF || codestream[1] != 0x4F {
-            return Err(CodecError::Decode(
-                "Invalid JPEG 2000 codestream: missing SOC marker".into(),
-            ));
-        }
-
-        let codec = OjpCodec::new_decompress()?;
-
-        let mut dparams: opj_dparameters_t = unsafe { std::mem::zeroed() };
-        unsafe {
-            sys::opj_set_default_decoder_parameters(&mut dparams);
-        }
-        codec.setup_decoder(&mut dparams)?;
-
-        let stream = OjpStream::from_memory_read(codestream)?;
-        let image = codec.read_header(&stream)?;
-
-        Ok((image.width(), image.height(), image.num_components()))
     }
 
     fn get_tile_info(&self, codestream: &[u8]) -> Result<(u32, u32, u32, u32), CodecError> {
@@ -692,9 +549,6 @@ impl OpenJpegCodec {
             }
         }
 
-        // Calculate number of resolution levels
-        let num_resolution_levels = comp0.factor + 1 + params.resolution_level;
-
         Ok(J2KDecodeResult {
             data: output,
             width: ref_width,
@@ -702,7 +556,6 @@ impl OpenJpegCodec {
             num_components,
             bits_per_component: precision,
             is_signed,
-            num_resolution_levels,
         })
     }
 }
@@ -938,52 +791,9 @@ mod tests {
         assert_eq!(caps.name, "OpenJPEG");
     }
 
-    #[test]
-    fn test_codec_with_threads() {
-        let codec = OpenJpegCodec::with_threads(4);
-        let caps = codec.capabilities();
-        assert_eq!(caps.name, "OpenJPEG");
-    }
-
     // =========================================================================
     // Error Handling Tests
     // =========================================================================
-
-    #[test]
-    fn test_invalid_codestream_empty() {
-        let codec = OpenJpegCodec::new();
-        let params = J2KDecodeParams::default();
-
-        let result = codec.decode(&[], &params);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, CodecError::Decode(_)));
-    }
-
-    #[test]
-    fn test_invalid_codestream_bad_magic() {
-        let codec = OpenJpegCodec::new();
-        let params = J2KDecodeParams::default();
-
-        let result = codec.decode(&[0x00, 0x00], &params);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        if let CodecError::Decode(msg) = err {
-            assert!(msg.contains("SOC marker"));
-        } else {
-            panic!("Expected Decode error");
-        }
-    }
-
-    #[test]
-    fn test_invalid_codestream_truncated() {
-        let codec = OpenJpegCodec::new();
-        let params = J2KDecodeParams::default();
-
-        // Valid SOC marker but truncated codestream
-        let result = codec.decode(&[0xFF, 0x4F, 0xFF, 0x51], &params);
-        assert!(result.is_err());
-    }
 
     #[test]
     fn test_htj2k_not_supported() {
@@ -997,19 +807,6 @@ mod tests {
 
         let result = codec.start_encode(&params);
         assert!(matches!(result, Err(CodecError::Unsupported(_))));
-    }
-
-    #[test]
-    fn test_get_dimensions_invalid() {
-        let codec = OpenJpegCodec::new();
-
-        // Empty codestream
-        let result = codec.get_dimensions(&[]);
-        assert!(result.is_err());
-
-        // Invalid magic
-        let result = codec.get_dimensions(&[0x00, 0x00]);
-        assert!(result.is_err());
     }
 
     #[test]
@@ -1253,7 +1050,7 @@ mod tests {
 
         // Decode
         let decode_params = J2KDecodeParams::default();
-        let result = codec.decode(&codestream, &decode_params).unwrap();
+        let result = codec.decode_tile(&codestream, 0, &decode_params).unwrap();
 
         // Verify dimensions
         assert_eq!(result.width, width);

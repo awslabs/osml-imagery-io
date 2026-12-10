@@ -10,7 +10,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::error::{CodecError, Error};
-use crate::j2k::reader::{J2K_SOC, JP2_SIGNATURE};
+use crate::j2k::{J2K_SOC, JP2_SIGNATURE};
 
 /// NITF 2.1 file header magic (`FHDR` + `FVER`). Shared with the JBP reader,
 /// which is feature-gated, so the constant lives here where sniffing can

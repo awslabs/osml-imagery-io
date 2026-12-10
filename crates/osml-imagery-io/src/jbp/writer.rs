@@ -25,9 +25,7 @@
 //! ```
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use crate::assembly::TileAssembler;
@@ -465,6 +463,24 @@ pub struct JBPDatasetWriter {
 }
 
 impl JBPDatasetWriter {
+    /// Get the output format.
+    #[cfg(test)]
+    pub fn format(&self) -> NitfFormat {
+        self.format
+    }
+
+    /// Get the number of queued assets.
+    #[cfg(test)]
+    pub fn asset_count(&self) -> usize {
+        self.assets.len()
+    }
+
+    /// Check if the writer has been closed.
+    #[cfg(test)]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     /// Create a new writer for the specified path and format.
     ///
     /// The output file is opened immediately and wrapped in a
@@ -482,10 +498,11 @@ impl JBPDatasetWriter {
     /// ```ignore
     /// let writer = JBPDatasetWriter::new("output.ntf", NitfFormat::Nitf21)?;
     /// ```
-    pub fn new(path: impl AsRef<Path>, format: NitfFormat) -> Result<Self, CodecError> {
-        let file = File::create(path.as_ref())
+    #[cfg(test)]
+    pub fn new(path: impl AsRef<std::path::Path>, format: NitfFormat) -> Result<Self, CodecError> {
+        let file = std::fs::File::create(path.as_ref())
             .map_err(|e| CodecError::from(JBPError::IoError { source: e }))?;
-        let buf_writer = BufWriter::new(file);
+        let buf_writer = std::io::BufWriter::new(file);
         Self::new_with_output(Box::new(buf_writer), format)
     }
 
@@ -500,6 +517,7 @@ impl JBPDatasetWriter {
     /// # Arguments
     /// * `output` - Output writer to receive the assembled NITF bytes
     /// * `format` - NITF format variant (NITF 2.1 or NSIF 1.0)
+    #[cfg(test)]
     pub fn new_with_output(
         output: Box<dyn Write + Send>,
         format: NitfFormat,
@@ -532,14 +550,15 @@ impl JBPDatasetWriter {
     ///
     /// # Returns
     /// A new `JBPDatasetWriter` with TRE support.
+    #[cfg(test)]
     pub fn with_registry(
-        path: impl AsRef<Path>,
+        path: impl AsRef<std::path::Path>,
         format: NitfFormat,
         registry: Arc<StructureRegistry>,
     ) -> Result<Self, CodecError> {
-        let file = File::create(path.as_ref())
+        let file = std::fs::File::create(path.as_ref())
             .map_err(|e| CodecError::from(JBPError::IoError { source: e }))?;
-        let buf_writer = BufWriter::new(file);
+        let buf_writer = std::io::BufWriter::new(file);
         Self::new_with_output_and_registry(Box::new(buf_writer), format, registry)
     }
 
@@ -567,30 +586,6 @@ impl JBPDatasetWriter {
             registry: Some(registry),
             strict_encoding: false,
         })
-    }
-
-    /// Enable strict encoding validation for TRE fields.
-    ///
-    /// When strict, numeric fields are validated against their exact declared
-    /// encoding (BCS-N or BCS-NPI). When permissive (default), they accept
-    /// any printable ASCII, tolerating real-world spec deviations.
-    pub fn set_strict_encoding(&mut self, strict: bool) {
-        self.strict_encoding = strict;
-    }
-
-    /// Get the output format.
-    pub fn format(&self) -> NitfFormat {
-        self.format
-    }
-
-    /// Get the number of queued assets.
-    pub fn asset_count(&self) -> usize {
-        self.assets.len()
-    }
-
-    /// Check if the writer has been closed.
-    pub fn is_closed(&self) -> bool {
-        self.closed
     }
 
     /// Convert AssetType to SegmentType.
@@ -1102,6 +1097,7 @@ impl JBPDatasetWriter {
                 };
 
                 // Extract decomposition levels
+                #[cfg(any(test, feature = "jpeg2000"))]
                 let decomposition_levels = dict
                     .get("J2K_DECOMPOSITION_LEVELS")
                     .and_then(|v| {
@@ -1116,6 +1112,7 @@ impl JBPDatasetWriter {
                     .unwrap_or(5);
 
                 // Extract quality layers
+                #[cfg(any(test, feature = "jpeg2000"))]
                 let quality_layers = dict
                     .get("J2K_QUALITY_LAYERS")
                     .and_then(|v| {
@@ -1130,13 +1127,17 @@ impl JBPDatasetWriter {
                     .unwrap_or(1);
 
                 // HTJ2K is determined by IC=CD or MD
+                #[cfg(any(test, feature = "jpeg2000"))]
                 let htj2k = ic_trimmed == "CD" || ic_trimmed == "MD";
 
                 Some(J2KEncodingHints {
                     compression_ratio,
                     lossless,
+                    #[cfg(any(test, feature = "jpeg2000"))]
                     decomposition_levels,
+                    #[cfg(any(test, feature = "jpeg2000"))]
                     quality_layers,
+                    #[cfg(any(test, feature = "jpeg2000"))]
                     htj2k,
                 })
             } else {
@@ -2737,7 +2738,7 @@ impl DatasetWriterImpl for JBPDatasetWriter {
 
             // Record the overflow DES index in the source header
             match overflow_data.source {
-                OverflowSource::ImageUdid | OverflowSource::ImageIxshd => {
+                OverflowSource::ImageUdid => {
                     // Image subheaders are built before the DES index is known,
                     // so the placeholder in the already-serialized bytes is
                     // patched in place.
@@ -2750,9 +2751,6 @@ impl DatasetWriterImpl for JBPDatasetWriter {
                 // are simply recorded — no byte patching needed.
                 OverflowSource::FileHeaderUdhd => file_tres.udhd.ofl_index = des_index,
                 OverflowSource::FileHeaderXhd => file_tres.xhd.ofl_index = des_index,
-                _ => {
-                    // Graphic and text segment overflow not yet implemented
-                }
             }
 
             // Create the TRE_OVERFLOW DES
@@ -2874,6 +2872,7 @@ mod tests {
     #[allow(unused_imports)]
     use crate::tensor::DlTensor;
     use std::collections::HashMap;
+    use std::path::Path;
     use tempfile::tempdir;
 
     /// Simple test asset provider for testing.

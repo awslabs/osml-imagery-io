@@ -56,12 +56,6 @@ impl NitfFormat {
         // NSIF 1.0 uses the same structure as NITF 2.1
         "nitf_02.10_text_subheader"
     }
-
-    /// Returns the structure definition name for DES subheaders.
-    pub fn des_subheader_definition(&self) -> &'static str {
-        // NSIF 1.0 uses the same structure as NITF 2.1
-        "nitf_02.10_des_subheader"
-    }
 }
 
 impl std::fmt::Display for NitfFormat {
@@ -145,7 +139,14 @@ pub struct SegmentLocation {
 }
 
 impl SegmentLocation {
+    /// Returns the total size of this segment (subheader + data).
+    #[cfg(test)]
+    pub fn total_size(&self) -> u64 {
+        self.subheader_length + self.data_length
+    }
+
     /// Create a new segment location.
+    #[cfg(test)]
     pub fn new(
         subheader_offset: u64,
         subheader_length: u64,
@@ -158,11 +159,6 @@ impl SegmentLocation {
             data_offset,
             data_length,
         }
-    }
-
-    /// Returns the total size of this segment (subheader + data).
-    pub fn total_size(&self) -> u64 {
-        self.subheader_length + self.data_length
     }
 
     /// Returns the byte offset immediately after this segment.
@@ -190,7 +186,53 @@ pub struct SegmentOffsets {
 }
 
 impl SegmentOffsets {
+    /// Get the count of segments for a specific type.
+    #[cfg(test)]
+    pub fn count(&self, segment_type: SegmentType) -> usize {
+        match segment_type {
+            SegmentType::Image => self.images.len(),
+            SegmentType::Graphic => self.graphics.len(),
+            SegmentType::Text => self.text.len(),
+            SegmentType::DataExtension => self.des.len(),
+            SegmentType::ReservedExtension => self.res.len(),
+        }
+    }
+
+    /// Returns an iterator over all segment types and their locations.
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = (SegmentType, usize, &SegmentLocation)> {
+        self.images
+            .iter()
+            .enumerate()
+            .map(|(i, loc)| (SegmentType::Image, i, loc))
+            .chain(
+                self.graphics
+                    .iter()
+                    .enumerate()
+                    .map(|(i, loc)| (SegmentType::Graphic, i, loc)),
+            )
+            .chain(
+                self.text
+                    .iter()
+                    .enumerate()
+                    .map(|(i, loc)| (SegmentType::Text, i, loc)),
+            )
+            .chain(
+                self.des
+                    .iter()
+                    .enumerate()
+                    .map(|(i, loc)| (SegmentType::DataExtension, i, loc)),
+            )
+            .chain(
+                self.res
+                    .iter()
+                    .enumerate()
+                    .map(|(i, loc)| (SegmentType::ReservedExtension, i, loc)),
+            )
+    }
+
     /// Create a new empty SegmentOffsets.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -577,6 +619,7 @@ impl SegmentOffsets {
     }
 
     /// Returns the total number of segments across all types.
+    #[cfg(test)]
     pub fn total_segments(&self) -> usize {
         self.images.len() + self.graphics.len() + self.text.len() + self.des.len() + self.res.len()
     }
@@ -590,49 +633,6 @@ impl SegmentOffsets {
             SegmentType::DataExtension => self.des.get(index),
             SegmentType::ReservedExtension => self.res.get(index),
         }
-    }
-
-    /// Get the count of segments for a specific type.
-    pub fn count(&self, segment_type: SegmentType) -> usize {
-        match segment_type {
-            SegmentType::Image => self.images.len(),
-            SegmentType::Graphic => self.graphics.len(),
-            SegmentType::Text => self.text.len(),
-            SegmentType::DataExtension => self.des.len(),
-            SegmentType::ReservedExtension => self.res.len(),
-        }
-    }
-
-    /// Returns an iterator over all segment types and their locations.
-    pub fn iter(&self) -> impl Iterator<Item = (SegmentType, usize, &SegmentLocation)> {
-        self.images
-            .iter()
-            .enumerate()
-            .map(|(i, loc)| (SegmentType::Image, i, loc))
-            .chain(
-                self.graphics
-                    .iter()
-                    .enumerate()
-                    .map(|(i, loc)| (SegmentType::Graphic, i, loc)),
-            )
-            .chain(
-                self.text
-                    .iter()
-                    .enumerate()
-                    .map(|(i, loc)| (SegmentType::Text, i, loc)),
-            )
-            .chain(
-                self.des
-                    .iter()
-                    .enumerate()
-                    .map(|(i, loc)| (SegmentType::DataExtension, i, loc)),
-            )
-            .chain(
-                self.res
-                    .iter()
-                    .enumerate()
-                    .map(|(i, loc)| (SegmentType::ReservedExtension, i, loc)),
-            )
     }
 }
 
@@ -651,15 +651,17 @@ pub struct JBPReaderOptions {
 }
 
 impl JBPReaderOptions {
-    /// Create new options with default values.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Enable file length validation.
+    #[cfg(test)]
     pub fn with_file_length_validation(mut self, enabled: bool) -> Self {
         self.validate_file_length = enabled;
         self
+    }
+
+    /// Create new options with default values.
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 

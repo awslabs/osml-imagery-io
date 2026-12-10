@@ -248,6 +248,24 @@ pub struct TreFieldGroup {
 }
 
 impl TreFieldGroup {
+    /// Get a field value by name.
+    #[cfg(test)]
+    pub fn get(&self, field_name: &str) -> Option<&serde_json::Value> {
+        self.fields.get(field_name)
+    }
+
+    /// Check if this group has any fields.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Get the number of fields in this group.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
     /// Create a new TRE field group for the given tag.
     pub fn new(tag: impl Into<String>) -> Self {
         Self {
@@ -259,21 +277,6 @@ impl TreFieldGroup {
     /// Add a field value to this group.
     pub fn insert(&mut self, field_name: impl Into<String>, value: serde_json::Value) {
         self.fields.insert(field_name.into(), value);
-    }
-
-    /// Get a field value by name.
-    pub fn get(&self, field_name: &str) -> Option<&serde_json::Value> {
-        self.fields.get(field_name)
-    }
-
-    /// Check if this group has any fields.
-    pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
-    }
-
-    /// Get the number of fields in this group.
-    pub fn len(&self) -> usize {
-        self.fields.len()
     }
 }
 
@@ -291,70 +294,6 @@ fn group_from_object(tag: &str, value: &serde_json::Value) -> Option<TreFieldGro
         group.insert(field_name.clone(), field_value.clone());
     }
     Some(group)
-}
-
-/// Parse TRE field values from metadata with nested dictionary structure.
-///
-/// This function extracts TRE field values from a metadata dictionary where
-/// each TRE is a top-level key (the CETAG) mapped to a JSON object containing
-/// that TRE's field names and values. This matches the format returned by the
-/// NITF reader's `entries()`, enabling clean roundtrips.
-///
-/// # Ordering and duplicates
-///
-/// The returned sequence is the order envelopes will be written in, so it must be
-/// stable across runs: groups come back sorted by CETAG, because a `HashMap` of
-/// metadata carries no order of its own.
-///
-/// A metadata dictionary holds at most one value per key, so this path can never
-/// express a repeated TRE. Callers holding a
-/// [`MetadataProvider`](crate::traits::MetadataProvider) should use
-/// [`extract_tre_fields_from_provider`] instead, which classifies keys against the
-/// container's own definition and reads every instance through `get_all()` —
-/// preserving file order and repeats alike.
-///
-/// # Arguments
-///
-/// * `metadata` - A HashMap of field names to JSON values, where TRE entries
-///   are top-level keys mapped to JSON objects (e.g., `{"GEOLOB": {"ARV": "...", "BRV": "..."}}`)
-///
-/// # Returns
-///
-/// A vector of [`TreFieldGroup`], one per TRE-valued key, sorted by CETAG.
-/// Only entries whose values are non-empty JSON objects are considered TRE
-/// fields. Scalar values, arrays, empty objects, and null entries are ignored.
-///
-/// # Example
-///
-/// ```ignore
-/// use osml_imagery_io::jbp::tre::parse_tre_fields_from_metadata;
-/// use std::collections::HashMap;
-/// use serde_json::json;
-///
-/// let mut metadata = HashMap::new();
-/// metadata.insert("GEOLOB".to_string(), json!({"ARV": "000360000", "BRV": "000360000"}));
-/// metadata.insert("SENSRB".to_string(), json!({"PLATFORM": "AIRCRAFT"}));
-/// metadata.insert("IID1".to_string(), json!("TEST")); // Not a TRE field (scalar)
-///
-/// let groups = parse_tre_fields_from_metadata(&metadata);
-///
-/// assert_eq!(groups.len(), 2);
-/// assert_eq!(groups[0].tag, "GEOLOB");   // sorted by CETAG
-/// assert_eq!(groups[0].fields.len(), 2);
-/// ```
-///
-/// # Requirements
-///
-/// _Requirements: 18.6_
-pub fn parse_tre_fields_from_metadata(
-    metadata: &std::collections::HashMap<String, serde_json::Value>,
-) -> Vec<TreFieldGroup> {
-    let mut tags: Vec<&String> = metadata.keys().collect();
-    tags.sort_unstable();
-
-    tags.into_iter()
-        .filter_map(|tag| group_from_object(tag, &metadata[tag]))
-        .collect()
 }
 
 /// The top-level field names a header or subheader definition declares.
@@ -818,143 +757,6 @@ mod tests {
     }
 
     // Tests for parse_tre_fields_from_metadata
-    #[test]
-    fn parse_tre_fields_empty_metadata() {
-        let metadata = std::collections::HashMap::new();
-        let groups = parse_tre_fields_from_metadata(&metadata);
-        assert!(groups.is_empty());
-    }
-
-    #[test]
-    fn parse_tre_fields_no_tre_fields() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert("IID1".to_string(), serde_json::json!("TEST"));
-        metadata.insert("IREP".to_string(), serde_json::json!("MONO"));
-
-        let groups = parse_tre_fields_from_metadata(&metadata);
-        assert!(groups.is_empty());
-    }
-
-    #[test]
-    fn parse_tre_fields_single_tre() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            "GEOLOB".to_string(),
-            serde_json::json!({"ARV": "000360000", "BRV": "000360000"}),
-        );
-        metadata.insert("IID1".to_string(), serde_json::json!("TEST")); // Not a TRE (scalar)
-
-        let groups = parse_tre_fields_from_metadata(&metadata);
-
-        assert_eq!(groups.len(), 1);
-
-        let geolob = &groups[0];
-        assert_eq!(geolob.tag, "GEOLOB");
-        assert_eq!(geolob.len(), 2);
-        assert_eq!(geolob.get("ARV"), Some(&serde_json::json!("000360000")));
-        assert_eq!(geolob.get("BRV"), Some(&serde_json::json!("000360000")));
-    }
-
-    #[test]
-    fn parse_tre_fields_multiple_tres() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            "SENSRB".to_string(),
-            serde_json::json!({"PLATFORM": "AIRCRAFT", "SENSOR": "EO"}),
-        );
-        metadata.insert(
-            "GEOLOB".to_string(),
-            serde_json::json!({"ARV": "000360000", "BRV": "000360000"}),
-        );
-
-        let groups = parse_tre_fields_from_metadata(&metadata);
-
-        // Sorted by CETAG, regardless of insertion order into the metadata map.
-        assert_eq!(
-            groups.iter().map(|g| g.tag.as_str()).collect::<Vec<_>>(),
-            vec!["GEOLOB", "SENSRB"]
-        );
-        assert_eq!(groups[0].len(), 2);
-        assert_eq!(groups[1].len(), 2);
-    }
-
-    #[test]
-    fn parse_tre_fields_order_is_stable_across_calls() {
-        let mut metadata = std::collections::HashMap::new();
-        for tag in ["SENSRB", "GEOLOB", "ACFTB", "PIAPEA", "BLOCKA"] {
-            metadata.insert(tag.to_string(), serde_json::json!({"F": "1"}));
-        }
-
-        // A metadata HashMap has no order of its own, so the sort is what makes
-        // repeated serialization of the same input byte-identical.
-        let first: Vec<String> = parse_tre_fields_from_metadata(&metadata)
-            .iter()
-            .map(|g| g.tag.clone())
-            .collect();
-        let second: Vec<String> = parse_tre_fields_from_metadata(&metadata)
-            .iter()
-            .map(|g| g.tag.clone())
-            .collect();
-
-        assert_eq!(first, second);
-        assert_eq!(first, vec!["ACFTB", "BLOCKA", "GEOLOB", "PIAPEA", "SENSRB"]);
-    }
-
-    #[test]
-    fn parse_tre_fields_ignores_empty_object() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert("GEOLOB".to_string(), serde_json::json!({}));
-
-        let groups = parse_tre_fields_from_metadata(&metadata);
-        assert!(groups.is_empty());
-    }
-
-    #[test]
-    fn parse_tre_fields_ignores_scalar_values() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert("IID1".to_string(), serde_json::json!("TEST"));
-        metadata.insert("NBANDS".to_string(), serde_json::json!(3));
-        metadata.insert("COMRAT".to_string(), serde_json::json!(null));
-
-        let groups = parse_tre_fields_from_metadata(&metadata);
-        assert!(groups.is_empty());
-    }
-
-    #[test]
-    fn parse_tre_fields_ignores_array_values() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert("TAGS".to_string(), serde_json::json!(["a", "b", "c"]));
-
-        let groups = parse_tre_fields_from_metadata(&metadata);
-        assert!(groups.is_empty());
-    }
-
-    #[test]
-    #[allow(clippy::approx_constant)]
-    fn parse_tre_fields_preserves_value_types() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            "TEST".to_string(),
-            serde_json::json!({
-                "STRING": "text",
-                "NUMBER": 42,
-                "FLOAT": 3.14,
-                "BOOL": true,
-                "NULL": null
-            }),
-        );
-
-        let groups = parse_tre_fields_from_metadata(&metadata);
-
-        assert_eq!(groups.len(), 1);
-        let test_group = &groups[0];
-        assert_eq!(test_group.tag, "TEST");
-        assert_eq!(test_group.get("STRING"), Some(&serde_json::json!("text")));
-        assert_eq!(test_group.get("NUMBER"), Some(&serde_json::json!(42)));
-        assert_eq!(test_group.get("FLOAT"), Some(&serde_json::json!(3.14)));
-        assert_eq!(test_group.get("BOOL"), Some(&serde_json::json!(true)));
-        assert_eq!(test_group.get("NULL"), Some(&serde_json::Value::Null));
-    }
 
     /// Provider that reports keys in file order, including repeated CETAGs.
     ///

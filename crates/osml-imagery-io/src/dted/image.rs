@@ -322,7 +322,6 @@ mod tests {
             multiple_accuracy: false,
         };
         let dsi = Dsi {
-            security_code: "U".to_string(),
             product_level: "DTED1".to_string(),
             edition_number: "01".to_string(),
             compilation_date: "0101".to_string(),

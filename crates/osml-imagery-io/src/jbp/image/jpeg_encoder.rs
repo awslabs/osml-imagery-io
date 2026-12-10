@@ -28,7 +28,6 @@ use crate::jbp::image::encoder::BlockEncoder;
 use crate::jbp::image::types::InterleaveMode;
 
 use crate::jbp::image::jpeg_decoder::JpegColorSpace;
-use crate::jpeg::JpegCodec;
 
 #[cfg(feature = "jpeg")]
 use crate::jpeg::JpegComrat;
@@ -38,9 +37,6 @@ use crate::jpeg::JpegComrat;
 /// Encodes image blocks to JPEG format for NITF files with IC=C3, M3, or I1.
 #[derive(Debug)]
 pub struct JpegBlockEncoder {
-    /// The underlying codec
-    #[allow(dead_code)]
-    codec: JpegCodec,
     /// Bits per pixel (8 or 12)
     bits_per_pixel: u8,
     /// Number of bands
@@ -58,6 +54,42 @@ pub struct JpegBlockEncoder {
 }
 
 impl JpegBlockEncoder {
+    /// Get the bits per pixel.
+    #[cfg(test)]
+    pub fn bits_per_pixel(&self) -> u8 {
+        self.bits_per_pixel
+    }
+
+    /// Get the number of bands.
+    #[cfg(test)]
+    pub fn num_bands(&self) -> usize {
+        self.num_bands
+    }
+
+    /// Get the block dimensions.
+    #[cfg(test)]
+    pub fn block_dimensions(&self) -> (usize, usize) {
+        (self.block_width, self.block_height)
+    }
+
+    /// Get the interleave mode.
+    #[cfg(test)]
+    pub fn imode(&self) -> InterleaveMode {
+        self.imode
+    }
+
+    /// Get the color space.
+    #[cfg(test)]
+    pub fn color_space(&self) -> JpegColorSpace {
+        self.color_space
+    }
+
+    /// Get the quality setting.
+    #[cfg(test)]
+    pub fn quality(&self) -> u8 {
+        self.quality
+    }
+
     /// Create a new JPEG block encoder.
     ///
     /// # Arguments
@@ -126,7 +158,6 @@ impl JpegBlockEncoder {
         }
 
         Ok(Self {
-            codec: JpegCodec::with_quality(quality),
             bits_per_pixel,
             num_bands,
             block_width,
@@ -135,36 +166,6 @@ impl JpegBlockEncoder {
             color_space,
             quality,
         })
-    }
-
-    /// Get the bits per pixel.
-    pub fn bits_per_pixel(&self) -> u8 {
-        self.bits_per_pixel
-    }
-
-    /// Get the number of bands.
-    pub fn num_bands(&self) -> usize {
-        self.num_bands
-    }
-
-    /// Get the block dimensions.
-    pub fn block_dimensions(&self) -> (usize, usize) {
-        (self.block_width, self.block_height)
-    }
-
-    /// Get the interleave mode.
-    pub fn imode(&self) -> InterleaveMode {
-        self.imode
-    }
-
-    /// Get the color space.
-    pub fn color_space(&self) -> JpegColorSpace {
-        self.color_space
-    }
-
-    /// Get the quality setting.
-    pub fn quality(&self) -> u8 {
-        self.quality
     }
 
     /// Encode a block to JPEG format.
@@ -413,8 +414,6 @@ pub struct JpegNitfBlockEncoder {
     nbpp: u8,
     /// Interleave mode
     imode: InterleaveMode,
-    /// Compression type (C3, M3, or I1)
-    ic: String,
     /// Accumulated encoded data buffer
     encoded_data: Vec<u8>,
     /// Track which blocks have been encoded
@@ -513,7 +512,6 @@ impl JpegNitfBlockEncoder {
             nbands,
             nbpp,
             imode,
-            ic: ic_trimmed,
             encoded_data: Vec::new(),
             encoded_blocks: HashSet::new(),
             bytes_per_pixel,
@@ -633,18 +631,6 @@ impl BlockEncoder for JpegNitfBlockEncoder {
         Ok(())
     }
 
-    fn skip_block(&mut self, block_row: u32, block_col: u32) -> Result<(), CodecError> {
-        // Validate block coordinates
-        if block_row >= self.nbpc || block_col >= self.nbpr {
-            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
-        }
-
-        // Mark block as handled (skipped for masked images like M3)
-        self.encoded_blocks.insert((block_row, block_col));
-
-        Ok(())
-    }
-
     fn finalize(self: Box<Self>) -> Result<Vec<u8>, CodecError> {
         // Verify all blocks were encoded
         let expected_blocks = self.nbpc * self.nbpr;
@@ -659,21 +645,19 @@ impl BlockEncoder for JpegNitfBlockEncoder {
         Ok(self.encoded_data)
     }
 
-    fn compression_type(&self) -> &str {
-        &self.ic
-    }
-
+    #[cfg(test)]
     fn block_grid_size(&self) -> (u32, u32) {
         (self.nbpc, self.nbpr)
     }
 
+    #[cfg(test)]
     fn block_dimensions(&self) -> (u32, u32) {
         (self.nppbv, self.nppbh)
     }
 }
 
 // Safety: JpegNitfBlockEncoder is thread-safe
-// - jpeg_encoder contains only primitive types and JpegCodec (which is Send+Sync)
+// - jpeg_encoder contains only primitive types
 // - All other fields are primitive types or standard collections
 #[cfg(feature = "jpeg")]
 unsafe impl Send for JpegNitfBlockEncoder {}

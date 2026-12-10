@@ -244,18 +244,6 @@ impl BlockEncoder for Jpeg2000BlockEncoder {
         Ok(())
     }
 
-    fn skip_block(&mut self, block_row: u32, block_col: u32) -> Result<(), CodecError> {
-        // Validate block coordinates
-        if block_row >= self.block_grid.0 || block_col >= self.block_grid.1 {
-            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
-        }
-
-        // Mark block as handled (skipped for masked images)
-        self.encoded_blocks.insert((block_row, block_col));
-
-        Ok(())
-    }
-
     fn finalize(self: Box<Self>) -> Result<Vec<u8>, CodecError> {
         // Verify all blocks were encoded
         let expected_blocks = self.block_grid.0 * self.block_grid.1;
@@ -270,14 +258,12 @@ impl BlockEncoder for Jpeg2000BlockEncoder {
         self.encode_state.finalize()
     }
 
-    fn compression_type(&self) -> &str {
-        &self.ic
-    }
-
+    #[cfg(test)]
     fn block_grid_size(&self) -> (u32, u32) {
         self.block_grid
     }
 
+    #[cfg(test)]
     fn block_dimensions(&self) -> (u32, u32) {
         self.block_dims
     }
@@ -295,7 +281,7 @@ unsafe impl Sync for Jpeg2000BlockEncoder {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::j2k::{J2KCodecCapabilities, J2KDecodeParams, J2KDecodeResult};
+    use crate::j2k::codec::{J2KCodecCapabilities, J2KDecodeParams, J2KDecodeResult};
 
     /// Mock J2K codec for testing
     struct MockJ2KCodec {
@@ -378,14 +364,6 @@ mod tests {
             }
         }
 
-        fn decode(
-            &self,
-            _codestream: &[u8],
-            _params: &J2KDecodeParams,
-        ) -> Result<J2KDecodeResult, CodecError> {
-            Err(CodecError::Unsupported("Mock codec doesn't decode".into()))
-        }
-
         fn start_encode(
             &self,
             params: &J2KEncodeParams,
@@ -397,10 +375,6 @@ mod tests {
 
         fn get_resolution_levels(&self, _codestream: &[u8]) -> Result<u32, CodecError> {
             Ok(6)
-        }
-
-        fn get_dimensions(&self, _codestream: &[u8]) -> Result<(u32, u32, u32), CodecError> {
-            Ok((256, 256, 3))
         }
 
         fn get_tile_info(&self, _codestream: &[u8]) -> Result<(u32, u32, u32, u32), CodecError> {
@@ -427,7 +401,6 @@ mod tests {
             Jpeg2000BlockEncoder::with_codec(codec, 256, 256, 3, 8, false, 128, 128, &hints)
                 .unwrap();
 
-        assert_eq!(encoder.compression_type(), "C8");
         assert_eq!(encoder.block_grid_size(), (2, 2));
         assert_eq!(encoder.block_dimensions(), (128, 128));
     }
@@ -436,11 +409,9 @@ mod tests {
     fn test_new_encoder_cd() {
         let codec = Arc::new(MockJ2KCodec::new().with_htj2k_support());
         let hints = J2KEncodingHints::htj2k(false);
-        let encoder =
+        let _encoder =
             Jpeg2000BlockEncoder::with_codec(codec, 256, 256, 3, 8, false, 128, 128, &hints)
                 .unwrap();
-
-        assert_eq!(encoder.compression_type(), "CD");
     }
 
     #[test]
@@ -589,27 +560,5 @@ mod tests {
         let encoder =
             Jpeg2000BlockEncoder::with_codec(codec, 64, 64, 1, 8, false, 128, 128, &hints).unwrap();
         assert_eq!(encoder.block_grid_size(), (1, 1));
-    }
-
-    #[test]
-    fn test_lossless_hints() {
-        let codec = Arc::new(MockJ2KCodec::new());
-        let hints = J2KEncodingHints::lossless();
-        let encoder =
-            Jpeg2000BlockEncoder::with_codec(codec, 256, 256, 3, 8, false, 256, 256, &hints)
-                .unwrap();
-
-        assert_eq!(encoder.compression_type(), "C8");
-    }
-
-    #[test]
-    fn test_lossy_hints() {
-        let codec = Arc::new(MockJ2KCodec::new());
-        let hints = J2KEncodingHints::lossy(20.0);
-        let encoder =
-            Jpeg2000BlockEncoder::with_codec(codec, 256, 256, 3, 8, false, 256, 256, &hints)
-                .unwrap();
-
-        assert_eq!(encoder.compression_type(), "C8");
     }
 }

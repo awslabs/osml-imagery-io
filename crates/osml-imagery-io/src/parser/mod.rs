@@ -17,7 +17,6 @@ mod accessor;
 mod builtins;
 pub mod codec;
 mod definition;
-pub mod encoding;
 mod error;
 mod expression;
 mod registry;
@@ -26,16 +25,14 @@ mod value;
 pub mod writer;
 
 pub use accessor::StructureAccessor;
-pub use definition::DefinitionLoader;
-pub use error::{AccessError, ConversionError, ExpressionError, LoadError, WriteError};
-pub use expression::{
-    BinaryOperator, EvalContext, EvalResult, Expression, ExpressionEvaluator, Literal, Node,
-    SpecialVariable, UnaryOperator,
-};
+pub use error::{AccessError, WriteError};
 pub use registry::StructureRegistry;
-pub use types::{
-    Encoding, Endian, EnumDefinition, FieldDefinition, FieldType, RepeatSpec, SizeSpec,
-    StructureDefinition,
-};
-pub use value::{StructValue, Value};
+pub use types::{FieldDefinition, FieldType, StructureDefinition};
+pub use value::Value;
 pub use writer::StructureWriter;
+
+// Parser vocabulary that only the unit tests of other modules name.
+#[cfg(test)]
+pub(crate) use expression::{Expression, ExpressionEvaluator, Literal};
+#[cfg(test)]
+pub(crate) use types::{Encoding, RepeatSpec, SizeSpec};

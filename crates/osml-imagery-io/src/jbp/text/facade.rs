@@ -33,17 +33,6 @@ pub struct TextSubheaderFacade<'a> {
 }
 
 impl<'a> TextSubheaderFacade<'a> {
-    /// Create a facade from a StructureAccessor.
-    ///
-    /// # Arguments
-    /// * `accessor` - The structure accessor for the text subheader
-    ///
-    /// # Returns
-    /// A new `TextSubheaderFacade` wrapping the accessor.
-    pub fn new(accessor: StructureAccessor<'a>) -> Self {
-        Self { accessor }
-    }
-
     /// Create from raw bytes using the appropriate structure definition.
     ///
     /// This constructor validates required field values:
@@ -108,13 +97,6 @@ impl<'a> TextSubheaderFacade<'a> {
         Ok(())
     }
 
-    /// Get the underlying structure accessor.
-    ///
-    /// This is useful for accessing fields not exposed through the facade API.
-    pub fn accessor(&self) -> &StructureAccessor<'a> {
-        &self.accessor
-    }
-
     // ========================================================================
     // Field Accessors
     // ========================================================================
@@ -124,30 +106,6 @@ impl<'a> TextSubheaderFacade<'a> {
     /// This should always be "TE" for text segments.
     pub fn te(&self) -> Result<String, CodecError> {
         self.get_str_field("TE")
-    }
-
-    /// Get the text identifier (TEXTID field).
-    ///
-    /// A 7-character BCS-A identification code associated with the text item.
-    pub fn textid(&self) -> Result<String, CodecError> {
-        self.get_str_field("TEXTID")
-    }
-
-    /// Get the text attachment level (TXTALVL field).
-    ///
-    /// Returns the attachment level as a u32:
-    /// - 000 = attached to overall file (unattached)
-    /// - 001-998 = display level of the image or graphic this text attaches to
-    pub fn txtalvl(&self) -> Result<u32, CodecError> {
-        self.get_u32_field("TXTALVL")
-    }
-
-    /// Get the text date and time (TXTDT field).
-    ///
-    /// Returns the date/time string in CCYYMMDDhhmmss format.
-    /// Unknown portions may contain "--" characters.
-    pub fn txtdt(&self) -> Result<String, CodecError> {
-        self.get_str_field("TXTDT")
     }
 
     /// Get the text title (TXTITL field).
@@ -177,121 +135,9 @@ impl<'a> TextSubheaderFacade<'a> {
         self.get_str_field("TXTFMT")
     }
 
-    /// Get the extended subheader data length (TXSHDL field).
-    ///
-    /// Returns the length as a u32:
-    /// - 00000 = no TRE data
-    /// - 00003-99999 = total length of TXSOFL + TXSHD fields
-    pub fn txshdl(&self) -> Result<u32, CodecError> {
-        self.get_u32_field("TXSHDL")
-    }
-
-    /// Get the extended subheader overflow (TXSOFL field).
-    ///
-    /// This field is only present when TXSHDL > 0.
-    ///
-    /// Returns the overflow indicator as a u32:
-    /// - 000 = no overflow to DES
-    /// - 001-999 = DES sequence number containing overflow TREs
-    pub fn txsofl(&self) -> Result<u32, CodecError> {
-        self.get_u32_field("TXSOFL")
-    }
-
-    /// Get the extended subheader data (TXSHD field) as raw bytes.
-    ///
-    /// This field is only present when TXSHDL > 3.
-    /// Contains TRE envelope data.
-    pub fn txshd(&self) -> Result<Vec<u8>, CodecError> {
-        let value = self
-            .accessor
-            .get("TXSHD")
-            .map_err(|e| CodecError::Parse(format!("Failed to get TXSHD: {}", e)))?;
-        Ok(value.as_bytes().to_vec())
-    }
-
     // ========================================================================
     // Security Field Accessors
     // ========================================================================
-
-    /// Get the security classification (TSCLAS field).
-    pub fn tsclas(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCLAS")
-    }
-
-    /// Get the security classification system (TSCLSY field).
-    pub fn tsclsy(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCLSY")
-    }
-
-    /// Get the codewords (TSCODE field).
-    pub fn tscode(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCODE")
-    }
-
-    /// Get the control and handling (TSCTLH field).
-    pub fn tsctlh(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCTLH")
-    }
-
-    /// Get the releasing instructions (TSREL field).
-    pub fn tsrel(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSREL")
-    }
-
-    /// Get the declassification type (TSDCTP field).
-    pub fn tsdctp(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSDCTP")
-    }
-
-    /// Get the declassification date (TSDCDT field).
-    pub fn tsdcdt(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSDCDT")
-    }
-
-    /// Get the declassification exemption (TSDCXM field).
-    pub fn tsdcxm(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSDCXM")
-    }
-
-    /// Get the downgrade (TSDG field).
-    pub fn tsdg(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSDG")
-    }
-
-    /// Get the downgrade date (TSDGDT field).
-    pub fn tsdgdt(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSDGDT")
-    }
-
-    /// Get the classification text (TSCLTX field).
-    pub fn tscltx(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCLTX")
-    }
-
-    /// Get the classification authority type (TSCATP field).
-    pub fn tscatp(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCATP")
-    }
-
-    /// Get the classification authority (TSCAUT field).
-    pub fn tscaut(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCAUT")
-    }
-
-    /// Get the classification reason (TSCRSN field).
-    pub fn tscrsn(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCRSN")
-    }
-
-    /// Get the security source date (TSSRDT field).
-    pub fn tssrdt(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSSRDT")
-    }
-
-    /// Get the security control number (TSCTLN field).
-    pub fn tsctln(&self) -> Result<String, CodecError> {
-        self.get_str_field("TSCTLN")
-    }
 
     // ========================================================================
     // Helper Methods
@@ -307,14 +153,6 @@ impl<'a> TextSubheaderFacade<'a> {
             CodecError::Parse(format!("Failed to convert {} to string: {}", field, e))
         })?;
         Ok(s.trim_end().to_string())
-    }
-
-    /// Get a numeric field value as u32.
-    fn get_u32_field(&self, field: &str) -> Result<u32, CodecError> {
-        let value = self.get_str_field(field)?;
-        value
-            .parse::<u32>()
-            .map_err(|e| CodecError::Parse(format!("Failed to parse {} as u32: {}", field, e)))
     }
 }
 
@@ -402,35 +240,9 @@ mod tests {
             TextSubheaderFacade::from_bytes(&bytes, &registry, NitfFormat::Nitf21).unwrap();
 
         assert_eq!(facade.te().unwrap(), "TE");
-        assert_eq!(facade.textid().unwrap(), "TEXT001");
-        assert_eq!(facade.txtalvl().unwrap(), 0);
-        assert_eq!(facade.txtdt().unwrap(), "20240101120000");
         assert_eq!(facade.txtitl().unwrap(), "Test Text Title");
         assert_eq!(facade.encryp().unwrap(), "0");
         assert_eq!(facade.txtfmt().unwrap(), "STA");
-        assert_eq!(facade.txshdl().unwrap(), 0);
-    }
-
-    #[test]
-    fn facade_attachment_levels() {
-        let registry = create_test_registry();
-
-        for (txtalvl_str, expected) in &[("000", 0u32), ("001", 1), ("500", 500), ("998", 998)] {
-            let bytes = create_test_subheader_bytes(
-                "TE",
-                "TEXT001",
-                txtalvl_str,
-                "20240101120000",
-                "Test",
-                "0",
-                "STA",
-                "00000",
-            );
-
-            let facade =
-                TextSubheaderFacade::from_bytes(&bytes, &registry, NitfFormat::Nitf21).unwrap();
-            assert_eq!(facade.txtalvl().unwrap(), *expected);
-        }
     }
 
     #[test]
@@ -515,96 +327,5 @@ mod tests {
             Err(err) => assert!(err.to_string().contains("Encrypted text not supported")),
             Ok(_) => panic!("Expected error for encrypted text"),
         }
-    }
-
-    #[test]
-    fn facade_txshdl_zero() {
-        let registry = create_test_registry();
-        let bytes = create_test_subheader_bytes(
-            "TE",
-            "TEXT001",
-            "000",
-            "20240101120000",
-            "Test",
-            "0",
-            "STA",
-            "00000",
-        );
-
-        let facade =
-            TextSubheaderFacade::from_bytes(&bytes, &registry, NitfFormat::Nitf21).unwrap();
-        assert_eq!(facade.txshdl().unwrap(), 0);
-        // TXSOFL should not be accessible when TXSHDL is 0
-        assert!(facade.txsofl().is_err());
-    }
-
-    #[test]
-    fn facade_txsofl_present() {
-        let registry = create_test_registry();
-        let mut bytes = create_test_subheader_bytes(
-            "TE",
-            "TEXT001",
-            "000",
-            "20240101120000",
-            "Test",
-            "0",
-            "STA",
-            "00003", // TXSHDL > 0
-        );
-        // Add TXSOFL (3 bytes)
-        bytes.extend_from_slice(b"000");
-
-        let facade =
-            TextSubheaderFacade::from_bytes(&bytes, &registry, NitfFormat::Nitf21).unwrap();
-        assert_eq!(facade.txshdl().unwrap(), 3);
-        assert_eq!(facade.txsofl().unwrap(), 0);
-    }
-
-    #[test]
-    fn facade_txshd_present() {
-        let registry = create_test_registry();
-        let mut bytes = create_test_subheader_bytes(
-            "TE",
-            "TEXT001",
-            "000",
-            "20240101120000",
-            "Test",
-            "0",
-            "STA",
-            "00008", // TXSHDL = 8, so TXSHD = 5 bytes
-        );
-        // Add TXSOFL (3 bytes)
-        bytes.extend_from_slice(b"000");
-        // Add TXSHD (5 bytes)
-        bytes.extend_from_slice(b"HELLO");
-
-        let facade =
-            TextSubheaderFacade::from_bytes(&bytes, &registry, NitfFormat::Nitf21).unwrap();
-        assert_eq!(facade.txshdl().unwrap(), 8);
-        assert_eq!(facade.txsofl().unwrap(), 0);
-        assert_eq!(facade.txshd().unwrap(), b"HELLO");
-    }
-
-    #[test]
-    fn facade_security_fields() {
-        let registry = create_test_registry();
-        let bytes = create_test_subheader_bytes(
-            "TE",
-            "TEXT001",
-            "000",
-            "20240101120000",
-            "Test",
-            "0",
-            "STA",
-            "00000",
-        );
-
-        let facade =
-            TextSubheaderFacade::from_bytes(&bytes, &registry, NitfFormat::Nitf21).unwrap();
-        assert_eq!(facade.tsclas().unwrap(), "U");
-        assert_eq!(facade.tsclsy().unwrap(), ""); // Trimmed spaces
-        assert_eq!(facade.tscode().unwrap(), "");
-        assert_eq!(facade.tsctlh().unwrap(), "");
-        assert_eq!(facade.tsrel().unwrap(), "");
     }
 }

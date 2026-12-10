@@ -8,7 +8,6 @@ mod streaming;
 mod validation;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::sync::Arc;
 
 use super::error::WriteError;
@@ -166,11 +165,6 @@ impl StructureWriter {
         }
     }
 
-    /// Create streaming writer (alias for `new` for backward compatibility).
-    pub fn new_streaming(definition: Arc<StructureDefinition>) -> Self {
-        Self::new(definition)
-    }
-
     /// Set strict encoding validation mode.
     ///
     /// When true, all fields are validated against their declared encoding
@@ -232,6 +226,7 @@ impl StructureWriter {
     }
 
     /// Check if a field has been written.
+    #[cfg(test)]
     pub fn is_set(&self, path: &str) -> bool {
         self.written.contains(path)
     }
@@ -298,20 +293,8 @@ impl StructureWriter {
         Ok(self.buffer)
     }
 
-    /// Write to an output stream.
-    pub fn write_to<W: Write>(self, mut writer: W) -> Result<usize, WriteError> {
-        let bytes = self.finish()?;
-        let len = bytes.len();
-        writer
-            .write_all(&bytes)
-            .map_err(|e| WriteError::ValidationError {
-                path: "output".to_string(),
-                message: e.to_string(),
-            })?;
-        Ok(len)
-    }
-
     /// Get the current buffer contents without validation.
+    #[cfg(test)]
     pub fn buffer(&self) -> &[u8] {
         &self.buffer
     }

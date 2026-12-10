@@ -51,6 +51,7 @@ use crate::jbp::image::jpeg_decoder::JpegNitfBlockDecoder;
 ///
 /// For single-byte data (`bytes_per_pixel == 1`) this is a no-op.
 #[inline]
+#[cfg(test)]
 pub fn swap_be_to_ne(data: &[u8], bytes_per_pixel: usize) -> Vec<u8> {
     if cfg!(target_endian = "big") || bytes_per_pixel <= 1 {
         return data.to_vec();
@@ -167,12 +168,6 @@ pub trait BlockDecoder: Send + Sync {
     /// # Returns
     /// `true` if the block exists and contains data, `false` otherwise.
     fn has_block(&self, block_row: u32, block_col: u32) -> bool;
-
-    /// Get the compression type identifier.
-    ///
-    /// # Returns
-    /// The IC field value (e.g., "NC", "NM", "C8").
-    fn compression_type(&self) -> &str;
 
     /// Get the number of resolution levels.
     ///

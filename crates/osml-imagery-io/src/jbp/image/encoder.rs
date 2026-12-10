@@ -103,20 +103,6 @@ pub trait BlockEncoder: Send + Sync {
         shape: [u32; 3],
     ) -> Result<(), CodecError>;
 
-    /// Mark a block as intentionally skipped (for masked images).
-    ///
-    /// This method is used for masked images where some blocks are intentionally
-    /// not encoded. Calling this method marks the block as "handled" so that
-    /// `finalize()` won't fail due to missing blocks.
-    ///
-    /// # Arguments
-    /// * `block_row` - Row index of the block in the block grid (0-indexed)
-    /// * `block_col` - Column index of the block in the block grid (0-indexed)
-    ///
-    /// # Errors
-    /// Returns `CodecError::InvalidBlockCoordinates` if coordinates are out of bounds.
-    fn skip_block(&mut self, block_row: u32, block_col: u32) -> Result<(), CodecError>;
-
     /// Finalize encoding and return the complete encoded image data.
     ///
     /// This method must be called after all blocks have been encoded.
@@ -126,22 +112,18 @@ pub trait BlockEncoder: Send + Sync {
     /// Returns `CodecError::Encode` if not all blocks have been encoded.
     fn finalize(self: Box<Self>) -> Result<Vec<u8>, CodecError>;
 
-    /// Get the compression type identifier.
-    ///
-    /// # Returns
-    /// The IC field value (e.g., "NC", "C8").
-    fn compression_type(&self) -> &str;
-
     /// Get the block grid dimensions.
     ///
     /// # Returns
     /// A tuple of (num_block_rows, num_block_cols).
+    #[cfg(test)]
     fn block_grid_size(&self) -> (u32, u32);
 
     /// Get the output block dimensions in pixels.
     ///
     /// # Returns
     /// A tuple of (block_height, block_width).
+    #[cfg(test)]
     fn block_dimensions(&self) -> (u32, u32);
 }
 
@@ -263,8 +245,6 @@ pub fn create_block_encoder(
         ))),
     }
 }
-pub use crate::assembly::TileAssembler;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,8 +298,7 @@ mod tests {
                 None,
             );
             assert!(result.is_ok());
-            let encoder = result.unwrap();
-            assert_eq!(encoder.compression_type(), "C8");
+            let _encoder = result.unwrap();
         }
 
         #[test]
@@ -379,7 +358,6 @@ mod tests {
             );
             assert!(result.is_ok());
             let encoder = result.unwrap();
-            assert_eq!(encoder.compression_type(), "NC");
             assert_eq!(encoder.block_grid_size(), (2, 2));
             assert_eq!(encoder.block_dimensions(), (32, 32));
         }
@@ -500,8 +478,7 @@ mod tests {
                 Some("75.0"),
             );
             assert!(result.is_ok());
-            let encoder = result.unwrap();
-            assert_eq!(encoder.compression_type(), "C3");
+            let _encoder = result.unwrap();
         }
 
         #[test]
@@ -521,8 +498,7 @@ mod tests {
                 None, // Default quality
             );
             assert!(result.is_ok());
-            let encoder = result.unwrap();
-            assert_eq!(encoder.compression_type(), "M3");
+            let _encoder = result.unwrap();
         }
 
         #[test]
@@ -542,8 +518,7 @@ mod tests {
                 None,
             );
             assert!(result.is_ok());
-            let encoder = result.unwrap();
-            assert_eq!(encoder.compression_type(), "I1");
+            let _encoder = result.unwrap();
         }
 
         #[test]
@@ -603,6 +578,7 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
+    use crate::assembly::TileAssembler;
     #[allow(unused_imports)]
     use crate::tensor::DlTensor;
 
@@ -682,7 +658,6 @@ mod property_tests {
                 crate::jbp::image::types::PixelValueType::UnsignedInt,
                 crate::jbp::image::types::PixelJustification::Right,
                 imode,
-                "NC".to_string(),
             );
 
             // Decode the block

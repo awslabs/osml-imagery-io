@@ -82,11 +82,46 @@ pub struct UncompressedBlockDecoder {
     pjust: PixelJustification,
     /// Interleave mode
     imode: InterleaveMode,
-    /// Compression type (NC or NM)
-    ic: String,
 }
 
 impl UncompressedBlockDecoder {
+    /// Create a decoder from raw parameters, bypassing subheader parsing.
+    // Args mirror the parsed image-subheader fields this bypasses; a params
+    // struct would just relocate them.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    pub fn from_raw_params(
+        image_data: OwnedBuffer,
+        nrows: u32,
+        ncols: u32,
+        nbpr: u32,
+        nbpc: u32,
+        nppbh: u32,
+        nppbv: u32,
+        nbands: u32,
+        nbpp: u8,
+        abpp: u8,
+        pvtype: PixelValueType,
+        pjust: PixelJustification,
+        imode: InterleaveMode,
+    ) -> Self {
+        Self {
+            image_data,
+            nrows,
+            ncols,
+            nbpr,
+            nbpc,
+            nppbh,
+            nppbv,
+            nbands,
+            nbpp,
+            abpp,
+            pvtype,
+            pjust,
+            imode,
+        }
+    }
+
     /// Create a new uncompressed block decoder from image subheader.
     ///
     /// # Arguments
@@ -112,7 +147,6 @@ impl UncompressedBlockDecoder {
         let pvtype = subheader.pvtype()?;
         let pjust = subheader.pjust()?;
         let imode = subheader.imode()?;
-        let ic = subheader.ic()?.trim().to_string();
 
         Ok(Self {
             image_data,
@@ -128,49 +162,7 @@ impl UncompressedBlockDecoder {
             pvtype,
             pjust,
             imode,
-            ic,
         })
-    }
-
-    /// Create a decoder from raw parameters (for benchmarks and testing).
-    ///
-    /// This bypasses subheader parsing and constructs the decoder directly.
-    // Args mirror the parsed image-subheader fields this bypasses; a params
-    // struct would just relocate them. Test/bench-only seam.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn from_raw_params(
-        image_data: OwnedBuffer,
-        nrows: u32,
-        ncols: u32,
-        nbpr: u32,
-        nbpc: u32,
-        nppbh: u32,
-        nppbv: u32,
-        nbands: u32,
-        nbpp: u8,
-        abpp: u8,
-        pvtype: PixelValueType,
-        pjust: PixelJustification,
-        imode: InterleaveMode,
-        ic: String,
-    ) -> Self {
-        Self {
-            image_data,
-            nrows,
-            ncols,
-            nbpr,
-            nbpc,
-            nppbh,
-            nppbv,
-            nbands,
-            nbpp,
-            abpp,
-            pvtype,
-            pjust,
-            imode,
-            ic,
-        }
     }
 
     /// Calculate the number of bytes per pixel in decoded output.
@@ -660,10 +652,6 @@ impl BlockDecoder for UncompressedBlockDecoder {
         block_row < self.nbpc && block_col < self.nbpr
     }
 
-    fn compression_type(&self) -> &str {
-        &self.ic
-    }
-
     fn num_resolution_levels(&self) -> u32 {
         // Uncompressed images have only one resolution level
         1
@@ -810,7 +798,6 @@ pub(crate) fn decode_raw_chunk(p: &JbpRawParams, bytes: &[u8]) -> Result<DlTenso
         } else {
             p.imode
         },
-        ic: "NC".to_string(),
     };
     decoder.decode_block(0, 0, 0, None)
 }
@@ -849,7 +836,6 @@ mod tests {
             pvtype: PixelValueType::UnsignedInt,
             pjust: PixelJustification::Right,
             imode,
-            ic: "NC".to_string(),
         }
     }
 
@@ -1553,7 +1539,6 @@ mod tests {
                 pvtype: PixelValueType::UnsignedInt,
                 pjust: PixelJustification::Right,
                 imode,
-                ic: "NC".to_string(),
             };
             (decoder, log)
         }
@@ -1661,13 +1646,6 @@ mod tests {
 
     mod compression_type_tests {
         use super::*;
-
-        #[test]
-        fn compression_type_nc() {
-            let decoder =
-                create_test_decoder(4, 4, 1, 1, 4, 4, 1, 8, InterleaveMode::B, vec![0u8; 16]);
-            assert_eq!(decoder.compression_type(), "NC");
-        }
 
         #[test]
         fn num_resolution_levels() {
@@ -1948,7 +1926,6 @@ mod property_tests {
             pvtype: PixelValueType::UnsignedInt,
             pjust: PixelJustification::Right,
             imode,
-            ic: "NC".to_string(),
         };
 
         (decoder, expected)

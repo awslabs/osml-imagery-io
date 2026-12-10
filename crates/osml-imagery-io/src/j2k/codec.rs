@@ -13,6 +13,7 @@ use crate::error::CodecError;
 /// Capabilities reported by a J2K codec implementation.
 ///
 /// Used for error messages and validation before attempting operations.
+#[cfg(any(test, feature = "nitf"))]
 #[derive(Debug, Clone)]
 pub struct J2KCodecCapabilities {
     /// Maximum supported bit depth
@@ -34,8 +35,6 @@ pub struct J2KCodecCapabilities {
 pub struct J2KDecodeParams {
     /// Target resolution level (0 = full resolution)
     pub resolution_level: u32,
-    /// Optional region of interest (x, y, width, height)
-    pub region: Option<(u32, u32, u32, u32)>,
 }
 
 /// Result of decoding a JPEG 2000 codestream.
@@ -53,8 +52,6 @@ pub struct J2KDecodeResult {
     pub bits_per_component: u8,
     /// Whether components are signed
     pub is_signed: bool,
-    /// Number of available resolution levels
-    pub num_resolution_levels: u32,
 }
 
 // =============================================================================
@@ -181,31 +178,15 @@ pub trait J2KEncodeState: Send {
 ///
 /// let codec = OpenJpegCodec::new();
 /// let params = J2KDecodeParams::default();
-/// let result = codec.decode(&codestream, &params)?;
+/// let result = codec.decode_tile(&codestream, 0, &params)?;
 /// ```
 pub trait J2KCodec: Send + Sync {
     /// Get codec capabilities.
     ///
     /// Returns information about what the codec supports, including maximum
     /// bit depth and HTJ2K support.
+    #[cfg(any(test, feature = "nitf"))]
     fn capabilities(&self) -> J2KCodecCapabilities;
-
-    /// Decode a JPEG 2000 codestream from a byte slice.
-    ///
-    /// # Arguments
-    /// * `codestream` - Byte slice containing the J2K codestream (can be memory-mapped)
-    /// * `params` - Decoding parameters
-    ///
-    /// # Returns
-    /// Decoded image data and metadata.
-    ///
-    /// # Errors
-    /// Returns `CodecError::Decode` if decoding fails.
-    fn decode(
-        &self,
-        codestream: &[u8],
-        params: &J2KDecodeParams,
-    ) -> Result<J2KDecodeResult, CodecError>;
 
     /// Start encoding a new JPEG 2000 codestream.
     ///
@@ -233,18 +214,6 @@ pub trait J2KCodec: Send + Sync {
     /// # Errors
     /// Returns `CodecError::Decode` if the codestream header cannot be read.
     fn get_resolution_levels(&self, codestream: &[u8]) -> Result<u32, CodecError>;
-
-    /// Get image dimensions from codestream header without full decode.
-    ///
-    /// # Arguments
-    /// * `codestream` - Byte slice containing the J2K codestream
-    ///
-    /// # Returns
-    /// Tuple of (width, height, num_components).
-    ///
-    /// # Errors
-    /// Returns `CodecError::Decode` if the codestream header cannot be read.
-    fn get_dimensions(&self, codestream: &[u8]) -> Result<(u32, u32, u32), CodecError>;
 
     /// Get tile grid information from codestream header.
     ///
@@ -312,7 +281,6 @@ mod tests {
     fn test_decode_params_default() {
         let params = J2KDecodeParams::default();
         assert_eq!(params.resolution_level, 0);
-        assert!(params.region.is_none());
     }
 
     #[test]

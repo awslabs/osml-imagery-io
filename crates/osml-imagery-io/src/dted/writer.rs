@@ -4,7 +4,7 @@
 //! with UHL, DSI, ACC header records and column-major data records with
 //! signed-magnitude encoding and per-record checksums.
 
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use crate::assembly::reassemble_full_image;
@@ -43,12 +43,6 @@ impl DTEDDatasetWriter {
             closed: false,
             assets: Vec::new(),
         })
-    }
-
-    pub fn new(path: impl AsRef<std::path::Path>) -> Result<Self, CodecError> {
-        let file = std::fs::File::create(path.as_ref()).map_err(CodecError::Io)?;
-        let buf_writer = BufWriter::new(file);
-        Self::new_with_output(Box::new(buf_writer))
     }
 
     fn get_metadata_str(&self, key: &str) -> Option<String> {

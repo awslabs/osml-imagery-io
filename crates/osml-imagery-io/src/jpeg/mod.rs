@@ -17,15 +17,13 @@
 //! # Example
 //!
 //! ```ignore
-//! use osml_imagery_io::jpeg::{JpegCodec, JpegBlockDecoder, JpegBlockEncoder};
+//! use osml_imagery_io::jpeg::{JpegBlockDecoder, JpegBlockEncoder};
 //!
-//! let codec = JpegCodec::new();
 //! let decoder = JpegBlockDecoder::new(...)?;
 //! let pixels = decoder.decode_block(&jpeg_data)?;
 //! ```
 
-// Codec types (always available for API compatibility)
-mod codec;
+#[cfg(feature = "nitf")]
 pub mod comrat;
 
 // Standalone reader/writer components
@@ -34,11 +32,10 @@ pub(crate) mod metadata;
 pub(crate) mod reader;
 pub(crate) mod writer;
 
-pub use codec::{JpegCodec, JpegCodecCapabilities};
+#[cfg(feature = "nitf")]
 pub use comrat::JpegComrat;
 
 // Standalone reader/writer types
-pub use image::JPEGImageAssetProvider;
 #[cfg(feature = "jpeg")]
 pub use reader::JPEGDatasetReader;
 #[cfg(feature = "jpeg")]

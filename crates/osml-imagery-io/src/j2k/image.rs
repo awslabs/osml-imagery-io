@@ -235,10 +235,7 @@ impl ImageAssetProvider for J2KImageAssetProvider {
         let tile_index = block_row * self.num_tiles_x + block_col;
 
         // Decode the tile from the shared buffer (zero-copy slice)
-        let params = J2KDecodeParams {
-            resolution_level,
-            region: None,
-        };
+        let params = J2KDecodeParams { resolution_level };
         // Decode via the buffer-backed entry point: for a `Remote` source the
         // codec fetches only the codestream ranges this tile touches; for a
         // resident source it is a zero-copy slice.

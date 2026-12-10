@@ -39,8 +39,10 @@ struct RemoteBacking {
 
 /// An `Arc`-held store presented as `AsRef<[u8]>`, so [`Bytes::from_owner`]
 /// can share it without copying.
+#[cfg(any(test, feature = "nitf"))]
 struct SharedStore<T>(Arc<T>);
 
+#[cfg(any(test, feature = "nitf"))]
 impl<T: AsRef<[u8]>> AsRef<[u8]> for SharedStore<T> {
     fn as_ref(&self) -> &[u8] {
         (*self.0).as_ref()
@@ -136,6 +138,7 @@ impl OwnedBuffer {
     }
 
     /// True if the buffer is empty.
+    #[cfg(any(test, feature = "tiff"))]
     pub fn is_empty(&self) -> bool {
         self.range.is_empty()
     }
@@ -146,6 +149,7 @@ impl OwnedBuffer {
     /// point: it pulls (and caches) `range` and returns a resident `Heap`-backed
     /// sub-buffer; prefer [`try_slice`](Self::try_slice) when a fetch failure
     /// should be handled rather than panic.
+    #[cfg(any(test, feature = "nitf"))]
     pub fn slice(&self, range: Range<usize>) -> Self {
         assert!(range.start <= range.end, "invalid range: start > end");
         assert!(range.end <= self.len(), "slice out of bounds");
@@ -222,6 +226,13 @@ impl OwnedBuffer {
     /// `materialize()?` and view the result, so a fetch failure propagates through
     /// `?` rather than becoming an infallible-`as_bytes()` panic. Block-capable
     /// formats should slice bounded ranges instead of materializing the whole file.
+    #[cfg(any(
+        test,
+        feature = "jpeg",
+        feature = "png",
+        feature = "dted",
+        feature = "nitf"
+    ))]
     pub(crate) fn materialize(&self) -> Result<Self, CodecError> {
         match &self.store {
             BackingStore::Remote(_) => self.try_slice(0..self.len()),
@@ -239,6 +250,7 @@ impl OwnedBuffer {
     /// codestream/segment region of a remote source while keeping it remote.
     ///
     /// Panics on out-of-bounds, matching [`slice`](Self::slice)'s contract.
+    #[cfg(any(test, feature = "jpeg2000", feature = "nitf"))]
     pub(crate) fn subview(&self, range: Range<usize>) -> Self {
         assert!(range.start <= range.end, "invalid range: start > end");
         assert!(range.end <= self.len(), "subview out of bounds");
@@ -251,6 +263,7 @@ impl OwnedBuffer {
     /// lets a parser take a zero-copy fast path when the bytes are already
     /// resident (`Mapped`/`Heap`) and fall back to range fetches
     /// ([`read_range`](Self::read_range)) when they are not (`Remote`).
+    #[cfg(any(test, feature = "tiff", feature = "jpeg2000"))]
     pub(crate) fn resident_bytes(&self) -> Option<&[u8]> {
         match self.store {
             BackingStore::Remote(_) => None,
@@ -263,6 +276,7 @@ impl OwnedBuffer {
     /// Zero-copy for every backing: a `Mapped` or `Heap` store becomes the
     /// owner of the returned `Bytes`, a `Shared` store is sliced, and a
     /// `Remote` store is fetched (and cached) once, then sliced.
+    #[cfg(any(test, feature = "nitf"))]
     pub(crate) fn to_bytes(&self) -> Result<Bytes, CodecError> {
         match &self.store {
             BackingStore::Mapped(m) => {
@@ -304,6 +318,7 @@ impl OwnedBuffer {
     ///
     /// Keeping the batch behind `OwnedBuffer` preserves the "buffer is the fetch
     /// seam" abstraction: readers never touch `RemoteBacking` directly.
+    #[cfg(any(test, all(feature = "nitf", feature = "jpeg2000")))]
     pub(crate) fn read_ranges(
         &self,
         ranges: &[(usize, usize)],

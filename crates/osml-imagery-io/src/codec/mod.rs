@@ -188,6 +188,12 @@ impl TileIndex {
     }
 
     /// An empty index; `band_separated` fixes whether keys carry a band.
+    #[cfg(any(
+        feature = "tiff",
+        feature = "jpeg2000",
+        feature = "dted",
+        feature = "nitf"
+    ))]
     pub(crate) fn new(band_separated: bool) -> Self {
         TileIndex {
             band_separated,
@@ -202,6 +208,12 @@ impl TileIndex {
     ///
     /// If `band.is_some()` disagrees with the index's `band_separated` — a
     /// construction bug in the format, never a property of the file.
+    #[cfg(any(
+        feature = "tiff",
+        feature = "jpeg2000",
+        feature = "dted",
+        feature = "nitf"
+    ))]
     pub(crate) fn insert(&mut self, row: u32, col: u32, band: Option<u32>, parts: &[(u64, u64)]) {
         assert_eq!(
             band.is_some(),
@@ -230,6 +242,12 @@ impl TileIndex {
     }
 
     /// `Some(self)` unless empty — providers report "no index" rather than an empty one.
+    #[cfg(any(
+        feature = "tiff",
+        feature = "jpeg2000",
+        feature = "dted",
+        feature = "nitf"
+    ))]
     pub(crate) fn non_empty(self) -> Option<Self> {
         (!self.is_empty()).then_some(self)
     }

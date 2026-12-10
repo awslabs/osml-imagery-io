@@ -72,6 +72,7 @@ pub struct JBPDatasetReader {
     #[allow(dead_code)]
     file_header_definition: Arc<StructureDefinition>,
     /// Header length in bytes
+    #[cfg(test)]
     header_length: usize,
     /// Validation mode flag
     ///
@@ -80,6 +81,7 @@ pub struct JBPDatasetReader {
     #[allow(dead_code)]
     validate_file_length: bool,
     /// Collected validation warnings
+    #[cfg(test)]
     warnings: RwLock<Vec<ValidationWarning>>,
     /// Structure registry for TRE definitions
     registry: Arc<StructureRegistry>,
@@ -210,8 +212,10 @@ impl JBPDatasetReader {
             segment_cache: RwLock::new(HashMap::new()),
             file_metadata,
             file_header_definition,
+            #[cfg(test)]
             header_length,
             validate_file_length: options.validate_file_length,
+            #[cfg(test)]
             warnings: RwLock::new(warnings),
             registry,
         })
@@ -221,21 +225,25 @@ impl JBPDatasetReader {
     ///
     /// Warnings represent issues that don't prevent parsing from continuing,
     /// but indicate potential problems with the file.
+    #[cfg(test)]
     pub fn warnings(&self) -> Vec<ValidationWarning> {
         self.warnings.read().unwrap().clone()
     }
 
     /// Get the detected format.
+    #[cfg(test)]
     pub fn format(&self) -> NitfFormat {
         self.format
     }
 
     /// Get the header length in bytes.
+    #[cfg(test)]
     pub fn header_length(&self) -> usize {
         self.header_length
     }
 
     /// Get the segment offsets.
+    #[cfg(test)]
     pub fn segment_offsets(&self) -> &SegmentOffsets {
         &self.segment_offsets
     }

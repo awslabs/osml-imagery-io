@@ -86,28 +86,6 @@ pub fn create_accessor<'a>(
     Ok(Some(accessor))
 }
 
-/// Check if a TRE definition exists in the registry.
-///
-/// # Arguments
-///
-/// * `registry` - The structure registry containing TRE definitions
-/// * `tag` - The 6-character CETAG identifying the TRE type (will be trimmed and lowercased)
-///
-/// # Returns
-///
-/// `true` if a definition exists for this TRE tag, `false` otherwise.
-///
-/// # Example
-///
-/// ```ignore
-/// if tre_fields::has_definition(&registry, "GEOLOB") {
-///     println!("GEOLOB TRE is supported");
-/// }
-/// ```
-pub fn has_definition(registry: &StructureRegistry, tag: &str) -> bool {
-    lookup_definition(registry, tag).is_some()
-}
-
 /// Serialize a TRE field group to CEDATA bytes.
 ///
 /// Uses the TRE definition from the registry to serialize field values to binary.
@@ -294,43 +272,6 @@ mod tests {
                     .with_encoding(Encoding::BcsN)
                     .with_doc("Latitude of reference origin"),
             )
-    }
-
-    #[test]
-    fn has_definition_returns_true_for_known_tre() {
-        let mut registry = StructureRegistry::new();
-        registry.register("tre_geolob", create_test_geolob_definition());
-
-        assert!(has_definition(&registry, "GEOLOB"));
-    }
-
-    #[test]
-    fn has_definition_returns_false_for_unknown_tre() {
-        let registry = StructureRegistry::new();
-
-        assert!(!has_definition(&registry, "UNKNOWN"));
-    }
-
-    #[test]
-    fn has_definition_handles_whitespace_in_tag() {
-        let mut registry = StructureRegistry::new();
-        registry.register("tre_geolob", create_test_geolob_definition());
-
-        // Tag with trailing spaces (common in NITF)
-        assert!(has_definition(&registry, "GEOLOB"));
-        assert!(has_definition(&registry, "GEOLOB "));
-        assert!(has_definition(&registry, " GEOLOB"));
-        assert!(has_definition(&registry, " GEOLOB "));
-    }
-
-    #[test]
-    fn has_definition_is_case_insensitive() {
-        let mut registry = StructureRegistry::new();
-        registry.register("tre_geolob", create_test_geolob_definition());
-
-        assert!(has_definition(&registry, "GEOLOB"));
-        assert!(has_definition(&registry, "geolob"));
-        assert!(has_definition(&registry, "GeoLob"));
     }
 
     #[test]

@@ -453,18 +453,6 @@ impl BlockEncoder for UncompressedBlockEncoder {
         Ok(())
     }
 
-    fn skip_block(&mut self, block_row: u32, block_col: u32) -> Result<(), CodecError> {
-        // Validate block coordinates
-        if block_row >= self.nbpc || block_col >= self.nbpr {
-            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
-        }
-
-        // Mark block as handled (skipped for masked images)
-        self.blocks_encoded[block_row as usize][block_col as usize] = true;
-
-        Ok(())
-    }
-
     fn finalize(self: Box<Self>) -> Result<Vec<u8>, CodecError> {
         // Check all blocks have been encoded
         for (row, row_blocks) in self.blocks_encoded.iter().enumerate() {
@@ -481,14 +469,12 @@ impl BlockEncoder for UncompressedBlockEncoder {
         Ok(self.encoded_data)
     }
 
-    fn compression_type(&self) -> &str {
-        "NC"
-    }
-
+    #[cfg(test)]
     fn block_grid_size(&self) -> (u32, u32) {
         (self.nbpc, self.nbpr)
     }
 
+    #[cfg(test)]
     fn block_dimensions(&self) -> (u32, u32) {
         (self.nppbv, self.nppbh)
     }
@@ -611,12 +597,6 @@ mod tests {
             assert!(result.is_ok());
             let encoded = result.unwrap();
             assert_eq!(encoded.len(), 64 * 64); // 64x64 pixels, 1 band, 1 byte/pixel
-        }
-
-        #[test]
-        fn compression_type_returns_nc() {
-            let encoder = UncompressedBlockEncoder::new(64, 64, 3, 8, InterleaveMode::B, 32, 32);
-            assert_eq!(encoder.compression_type(), "NC");
         }
 
         #[test]
@@ -1013,7 +993,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::B,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)
@@ -1053,7 +1032,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::B,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)
@@ -1093,7 +1071,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::S,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)
@@ -1129,7 +1106,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::B,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)
@@ -1165,7 +1141,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::B,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)
@@ -1226,7 +1201,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::B,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)
@@ -1269,7 +1243,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::B,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)
@@ -1311,7 +1284,6 @@ mod tests {
                 PixelValueType::UnsignedInt,
                 PixelJustification::Right,
                 InterleaveMode::S,
-                "NC".to_string(),
             );
             let (decoded, shape) = decoder
                 .decode_block(0, 0, 0, None)

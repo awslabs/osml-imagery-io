@@ -144,7 +144,6 @@ mod tests {
 
     fn sample_dsi() -> Dsi {
         Dsi {
-            security_code: "U".to_string(),
             product_level: "DTED1".to_string(),
             edition_number: "02".to_string(),
             compilation_date: "0502".to_string(),

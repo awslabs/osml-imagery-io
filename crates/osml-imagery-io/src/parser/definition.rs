@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -33,13 +32,6 @@ impl DefinitionLoader {
             message: e.to_string(),
         })?;
         Self::convert_raw_ksy(raw)
-    }
-
-    /// Parse a KSY definition from a reader.
-    pub fn load_reader<R: Read>(mut reader: R) -> Result<StructureDefinition, LoadError> {
-        let mut content = String::new();
-        reader.read_to_string(&mut content)?;
-        Self::load_str(&content)
     }
 
     /// Convert raw KSY structure to StructureDefinition.
@@ -592,6 +584,7 @@ impl DefinitionLoader {
     }
 
     /// Validate that all type references in a definition resolve to defined types.
+    #[cfg(test)]
     pub fn validate_type_references(def: &StructureDefinition) -> Result<(), LoadError> {
         Self::validate_fields_type_refs(&def.fields, &def.types, &[], &def.id)
     }
@@ -609,6 +602,7 @@ impl DefinitionLoader {
     /// [`params`](StructureDefinition::params) count. The loader has already
     /// split the arguments off the type name, so `TypeRef` holds only the base
     /// name; this closes the former "arguments silently discarded" gap.
+    #[cfg(test)]
     fn validate_fields_type_refs(
         fields: &[FieldDefinition],
         types: &HashMap<String, StructureDefinition>,

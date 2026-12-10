@@ -101,6 +101,7 @@ impl<'a> TileAssembler<'a> {
 
 /// Reassemble the full image from a multi-block provider into a single
 /// contiguous BSQ buffer. Convenience wrapper over TileAssembler.
+#[cfg(any(test, feature = "jpeg", feature = "png", feature = "dted"))]
 pub(crate) fn reassemble_full_image(
     source: &dyn ImageAssetProvider,
 ) -> Result<DlTensor, CodecError> {

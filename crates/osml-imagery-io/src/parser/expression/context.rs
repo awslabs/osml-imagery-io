@@ -87,6 +87,7 @@ impl EvalContext {
     }
 
     /// Set a scalar field value (builder style).
+    #[cfg(test)]
     pub fn with_field(mut self, path: impl Into<String>, value: EvalResult) -> Self {
         self.root.insert(path.into(), Node::Scalar(value));
         self
@@ -122,6 +123,7 @@ impl EvalContext {
     }
 
     /// Whether a name is bound at this scope (scalar or intermediary).
+    #[cfg(test)]
     pub fn contains(&self, name: &str) -> bool {
         self.root.contains_key(name)
     }

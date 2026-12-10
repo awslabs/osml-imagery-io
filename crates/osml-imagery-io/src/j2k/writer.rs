@@ -85,6 +85,7 @@ impl J2KDatasetWriter {
     /// The file is opened immediately and wrapped in a `BufWriter<File>`,
     /// then delegated to `new_with_output`.
     #[cfg(feature = "jpeg2000")]
+    #[cfg(test)]
     pub fn new(path: impl AsRef<Path>) -> Result<Self, CodecError> {
         let file = File::create(path.as_ref()).map_err(CodecError::Io)?;
         let buf_writer = BufWriter::new(file);
