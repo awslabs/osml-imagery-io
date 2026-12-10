@@ -16,6 +16,7 @@ pub mod composite;
 pub mod dted;
 mod error;
 mod format;
+mod io;
 pub mod j2k;
 pub mod jbp;
 #[cfg(feature = "libjpeg-turbo")]
@@ -28,6 +29,7 @@ pub mod remote;
 mod role;
 mod sink;
 mod source;
+pub mod structures;
 pub mod tensor;
 #[cfg(feature = "libtiff")]
 pub mod tiff;
@@ -51,6 +53,7 @@ pub use composite::{CompositeDatasetReader, OverviewAssetWrapper};
 pub use error::ErrorDetail;
 pub use error::{Error, ErrorKind, Result};
 pub use format::Format;
+pub use io::{create, open, CreateOptions, OpenOptions};
 pub use owned_buffer::OwnedBuffer;
 pub use reader::DatasetReader;
 pub use remote::RangeReader;

@@ -310,17 +310,47 @@ class TestExistingListPathApiUnchanged:
 # ---------------------------------------------------------------------------
 
 
-class TestReadStreamWithoutFormatRaises:
-    """ValueError for missing format when reading from stream.
+class TestReadStreamDetectsFormat:
+    """Reading a stream without ``format=`` detects the format from its header.
 
-    **Validates: Requirements 1.3, 5.7**
+    Formerly ``format`` was required for every stream; reads now sniff the
+    magic bytes, as path reads do.
     """
 
-    def test_read_stream_without_format_raises(self):
-        """IO.open(stream, 'r') without format raises ValueError."""
+    def test_read_stream_without_format_detects_png(self):
+        """IO.open(stream, 'r') without format reads a PNG from its header."""
+        buf = _write_png_to_buffer(_make_test_image())
+        with IO.open(buf, "r") as reader:
+            asset = reader.get_asset(reader.get_asset_keys()[0])
+            assert (asset.num_columns, asset.num_rows, asset.num_bands) == (8, 8, 3)
+
+    def test_read_stream_without_format_detects_nitf(self):
+        """A NITF stream (range-read through a seekable handle) is detected."""
+        data = Path("data/unit/nitf21-8x8-1band-8bit-nc.ntf").read_bytes()
+        with IO.open(io.BytesIO(data), "r") as reader:
+            assert reader.get_asset_keys() == ["image:0"]
+
+    def test_magic_outranks_explicitly_named_path_extension(self, tmp_path):
+        """A file's header wins over a wrong extension."""
+        buf = _write_png_to_buffer(_make_test_image())
+        path = tmp_path / "really-a-png.ntf"
+        path.write_bytes(buf.getvalue())
+        with IO.open(str(path), "r") as reader:
+            asset = reader.get_asset(reader.get_asset_keys()[0])
+            assert asset.num_columns == 8
+
+    def test_read_stream_unrecognized_header_raises(self):
+        """A stream whose header matches no format raises IOError."""
         buf = io.BytesIO(b"fake data")
-        with pytest.raises(ValueError, match="format is required"):
+        with pytest.raises(OSError, match="cannot determine the format"):
             IO.open(buf, "r")
+
+    def test_read_stream_list_without_format(self):
+        """A stream list with roles no longer needs ``format=`` either."""
+        data = Path("data/unit/nitf21-8x8-1band-8bit-nc.ntf").read_bytes()
+        streams = [io.BytesIO(data), io.BytesIO(data)]
+        with IO.open(streams, "r", roles=[["data"], ["overview:1"]]) as reader:
+            assert "image:0:overview:1" in reader.get_asset_keys()
 
 
 # ---------------------------------------------------------------------------

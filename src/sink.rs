@@ -89,7 +89,10 @@ pub trait StreamWriter: Write + Send {
 /// ```
 #[non_exhaustive]
 pub struct ByteSink {
-    kind: SinkKind,
+    /// `None` once the sink is opened.
+    kind: Option<SinkKind>,
+    /// File name for a nameless sink (see [`ByteSink::named`]).
+    name: Option<String>,
 }
 
 enum SinkKind {
@@ -101,24 +104,57 @@ enum SinkKind {
 impl ByteSink {
     /// A local file, created (or truncated) when the dataset is created.
     pub fn path(p: impl AsRef<Path>) -> Self {
-        Self {
-            kind: SinkKind::Path(p.as_ref().to_path_buf()),
-        }
+        Self::of(SinkKind::Path(p.as_ref().to_path_buf()))
     }
 
     /// An in-memory buffer; the file's bytes are returned from close as
     /// [`SinkOutput::Memory`]. The simplest route to an object store: close,
     /// then hand the bytes to the caller's own client.
     pub fn memory() -> Self {
-        Self {
-            kind: SinkKind::Memory,
-        }
+        Self::of(SinkKind::Memory)
     }
 
     /// A caller-supplied transport.
     pub fn writer(w: impl StreamWriter + 'static) -> Self {
+        Self::of(SinkKind::Writer(Box::new(w)))
+    }
+
+    /// Gives the sink a file name, such as the object-store key or URL a
+    /// [`writer`](ByteSink::writer) uploads to. As with a path, an R-set
+    /// suffix in the name (`image.ntf.r2`) infers the file's role in a
+    /// multi-file dataset (see [`CreateOptions`](crate::CreateOptions)). A
+    /// [`path`](ByteSink::path) sink is already named; naming it overrides the
+    /// path for role inference only.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    fn of(kind: SinkKind) -> Self {
         Self {
-            kind: SinkKind::Writer(Box::new(w)),
+            kind: Some(kind),
+            name: None,
+        }
+    }
+
+    /// The name used for role inference: the explicit
+    /// [`named`](ByteSink::named) name, else a path sink's path.
+    pub(crate) fn name(&self) -> Option<String> {
+        match (&self.name, &self.kind) {
+            (Some(n), _) => Some(n.clone()),
+            (None, Some(SinkKind::Path(p))) => Some(p.to_string_lossy().into_owned()),
+            (None, _) => None,
+        }
+    }
+}
+
+impl Drop for ByteSink {
+    /// A [`writer`](ByteSink::writer) sink dropped without being opened — for
+    /// example because creating the dataset failed, or its roles route nothing
+    /// — is aborted, so its transport never commits.
+    fn drop(&mut self) {
+        if let Some(SinkKind::Writer(w)) = self.kind.take() {
+            w.abort();
         }
     }
 }
@@ -126,9 +162,10 @@ impl ByteSink {
 impl fmt::Debug for ByteSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            SinkKind::Path(p) => f.debug_tuple("ByteSink::Path").field(p).finish(),
-            SinkKind::Memory => f.write_str("ByteSink::Memory"),
-            SinkKind::Writer(_) => f.write_str("ByteSink::Writer(..)"),
+            Some(SinkKind::Path(p)) => f.debug_tuple("ByteSink::Path").field(p).finish(),
+            Some(SinkKind::Memory) => f.write_str("ByteSink::Memory"),
+            Some(SinkKind::Writer(_)) => f.write_str("ByteSink::Writer(..)"),
+            None => f.write_str("ByteSink(opened)"),
         }
     }
 }
@@ -153,9 +190,7 @@ impl From<&Path> for ByteSink {
 
 impl From<PathBuf> for ByteSink {
     fn from(p: PathBuf) -> Self {
-        Self {
-            kind: SinkKind::Path(p),
-        }
+        Self::of(SinkKind::Path(p))
     }
 }
 
@@ -197,8 +232,9 @@ enum OpenState {
 
 impl OpenSink {
     /// Open `sink`. A path is created (truncated) here, as `File::create` does.
-    pub(crate) fn open(sink: ByteSink) -> io::Result<Self> {
-        let state = match sink.kind {
+    pub(crate) fn open(mut sink: ByteSink) -> io::Result<Self> {
+        let kind = sink.kind.take().expect("a ByteSink is opened once");
+        let state = match kind {
             SinkKind::Path(path) => {
                 let file = BufWriter::new(File::create(&path)?);
                 OpenState::Path { path, file }
@@ -490,6 +526,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn writer_sink_dropped_unopened_aborts_once() {
+        let (rec, log) = RecordingWriter::new();
+        drop(ByteSink::writer(rec).named("s3://b/k.ntf"));
+        assert_eq!(endings(&log.lock().unwrap()), (0, 1));
+    }
+
+    #[test]
     fn writer_sink_failed_write_poisons_finish() {
         let (mut rec, log) = RecordingWriter::new();
         rec.fail_writes = true;
@@ -554,7 +597,7 @@ pub(crate) mod tests {
             ByteSink::from(Path::new("a.ntf")),
             ByteSink::from(PathBuf::from("a.ntf")),
         ] {
-            assert!(matches!(sink.kind, SinkKind::Path(ref p) if p == Path::new("a.ntf")));
+            assert!(matches!(sink.kind, Some(SinkKind::Path(ref p)) if p == Path::new("a.ntf")));
         }
     }
 }
