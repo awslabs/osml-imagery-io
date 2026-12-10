@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Required for building as a Python extension; must be off for `cargo test`.
 extension-module = ["pyo3/extension-module"]
-# Static linking of the native libraries (CI release builds).
+# No effect (see the core crate's `static`); kept until the release tooling stops passing it.
 static = ["osml-imagery-io/static"]
 
 [dependencies]

@@ -33,6 +33,11 @@ fi
 # undefined in the extension module means its archive was dropped at link time.
 PREFIXES='ZSTD_|lerc_|Lerc_|libdeflate_|TIFF|_TIFF|opj_|_opj_|jpeg_|_jpeg_|tj[A-Z]'
 
+# libtiff reaches its codecs only through its codec table, so a link that
+# drops a codec's object leaves no undefined symbol behind. Require the init
+# function of every codec the wheel ships to be present (as a local symbol).
+REQUIRED_DEFINED=(TIFFInitJPEG TIFFInitZIP TIFFInitZSTD TIFFInitLZMA TIFFInitLERC)
+
 STATUS=0
 
 for whl in "${WHEELS[@]}"; do
@@ -61,10 +66,20 @@ for whl in "${WHEELS[@]}"; do
 
     missing="$(echo "$undefined" | grep -oE "\b(${PREFIXES})[A-Za-z0-9_]*" | sort -u || true)"
 
+    defined="$(nm "$so" 2>/dev/null | awk '$2 ~ /^[TtDdSs]$/ { sub(/^_/, "", $3); print $3 }')"
+    absent=()
+    for sym in "${REQUIRED_DEFINED[@]}"; do
+        grep -qx "$sym" <<<"$defined" || absent+=("$sym")
+    done
+
     if [[ -n "$missing" ]]; then
         echo "FAIL: $(basename "$whl") has unresolved codec symbols:"
         echo "$missing" | sed 's/^/  /'
-        echo "  → a static archive was dropped at link time; check link order in build.rs"
+        echo "  → a static archive was dropped at link time; check the -sys crates' link order"
+        STATUS=1
+    elif [[ ${#absent[@]} -gt 0 ]]; then
+        echo "FAIL: $(basename "$whl") lacks libtiff codecs: ${absent[*]}"
+        echo "  → the static libtiff was built without them, or the linker discarded them"
         STATUS=1
     else
         echo "OK: $(basename "$whl")"

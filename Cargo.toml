@@ -5,12 +5,14 @@ members = [
     "crates/osml-imagery-io-py",
     "crates/osml-openjpeg-sys",
     "crates/osml-libjpeg-turbo-sys",
+    "crates/osml-libtiff-sys",
 ]
 default-members = [
     "crates/osml-imagery-io",
     "crates/osml-imagery-io-py",
     "crates/osml-openjpeg-sys",
     "crates/osml-libjpeg-turbo-sys",
+    "crates/osml-libtiff-sys",
 ]
 
 [workspace.package]
@@ -23,6 +25,7 @@ repository = "https://github.com/awslabs/osml-imagery-io"
 osml-imagery-io = { path = "crates/osml-imagery-io", version = "0.2.2", default-features = false }
 osml-openjpeg-sys = { path = "crates/osml-openjpeg-sys", version = "0.2.2" }
 osml-libjpeg-turbo-sys = { path = "crates/osml-libjpeg-turbo-sys", version = "0.2.2" }
+osml-libtiff-sys = { path = "crates/osml-libtiff-sys", version = "0.2.2" }
 pyo3 = { version = "0.29", features = ["abi3-py39"] }
 numpy = "0.29"
 serde = { version = "1", features = ["derive"] }

@@ -97,6 +97,7 @@ jobs:
           fetch_extract "https://github.com/ebiggers/libdeflate/archive/refs/tags/v${LIBDEFLATE_VERSION}.tar.gz"
           cmake -S "libdeflate-${LIBDEFLATE_VERSION}" -B build-libdeflate \
             -DCMAKE_INSTALL_PREFIX="${PREFIX}/libdeflate" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF \
             -DLIBDEFLATE_BUILD_SHARED_LIB=OFF \
             -DLIBDEFLATE_BUILD_GZIP=OFF \
@@ -108,6 +109,7 @@ jobs:
           fetch_extract "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz"
           cmake -S "zstd-${ZSTD_VERSION}/build/cmake" -B build-zstd \
             -DCMAKE_INSTALL_PREFIX="${PREFIX}/zstd" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF \
             -DZSTD_BUILD_PROGRAMS=OFF \
             -DZSTD_BUILD_SHARED=OFF \
@@ -120,6 +122,7 @@ jobs:
           fetch_extract "https://github.com/Esri/lerc/archive/refs/tags/v${LERC_VERSION}.tar.gz"
           cmake -S "lerc-${LERC_VERSION}" -B build-lerc \
             -DCMAKE_INSTALL_PREFIX="${PREFIX}/lerc" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF \
             -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
           cmake --build build-lerc --config Release
@@ -129,6 +132,7 @@ jobs:
           fetch_extract "https://download.osgeo.org/libtiff/tiff-${LIBTIFF_VERSION}.tar.gz"
           cmake -S "tiff-${LIBTIFF_VERSION}" -B build-tiff \
             -DCMAKE_INSTALL_PREFIX="${PREFIX}/tiff" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF \
             -DCMAKE_PREFIX_PATH="${PREFIX}/jpeg;${PREFIX}/libdeflate;${PREFIX}/zstd;${PREFIX}/lerc" \
             -Djbig=OFF -Dwebp=OFF \
@@ -148,10 +152,9 @@ jobs:
           OSML_LIBJPEG_TURBO_SYS_STATIC: "1"
           OSML_LIBJPEG_TURBO_SYS_LIB_DIR: ${{ runner.temp }}/deps/jpeg/lib
           OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR: ${{ runner.temp }}/deps/jpeg/include
-          DEP_TIFF_ROOT: ${{ runner.temp }}/deps/tiff
-          DEP_DEFLATE_ROOT: ${{ runner.temp }}/deps/libdeflate
-          DEP_ZSTD_ROOT: ${{ runner.temp }}/deps/zstd
-          DEP_LERC_ROOT: ${{ runner.temp }}/deps/lerc
+          OSML_LIBTIFF_SYS_STATIC: "1"
+          OSML_LIBTIFF_SYS_LIB_DIR: ${{ runner.temp }}/deps/tiff/lib:${{ runner.temp }}/deps/lerc/lib:${{ runner.temp }}/deps/zstd/lib:${{ runner.temp }}/deps/libdeflate/lib
+          OSML_LIBTIFF_SYS_INCLUDE_DIR: ${{ runner.temp }}/deps/tiff/include
 
       - name: Verify statically-linked codecs resolved
         run: scripts/check-wheel-symbols.sh
@@ -241,6 +244,7 @@ jobs:
               fetch_extract "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
               cmake -S "zlib-1.3.1" -B build-zlib \
                 -DCMAKE_INSTALL_PREFIX="${PREFIX}/zlib" \
+                -DCMAKE_INSTALL_LIBDIR=lib \
                 -DBUILD_SHARED_LIBS=OFF \
                 -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
               cmake --build build-zlib --config Release
@@ -249,6 +253,7 @@ jobs:
               fetch_extract "https://github.com/tukaani-project/xz/releases/download/v5.6.4/xz-5.6.4.tar.gz"
               cmake -S "xz-5.6.4" -B build-xz \
                 -DCMAKE_INSTALL_PREFIX="${PREFIX}/xz" \
+                -DCMAKE_INSTALL_LIBDIR=lib \
                 -DBUILD_SHARED_LIBS=OFF \
                 -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
               cmake --build build-xz --config Release
@@ -284,6 +289,7 @@ jobs:
             fetch_extract "https://github.com/ebiggers/libdeflate/archive/refs/tags/v${LIBDEFLATE_VERSION}.tar.gz"
             cmake -S "libdeflate-${LIBDEFLATE_VERSION}" -B build-libdeflate \
               -DCMAKE_INSTALL_PREFIX="${PREFIX}/libdeflate" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
               -DBUILD_SHARED_LIBS=OFF \
               -DLIBDEFLATE_BUILD_SHARED_LIB=OFF \
               -DLIBDEFLATE_BUILD_GZIP=OFF \
@@ -295,6 +301,7 @@ jobs:
             fetch_extract "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz"
             cmake -S "zstd-${ZSTD_VERSION}/build/cmake" -B build-zstd \
               -DCMAKE_INSTALL_PREFIX="${PREFIX}/zstd" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
               -DBUILD_SHARED_LIBS=OFF \
               -DZSTD_BUILD_PROGRAMS=OFF \
               -DZSTD_BUILD_SHARED=OFF \
@@ -307,6 +314,7 @@ jobs:
             fetch_extract "https://github.com/Esri/lerc/archive/refs/tags/v${LERC_VERSION}.tar.gz"
             cmake -S "lerc-${LERC_VERSION}" -B build-lerc \
               -DCMAKE_INSTALL_PREFIX="${PREFIX}/lerc" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
               -DBUILD_SHARED_LIBS=OFF \
               -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
             cmake --build build-lerc --config Release
@@ -320,6 +328,7 @@ jobs:
             fi
             cmake -S "tiff-${LIBTIFF_VERSION}" -B build-tiff \
               -DCMAKE_INSTALL_PREFIX="${PREFIX}/tiff" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
               -DBUILD_SHARED_LIBS=OFF \
               -DCMAKE_PREFIX_PATH="${TIFF_PREFIX_PATH}" \
               -Djbig=OFF -Dwebp=OFF \
@@ -334,13 +343,12 @@ jobs:
             export OSML_LIBJPEG_TURBO_SYS_STATIC=1
             export OSML_LIBJPEG_TURBO_SYS_LIB_DIR="${PREFIX}/jpeg/lib"
             export OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR="${PREFIX}/jpeg/include"
-            export DEP_TIFF_ROOT="${PREFIX}/tiff"
-            export DEP_DEFLATE_ROOT="${PREFIX}/libdeflate"
-            export DEP_ZSTD_ROOT="${PREFIX}/zstd"
-            export DEP_LERC_ROOT="${PREFIX}/lerc"
+            export OSML_LIBTIFF_SYS_STATIC=1
+            export OSML_LIBTIFF_SYS_LIB_DIR="${PREFIX}/tiff/lib:${PREFIX}/lerc/lib:${PREFIX}/zstd/lib:${PREFIX}/libdeflate/lib"
+            export OSML_LIBTIFF_SYS_INCLUDE_DIR="${PREFIX}/tiff/include"
             if [[ -d "${PREFIX}/zlib" ]]; then
-              export DEP_ZLIB_ROOT="${PREFIX}/zlib"
-              export DEP_XZ_ROOT="${PREFIX}/xz"
+              # Cross-compiled zlib and liblzma, linked statically after libtiff.
+              export OSML_LIBTIFF_SYS_LIB_DIR="${OSML_LIBTIFF_SYS_LIB_DIR}:${PREFIX}/xz/lib:${PREFIX}/zlib/lib"
             fi
         env:
           OSML_OPENJPEG_SYS_STATIC: "1"
@@ -349,10 +357,9 @@ jobs:
           OSML_LIBJPEG_TURBO_SYS_STATIC: "1"
           OSML_LIBJPEG_TURBO_SYS_LIB_DIR: /tmp/deps/jpeg/lib
           OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR: /tmp/deps/jpeg/include
-          DEP_TIFF_ROOT: /tmp/deps/tiff
-          DEP_DEFLATE_ROOT: /tmp/deps/libdeflate
-          DEP_ZSTD_ROOT: /tmp/deps/zstd
-          DEP_LERC_ROOT: /tmp/deps/lerc
+          OSML_LIBTIFF_SYS_STATIC: "1"
+          OSML_LIBTIFF_SYS_LIB_DIR: /tmp/deps/tiff/lib:/tmp/deps/lerc/lib:/tmp/deps/zstd/lib:/tmp/deps/libdeflate/lib
+          OSML_LIBTIFF_SYS_INCLUDE_DIR: /tmp/deps/tiff/include
 
       - name: Verify statically-linked codecs resolved
         run: scripts/check-wheel-symbols.sh
