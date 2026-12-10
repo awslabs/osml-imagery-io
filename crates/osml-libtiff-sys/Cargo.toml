@@ -1,0 +1,27 @@
+[package]
+name = "osml-libtiff-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Transitional implementation detail of osml-imagery-io: raw libtiff declarations, linked from the system (libjpeg through osml-libjpeg-turbo-sys). No stability promise; to be replaced by a third-party -sys crate."
+readme = "README.md"
+keywords = ["tiff", "libtiff", "ffi", "sys"]
+categories = ["external-ffi-bindings"]
+links = "osml_tiff"
+build = "build.rs"
+
+[lib]
+name = "osml_libtiff_sys"
+# The generated declarations carry no doc comments; nothing to doctest.
+doctest = false
+
+[dependencies]
+# The one owner of libjpeg, which libtiff calls for JPEG-in-TIFF.
+osml-libjpeg-turbo-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

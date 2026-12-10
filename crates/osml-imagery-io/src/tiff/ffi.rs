@@ -15,7 +15,7 @@ use std::ptr;
 use crate::error::CodecError;
 use crate::owned_buffer::OwnedBuffer;
 
-use super::sys;
+use osml_libtiff_sys as sys;
 
 // =============================================================================
 // Thread-local Error/Warning Capture
@@ -32,6 +32,7 @@ unsafe extern "C" fn tiff_error_handler_ext(
     _clientdata: *mut c_void,
     _module: *const c_char,
     fmt: *const c_char,
+    _args: sys::va_list,
 ) {
     if !fmt.is_null() {
         if let Ok(s) = CStr::from_ptr(fmt).to_str() {
@@ -49,6 +50,7 @@ unsafe extern "C" fn tiff_warning_handler_ext(
     _clientdata: *mut c_void,
     _module: *const c_char,
     fmt: *const c_char,
+    _args: sys::va_list,
 ) {
     if !fmt.is_null() {
         if let Ok(s) = CStr::from_ptr(fmt).to_str() {
@@ -152,9 +154,12 @@ unsafe extern "C" fn tiff_write_proc(
 /// POSIX-style seek callback for libtiff.
 /// Supports SEEK_SET (0), SEEK_CUR (1), and SEEK_END (2).
 /// Returns the new absolute position, or -1 on error.
-unsafe extern "C" fn tiff_seek_proc(clientdata: *mut c_void, offset: i64, whence: c_int) -> i64 {
+unsafe extern "C" fn tiff_seek_proc(clientdata: *mut c_void, offset: u64, whence: c_int) -> u64 {
+    // libtiff passes `toff_t` (u64); a SEEK_CUR/SEEK_END offset may be a
+    // negative value cast to it, and `(toff_t)-1` signals an error.
+    let offset = offset as i64;
     if clientdata.is_null() {
-        return -1;
+        return u64::MAX;
     }
 
     let stream = &mut *(clientdata as *mut MemoryReadStreamData);
@@ -163,16 +168,16 @@ unsafe extern "C" fn tiff_seek_proc(clientdata: *mut c_void, offset: i64, whence
         0 => offset,                     // SEEK_SET
         1 => stream.pos as i64 + offset, // SEEK_CUR
         2 => stream.len as i64 + offset, // SEEK_END
-        _ => return -1,
+        _ => return u64::MAX,
     };
 
     if new_pos < 0 {
-        return -1;
+        return u64::MAX;
     }
 
     // Allow seeking past end (libtiff may do this during probing)
     stream.pos = new_pos as usize;
-    new_pos
+    new_pos as u64
 }
 
 /// Close callback for libtiff. No-op because Rust owns the memory.
@@ -181,12 +186,12 @@ unsafe extern "C" fn tiff_close_proc(_clientdata: *mut c_void) -> c_int {
 }
 
 /// Size callback for libtiff. Returns the total byte slice length.
-unsafe extern "C" fn tiff_size_proc(clientdata: *mut c_void) -> i64 {
+unsafe extern "C" fn tiff_size_proc(clientdata: *mut c_void) -> u64 {
     if clientdata.is_null() {
         return 0;
     }
     let stream = &*(clientdata as *mut MemoryReadStreamData);
-    stream.len as i64
+    stream.len as u64
 }
 
 // =============================================================================
@@ -263,11 +268,13 @@ unsafe extern "C" fn tiff_read_proc_writable(
 /// Supports SEEK_SET (0), SEEK_CUR (1), and SEEK_END (2).
 unsafe extern "C" fn tiff_seek_proc_writable(
     clientdata: *mut c_void,
-    offset: i64,
+    offset: u64,
     whence: c_int,
-) -> i64 {
+) -> u64 {
+    // See `tiff_seek_proc` for the `toff_t` conventions.
+    let offset = offset as i64;
     if clientdata.is_null() {
-        return -1;
+        return u64::MAX;
     }
 
     let stream = &mut *(clientdata as *mut MemoryWriteStreamData);
@@ -276,15 +283,15 @@ unsafe extern "C" fn tiff_seek_proc_writable(
         0 => offset,                              // SEEK_SET
         1 => stream.pos as i64 + offset,          // SEEK_CUR
         2 => stream.buffer.len() as i64 + offset, // SEEK_END
-        _ => return -1,
+        _ => return u64::MAX,
     };
 
     if new_pos < 0 {
-        return -1;
+        return u64::MAX;
     }
 
     stream.pos = new_pos as usize;
-    new_pos
+    new_pos as u64
 }
 
 /// Close callback for writable TIFF streams. No-op because Rust owns the memory.
@@ -293,12 +300,12 @@ unsafe extern "C" fn tiff_close_proc_writable(_clientdata: *mut c_void) -> c_int
 }
 
 /// Size callback for writable TIFF streams. Returns the current buffer length.
-unsafe extern "C" fn tiff_size_proc_writable(clientdata: *mut c_void) -> i64 {
+unsafe extern "C" fn tiff_size_proc_writable(clientdata: *mut c_void) -> u64 {
     if clientdata.is_null() {
         return 0;
     }
     let stream = &*(clientdata as *mut MemoryWriteStreamData);
-    stream.buffer.len() as i64
+    stream.buffer.len() as u64
 }
 
 // =============================================================================
@@ -328,90 +335,98 @@ static TAG_TRANSFORMATION: &[u8] = b"ModelTransformationTag\0";
 ///
 /// SAFETY: This array and the name pointers are 'static, satisfying libtiff's
 /// requirement that the field info data outlives the TIFF handle.
-static GEOTIFF_FIELD_INFO: [sys::TIFFFieldInfo; 6] = [
+static GEOTIFF_FIELD_INFO: FieldInfoTable<6> = FieldInfoTable([
     sys::TIFFFieldInfo {
-        tag: 33550, // MODEL_PIXEL_SCALE_TAG
-        read_count: -1,
-        write_count: -1,
-        data_type: sys::TIFF_DOUBLE,
-        field_bit: sys::FIELD_CUSTOM,
-        ok_to_change: 1,
-        pass_count: 1,
-        name: TAG_PIXEL_SCALE.as_ptr() as *const c_char,
+        field_tag: 33550, // MODEL_PIXEL_SCALE_TAG
+        field_readcount: -1,
+        field_writecount: -1,
+        field_type: sys::TIFF_DOUBLE,
+        field_bit: sys::FIELD_CUSTOM as u16,
+        field_oktochange: 1,
+        field_passcount: 1,
+        field_name: TAG_PIXEL_SCALE.as_ptr() as *mut c_char,
     },
     sys::TIFFFieldInfo {
-        tag: 33922, // MODEL_TIEPOINT_TAG
-        read_count: -1,
-        write_count: -1,
-        data_type: sys::TIFF_DOUBLE,
-        field_bit: sys::FIELD_CUSTOM,
-        ok_to_change: 1,
-        pass_count: 1,
-        name: TAG_TIEPOINT.as_ptr() as *const c_char,
+        field_tag: 33922, // MODEL_TIEPOINT_TAG
+        field_readcount: -1,
+        field_writecount: -1,
+        field_type: sys::TIFF_DOUBLE,
+        field_bit: sys::FIELD_CUSTOM as u16,
+        field_oktochange: 1,
+        field_passcount: 1,
+        field_name: TAG_TIEPOINT.as_ptr() as *mut c_char,
     },
     sys::TIFFFieldInfo {
-        tag: 34264, // MODEL_TRANSFORMATION_TAG
-        read_count: -1,
-        write_count: -1,
-        data_type: sys::TIFF_DOUBLE,
-        field_bit: sys::FIELD_CUSTOM,
-        ok_to_change: 1,
-        pass_count: 1,
-        name: TAG_TRANSFORMATION.as_ptr() as *const c_char,
+        field_tag: 34264, // MODEL_TRANSFORMATION_TAG
+        field_readcount: -1,
+        field_writecount: -1,
+        field_type: sys::TIFF_DOUBLE,
+        field_bit: sys::FIELD_CUSTOM as u16,
+        field_oktochange: 1,
+        field_passcount: 1,
+        field_name: TAG_TRANSFORMATION.as_ptr() as *mut c_char,
     },
     sys::TIFFFieldInfo {
-        tag: 34735, // GEO_KEY_DIRECTORY_TAG
-        read_count: -1,
-        write_count: -1,
-        data_type: sys::TIFF_SHORT,
-        field_bit: sys::FIELD_CUSTOM,
-        ok_to_change: 1,
-        pass_count: 1,
-        name: TAG_GEO_KEY_DIR.as_ptr() as *const c_char,
+        field_tag: 34735, // GEO_KEY_DIRECTORY_TAG
+        field_readcount: -1,
+        field_writecount: -1,
+        field_type: sys::TIFF_SHORT,
+        field_bit: sys::FIELD_CUSTOM as u16,
+        field_oktochange: 1,
+        field_passcount: 1,
+        field_name: TAG_GEO_KEY_DIR.as_ptr() as *mut c_char,
     },
     sys::TIFFFieldInfo {
-        tag: 34736, // GEO_DOUBLE_PARAMS_TAG
-        read_count: -1,
-        write_count: -1,
-        data_type: sys::TIFF_DOUBLE,
-        field_bit: sys::FIELD_CUSTOM,
-        ok_to_change: 1,
-        pass_count: 1,
-        name: TAG_GEO_DOUBLE.as_ptr() as *const c_char,
+        field_tag: 34736, // GEO_DOUBLE_PARAMS_TAG
+        field_readcount: -1,
+        field_writecount: -1,
+        field_type: sys::TIFF_DOUBLE,
+        field_bit: sys::FIELD_CUSTOM as u16,
+        field_oktochange: 1,
+        field_passcount: 1,
+        field_name: TAG_GEO_DOUBLE.as_ptr() as *mut c_char,
     },
     sys::TIFFFieldInfo {
-        tag: 34737, // GEO_ASCII_PARAMS_TAG
-        read_count: -1,
-        write_count: -1,
-        data_type: sys::TIFF_ASCII,
-        field_bit: sys::FIELD_CUSTOM,
-        ok_to_change: 1,
-        pass_count: 0,
-        name: TAG_GEO_ASCII.as_ptr() as *const c_char,
+        field_tag: 34737, // GEO_ASCII_PARAMS_TAG
+        field_readcount: -1,
+        field_writecount: -1,
+        field_type: sys::TIFF_ASCII,
+        field_bit: sys::FIELD_CUSTOM as u16,
+        field_oktochange: 1,
+        field_passcount: 0,
+        field_name: TAG_GEO_ASCII.as_ptr() as *mut c_char,
     },
-];
+]);
+
+/// A `'static` `TIFFFieldInfo` array. The generated struct holds a raw name
+/// pointer, so it is not `Sync`; the table is never mutated and its name
+/// pointers are `'static` string literals, so sharing it across threads is
+/// sound.
+struct FieldInfoTable<const N: usize>([sys::TIFFFieldInfo; N]);
+
+// SAFETY: see `FieldInfoTable` — immutable data with `'static` pointers.
+unsafe impl<const N: usize> Sync for FieldInfoTable<N> {}
 
 /// Register GeoTIFF custom tags with a TIFF handle via `TIFFMergeFieldInfo`.
 ///
 /// Called after `TIFFClientOpen` to make libtiff aware of GeoTIFF tags.
-fn geotiff_merge_tags(handle: *mut c_void) {
+fn geotiff_merge_tags(handle: *mut sys::TIFF) {
     unsafe {
         sys::TIFFMergeFieldInfo(
             handle,
-            GEOTIFF_FIELD_INFO.as_ptr(),
-            GEOTIFF_FIELD_INFO.len() as u32,
+            GEOTIFF_FIELD_INFO.0.as_ptr(),
+            GEOTIFF_FIELD_INFO.0.len() as u32,
         );
     }
 }
 
 /// Previous tag extender saved by `install_geotiff_extender`.
-static PARENT_EXTENDER: std::sync::Mutex<Option<unsafe extern "C" fn(*mut c_void)>> =
-    std::sync::Mutex::new(None);
+static PARENT_EXTENDER: std::sync::Mutex<sys::TIFFExtendProc> = std::sync::Mutex::new(None);
 
 /// Tag extender callback installed via `TIFFSetTagExtender`.
 /// libtiff calls this for every `TIFFClientOpen`, giving us a chance to
 /// register custom tags on the newly opened handle.
-unsafe extern "C" fn geotiff_tag_extender(tif: *mut c_void) {
+unsafe extern "C" fn geotiff_tag_extender(tif: *mut sys::TIFF) {
     geotiff_merge_tags(tif);
 
     // Chain to any previously installed extender
@@ -784,7 +799,7 @@ fn json_f64(v: f64) -> serde_json::Value {
 /// Implements `Send` (not `Sync`) — libtiff is not thread-safe for concurrent
 /// access to the same handle, so callers must serialize access via `Mutex`.
 pub(crate) struct TiffHandle {
-    handle: *mut c_void,
+    handle: *mut sys::TIFF,
     /// Prevent deallocation of the stream data while the handle is alive.
     /// libtiff holds a pointer to this data internally.
     _stream_data: StreamData,
@@ -1843,20 +1858,20 @@ impl TiffHandle {
         // Leak a CString for the tag name — libtiff requires the name pointer
         // to outlive the handle. This is a small, bounded leak per custom tag.
         let name = CString::new(format!("Tag{}", tag)).unwrap();
-        let name_ptr = name.into_raw() as *const c_char;
+        let name_ptr = name.into_raw();
 
         // Allocate the field info array (1 element) on the heap and leak it.
         // libtiff stores a pointer to the TIFFFieldInfo array internally, so
         // it must remain valid for the lifetime of the handle.
         let info_array: Box<[sys::TIFFFieldInfo; 1]> = Box::new([sys::TIFFFieldInfo {
-            tag,
-            read_count: rw_count,
-            write_count: rw_count,
-            data_type,
-            field_bit: sys::FIELD_CUSTOM,
-            ok_to_change: 1,
-            pass_count,
-            name: name_ptr,
+            field_tag: tag,
+            field_readcount: rw_count,
+            field_writecount: rw_count,
+            field_type: data_type,
+            field_bit: sys::FIELD_CUSTOM as u16,
+            field_oktochange: 1,
+            field_passcount: pass_count,
+            field_name: name_ptr,
         }]);
         let info_ptr = Box::into_raw(info_array) as *const sys::TIFFFieldInfo;
 
@@ -1919,6 +1934,62 @@ impl TiffHandle {
 mod tests {
     use super::*;
     use crate::tiff::tags;
+
+    /// Whether libtiff was linked statically, i.e. this is the configuration
+    /// the wheel ships. Read at compile time from the switch the
+    /// osml-libtiff-sys build script saw, so the test needs no runtime input.
+    fn libtiff_is_static() -> bool {
+        option_env!("OSML_LIBTIFF_SYS_STATIC") == Some("1")
+    }
+
+    fn codec_configured(compression: i32) -> bool {
+        let scheme = u16::try_from(compression).expect("compression schemes are u16");
+        // SAFETY: a pure query on libtiff's static codec table.
+        unsafe { sys::TIFFIsCODECConfigured(scheme) == 1 }
+    }
+
+    /// The codec set the wheel ships: JPEG (through libjpeg-turbo), deflate
+    /// (through libdeflate), zstd, LZMA, and LERC; JBIG and WebP off. A system
+    /// libtiff may carry extra codecs, so the exclusions and the libdeflate
+    /// requirement apply only to a static link.
+    #[test]
+    fn test_libtiff_codec_configuration() {
+        for (name, compression) in [
+            ("JPEG", sys::COMPRESSION_JPEG),
+            ("Adobe deflate", sys::COMPRESSION_ADOBE_DEFLATE),
+            ("deflate", sys::COMPRESSION_DEFLATE),
+            ("zstd", sys::COMPRESSION_ZSTD),
+            ("LZMA", sys::COMPRESSION_LZMA),
+            ("LERC", sys::COMPRESSION_LERC),
+            ("LZW", sys::COMPRESSION_LZW),
+            ("PackBits", sys::COMPRESSION_PACKBITS),
+        ] {
+            assert!(codec_configured(compression), "{name} is not configured");
+        }
+        if !libtiff_is_static() {
+            return;
+        }
+        for (name, compression) in [
+            ("JBIG", sys::COMPRESSION_JBIG),
+            ("WebP", sys::COMPRESSION_WEBP),
+        ] {
+            assert!(
+                !codec_configured(compression),
+                "{name} is configured in the static libtiff"
+            );
+        }
+
+        // Deflate goes through libdeflate: libtiff rejects the libdeflate
+        // sub-codec when it was built without it.
+        let tiff = TiffHandle::from_write(false).unwrap();
+        tiff.set_field_u16(tags::COMPRESSION, tags::COMPRESSION_DEFLATE)
+            .unwrap();
+        tiff.set_field_i32(
+            sys::TIFFTAG_DEFLATE_SUBCODEC as u32,
+            sys::DEFLATE_SUBCODEC_LIBDEFLATE,
+        )
+        .expect("the static libtiff has no libdeflate");
+    }
 
     /// Build a minimal valid TIFF byte buffer: 1x1 pixel, 8-bit grayscale,
     /// uncompressed, stripped layout, little-endian.

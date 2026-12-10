@@ -125,6 +125,7 @@ if [[ ! -f "$PREFIX/libdeflate/lib/libdeflate.a" ]]; then
     fetch_extract "https://github.com/ebiggers/libdeflate/archive/refs/tags/v${LIBDEFLATE_VERSION}.tar.gz"
     cmake -S "$BUILD_DIR/libdeflate-${LIBDEFLATE_VERSION}" -B "$BUILD_DIR/build-libdeflate" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX/libdeflate" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
         -DBUILD_SHARED_LIBS=OFF \
         -DLIBDEFLATE_BUILD_SHARED_LIB=OFF \
         -DLIBDEFLATE_BUILD_GZIP=OFF \
@@ -144,6 +145,7 @@ if [[ ! -f "$PREFIX/zstd/lib/libzstd.a" ]]; then
     fetch_extract "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz"
     cmake -S "$BUILD_DIR/zstd-${ZSTD_VERSION}/build/cmake" -B "$BUILD_DIR/build-zstd" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX/zstd" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
         -DBUILD_SHARED_LIBS=OFF \
         -DZSTD_BUILD_PROGRAMS=OFF \
         -DZSTD_BUILD_SHARED=OFF \
@@ -164,6 +166,7 @@ if [[ ! -f "$PREFIX/lerc/lib/libLerc.a" ]]; then
     fetch_extract "https://github.com/Esri/lerc/archive/refs/tags/v${LERC_VERSION}.tar.gz"
     cmake -S "$BUILD_DIR/lerc-${LERC_VERSION}" -B "$BUILD_DIR/build-lerc" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX/lerc" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
         -DBUILD_SHARED_LIBS=OFF \
         -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
     cmake --build "$BUILD_DIR/build-lerc" --config Release
@@ -181,6 +184,7 @@ if [[ ! -f "$PREFIX/tiff/lib/libtiff.a" ]]; then
     fetch_extract "https://download.osgeo.org/libtiff/tiff-${LIBTIFF_VERSION}.tar.gz"
     cmake -S "$BUILD_DIR/tiff-${LIBTIFF_VERSION}" -B "$BUILD_DIR/build-tiff" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX/tiff" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
         -DBUILD_SHARED_LIBS=OFF \
         -DCMAKE_PREFIX_PATH="$PREFIX/jpeg;$PREFIX/libdeflate;$PREFIX/zstd;$PREFIX/lerc" \
         -Djbig=OFF -Dwebp=OFF \

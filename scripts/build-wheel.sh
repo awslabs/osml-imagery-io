@@ -54,18 +54,17 @@ export OSML_OPENJPEG_SYS_INCLUDE_DIR="$PREFIX/openjpeg/include/openjpeg-2.5"
 export OSML_LIBJPEG_TURBO_SYS_STATIC=1
 export OSML_LIBJPEG_TURBO_SYS_LIB_DIR="$PREFIX/jpeg/lib"
 export OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR="$PREFIX/jpeg/include"
-export DEP_TIFF_ROOT="$PREFIX/tiff"
-export DEP_DEFLATE_ROOT="$PREFIX/libdeflate"
-export DEP_ZSTD_ROOT="$PREFIX/zstd"
-export DEP_LERC_ROOT="$PREFIX/lerc"
+# libtiff is linked by osml-libtiff-sys, which also links its compression
+# libraries in static mode; its _LIB_DIR is a path list because each library
+# is installed under its own prefix. libjpeg comes from osml-libjpeg-turbo-sys.
+export OSML_LIBTIFF_SYS_STATIC=1
+export OSML_LIBTIFF_SYS_LIB_DIR="$PREFIX/tiff/lib:$PREFIX/lerc/lib:$PREFIX/zstd/lib:$PREFIX/libdeflate/lib"
+export OSML_LIBTIFF_SYS_INCLUDE_DIR="$PREFIX/tiff/include"
 
 echo "Building wheel (${PROFILE:-debug})..."
 echo "  OSML_OPENJPEG_SYS_LIB_DIR=$OSML_OPENJPEG_SYS_LIB_DIR"
 echo "  OSML_LIBJPEG_TURBO_SYS_LIB_DIR=$OSML_LIBJPEG_TURBO_SYS_LIB_DIR"
-echo "  DEP_TIFF_ROOT=$DEP_TIFF_ROOT"
-echo "  DEP_DEFLATE_ROOT=$DEP_DEFLATE_ROOT"
-echo "  DEP_ZSTD_ROOT=$DEP_ZSTD_ROOT"
-echo "  DEP_LERC_ROOT=$DEP_LERC_ROOT"
+echo "  OSML_LIBTIFF_SYS_LIB_DIR=$OSML_LIBTIFF_SYS_LIB_DIR"
 echo ""
 
 maturin build $PROFILE --features static,extension-module

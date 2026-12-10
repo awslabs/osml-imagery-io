@@ -8,7 +8,7 @@ description = "Geospatial image format codecs (NITF, GeoTIFF) for the OversightM
 readme = "../../README.md"
 keywords = ["geospatial", "nitf", "geotiff", "imagery", "remote-sensing"]
 categories = ["multimedia::images", "science::geo"]
-# Lets the static-mode link flags reach dependents (see build.rs).
+# Carries no metadata any more; removed together with the `static` feature.
 links = "osml_imagery_io_native"
 
 [lib]
@@ -20,9 +20,10 @@ default = ["tiff", "jpeg2000", "jpeg", "png", "dted", "nitf"]
 # with the native library it needs. Names are capabilities, not
 # implementations, so a library swap stays invisible at the feature level.
 #
-# TIFF/COG reader and writer (libtiff, which also links libjpeg-turbo for
-# JPEG-in-TIFF and the compression libraries).
-tiff = []
+# TIFF/COG reader and writer (libtiff). osml-libtiff-sys gets libjpeg for
+# JPEG-in-TIFF through osml-libjpeg-turbo-sys and, when linked statically,
+# links libtiff's compression libraries.
+tiff = ["dep:osml-libtiff-sys"]
 # JPEG 2000 codestreams and JP2 files (OpenJPEG). Also enables NITF IC=C8/M8.
 jpeg2000 = ["dep:osml-openjpeg-sys"]
 # JPEG files (libjpeg-turbo). Also enables NITF IC=C3/M3.
@@ -37,12 +38,10 @@ png = ["dep:png"]
 dted = []
 # NITF/NSIF container and the embedded .ksy structure definitions.
 nitf = ["dep:serde", "dep:serde_yaml"]
-# Static linking of prebuilt libtiff and its compression libraries (CI release
-# builds). OpenJPEG and libjpeg-turbo are linked by their -sys crates, whose
-# OSML_*_SYS_* variables choose static linking. Retired once every library has
-# its -sys crate. Implies `jpeg`: the static libtiff calls libjpeg, which only
-# osml-libjpeg-turbo-sys links.
-static = ["jpeg"]
+# No effect: every native library is linked by its -sys crate, whose
+# OSML_*_SYS_* variables choose static linking. Kept only until the release
+# tooling stops passing it.
+static = []
 
 [dependencies]
 serde = { workspace = true, optional = true }
@@ -55,6 +54,7 @@ rayon.workspace = true
 bytes.workspace = true
 osml-openjpeg-sys = { workspace = true, optional = true }
 osml-libjpeg-turbo-sys = { workspace = true, optional = true }
+osml-libtiff-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
