@@ -605,3 +605,86 @@ fn unrouted_sinks_are_not_opened() {
     assert_eq!(writer.close().unwrap(), vec![SinkOutput::Path(base)]);
     assert!(!extra.exists());
 }
+
+// --------------------------------------------------------------- structures
+
+const NITF_FILE_TRES: &str = "nitf21-8x8-1band-8bit-file-tres.ntf";
+
+/// A search-path directory overriding CSDIDA (70 bytes of CEDATA) with two
+/// fields of its own.
+fn csdida_override() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("tre")).unwrap();
+    std::fs::write(
+        dir.path().join("tre/tre_csdida.ksy"),
+        "meta:\n  id: tre_csdida\n  endian: be\nseq:\n\
+         \x20 - id: OVERRIDE_DAY\n    type: str\n    size: 2\n    encoding: BCS-N\n\
+         \x20 - id: OVERRIDE_REST\n    type: str\n    size: 68\n    encoding: BCS-A\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn registry_with(dir: &tempfile::TempDir) -> Arc<StructureRegistry> {
+    let mut registry = StructureRegistry::new();
+    registry.add_search_path(dir.path());
+    Arc::new(registry)
+}
+
+fn csdida(reader: &DatasetReader) -> serde_json::Value {
+    reader
+        .metadata()
+        .entries(None)
+        .remove("CSDIDA")
+        .expect("CSDIDA decoded")
+}
+
+#[test]
+fn open_resolves_structures_through_the_given_registry() {
+    let builtin = open(fixture(NITF_FILE_TRES)).unwrap();
+    assert_eq!(csdida(&builtin)["DAY"], "26");
+
+    let dir = csdida_override();
+    let custom = OpenOptions::new()
+        .structures(registry_with(&dir))
+        .source(fixture(NITF_FILE_TRES))
+        .open()
+        .unwrap();
+    let fields = csdida(&custom);
+    assert_eq!(fields["OVERRIDE_DAY"], "26");
+    assert!(fields.get("DAY").is_none(), "{fields}");
+}
+
+#[test]
+fn create_encodes_structures_through_the_given_registry() {
+    let dir = csdida_override();
+    let rest = format!("{:<68}", "JUL2021WV0303000AAP10000");
+    let meta = crate::buffered::BufferedMetadataProvider::new();
+    meta.set(
+        "CSDIDA",
+        serde_json::json!({ "OVERRIDE_DAY": "26", "OVERRIDE_REST": rest }),
+    );
+
+    let mut writer = CreateOptions::new(Format::Nitf)
+        .structures(registry_with(&dir))
+        .sink(ByteSink::memory())
+        .create()
+        .unwrap();
+    writer.set_metadata(Arc::new(meta)).unwrap();
+    writer
+        .add_asset(
+            "image:0",
+            AssetProvider::from(u8_image("image:0", 8, 8, 0)),
+            "",
+            "",
+            [Role::DATA],
+        )
+        .unwrap();
+    let bytes = memory_output(&writer.close().unwrap(), 0);
+
+    // Read back with the built-in definition: the custom fields were encoded.
+    let fields = csdida(&open(ByteSource::bytes(bytes)).unwrap());
+    assert_eq!(fields["DAY"], "26");
+    assert_eq!(fields["MONTH"], "JUL");
+    assert_eq!(fields["YEAR"], "2021");
+}

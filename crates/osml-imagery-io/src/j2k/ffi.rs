@@ -5,11 +5,11 @@
 //!
 //! These wrappers are used internally by the `OpenJpegCodec` implementation.
 
-use std::cell::RefCell;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use crate::error::CodecError;
 use crate::owned_buffer::OwnedBuffer;
@@ -66,50 +66,53 @@ pub fn openjpeg_version_at_least(major: u32, minor: u32, patch: u32) -> bool {
 // Message Handler
 // =============================================================================
 
-// Thread-local storage for capturing OpenJPEG messages
-thread_local! {
-    static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
-    static LAST_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
+/// The last error and warning OpenJPEG reported for one codec.
+///
+/// Boxed and owned by its [`OjpCodec`]; the codec's message handlers receive a
+/// pointer to it as their `client_data`, so concurrent codecs never see each
+/// other's messages. A `Mutex`, because OpenJPEG may report from its worker
+/// threads when the codec is multi-threaded.
+#[derive(Default)]
+struct Messages {
+    error: Mutex<Option<String>>,
+    warning: Mutex<Option<String>>,
 }
 
-/// Callback for OpenJPEG error messages
-unsafe extern "C" fn error_callback(msg: *const c_char, _client_data: *mut c_void) {
-    if !msg.is_null() {
-        if let Ok(s) = CStr::from_ptr(msg).to_str() {
-            let trimmed = s.trim().to_string();
-            LAST_ERROR.with(|e| {
-                *e.borrow_mut() = Some(trimmed);
-            });
+impl Messages {
+    fn store(slot: &Mutex<Option<String>>, msg: *const c_char) {
+        if msg.is_null() {
+            return;
         }
+        // SAFETY: OpenJPEG passes a NUL-terminated message.
+        if let Ok(s) = unsafe { CStr::from_ptr(msg) }.to_str() {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(s.trim().to_string());
+            }
+        }
+    }
+
+    fn take(slot: &Mutex<Option<String>>) -> Option<String> {
+        slot.lock().ok().and_then(|mut guard| guard.take())
     }
 }
 
-/// Callback for OpenJPEG warning messages
-unsafe extern "C" fn warning_callback(msg: *const c_char, _client_data: *mut c_void) {
-    if !msg.is_null() {
-        if let Ok(s) = CStr::from_ptr(msg).to_str() {
-            let trimmed = s.trim().to_string();
-            LAST_WARNING.with(|w| {
-                *w.borrow_mut() = Some(trimmed);
-            });
-        }
+/// Callback for OpenJPEG error messages. `client_data` is the codec's [`Messages`].
+unsafe extern "C" fn error_callback(msg: *const c_char, client_data: *mut c_void) {
+    if let Some(messages) = (client_data as *const Messages).as_ref() {
+        Messages::store(&messages.error, msg);
+    }
+}
+
+/// Callback for OpenJPEG warning messages. `client_data` is the codec's [`Messages`].
+unsafe extern "C" fn warning_callback(msg: *const c_char, client_data: *mut c_void) {
+    if let Some(messages) = (client_data as *const Messages).as_ref() {
+        Messages::store(&messages.warning, msg);
     }
 }
 
 /// Callback for OpenJPEG info messages (ignored)
 unsafe extern "C" fn info_callback(_msg: *const c_char, _client_data: *mut c_void) {
     // Info messages are ignored
-}
-
-/// Get and clear the last error message
-pub(super) fn take_last_error() -> Option<String> {
-    LAST_ERROR.with(|e| e.borrow_mut().take())
-}
-
-/// Get and clear the last warning message
-#[allow(dead_code)]
-pub(super) fn take_last_warning() -> Option<String> {
-    LAST_WARNING.with(|w| w.borrow_mut().take())
 }
 
 // =============================================================================
@@ -399,9 +402,38 @@ unsafe extern "C" fn memory_write_free_callback(_p_user_data: *mut c_void) {
 /// Safe wrapper for OpenJPEG codec handle.
 pub struct OjpCodec {
     ptr: *mut opj_codec_t,
+    /// This codec's last error and warning. OpenJPEG holds a pointer to it as
+    /// handler `client_data`, so it stays boxed and outlives the codec.
+    messages: Box<Messages>,
 }
 
 impl OjpCodec {
+    /// Wrap a new codec handle, routing its messages to a per-codec slot.
+    fn with_handlers(ptr: *mut opj_codec_t) -> Self {
+        let messages = Box::<Messages>::default();
+        let client_data = &*messages as *const Messages as *mut c_void;
+        // SAFETY: `ptr` is a live codec. `messages` is heap-allocated and owned
+        // by the returned codec, whose `Drop` destroys the handle before the
+        // box is freed.
+        unsafe {
+            sys::opj_set_error_handler(ptr, Some(error_callback), client_data);
+            sys::opj_set_warning_handler(ptr, Some(warning_callback), client_data);
+            sys::opj_set_info_handler(ptr, Some(info_callback), ptr::null_mut());
+        }
+        Self { ptr, messages }
+    }
+
+    /// Get and clear this codec's last error message.
+    fn take_last_error(&self) -> Option<String> {
+        Messages::take(&self.messages.error)
+    }
+
+    /// Get and clear this codec's last warning message.
+    #[allow(dead_code)]
+    fn take_last_warning(&self) -> Option<String> {
+        Messages::take(&self.messages.warning)
+    }
+
     /// Create a new decompression codec.
     pub fn new_decompress() -> Result<Self, CodecError> {
         let ptr = unsafe { sys::opj_create_decompress(OPJ_CODEC_J2K) };
@@ -411,14 +443,7 @@ impl OjpCodec {
             ));
         }
 
-        // Set up message handlers
-        unsafe {
-            sys::opj_set_error_handler(ptr, Some(error_callback), ptr::null_mut());
-            sys::opj_set_warning_handler(ptr, Some(warning_callback), ptr::null_mut());
-            sys::opj_set_info_handler(ptr, Some(info_callback), ptr::null_mut());
-        }
-
-        Ok(Self { ptr })
+        Ok(Self::with_handlers(ptr))
     }
 
     /// Create a new compression codec.
@@ -430,14 +455,7 @@ impl OjpCodec {
             ));
         }
 
-        // Set up message handlers
-        unsafe {
-            sys::opj_set_error_handler(ptr, Some(error_callback), ptr::null_mut());
-            sys::opj_set_warning_handler(ptr, Some(warning_callback), ptr::null_mut());
-            sys::opj_set_info_handler(ptr, Some(info_callback), ptr::null_mut());
-        }
-
-        Ok(Self { ptr })
+        Ok(Self::with_handlers(ptr))
     }
 
     /// Set the number of threads for encoding/decoding.
@@ -453,7 +471,9 @@ impl OjpCodec {
     pub fn setup_decoder(&self, params: &mut opj_dparameters_t) -> Result<(), CodecError> {
         let result = unsafe { sys::opj_setup_decoder(self.ptr, params) };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Decode(format!(
                 "Failed to setup decoder: {}",
                 msg
@@ -470,7 +490,9 @@ impl OjpCodec {
     ) -> Result<(), CodecError> {
         let result = unsafe { sys::opj_setup_encoder(self.ptr, params, image.ptr.as_ptr()) };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Encode(format!(
                 "Failed to setup encoder: {}",
                 msg
@@ -504,7 +526,9 @@ impl OjpCodec {
         let result = unsafe { sys::opj_encoder_set_extra_options(self.ptr, option_ptrs.as_ptr()) };
 
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Encode(format!(
                 "Failed to set extra options: {}",
                 msg
@@ -518,7 +542,9 @@ impl OjpCodec {
         let mut image_ptr: *mut opj_image_t = ptr::null_mut();
         let result = unsafe { sys::opj_read_header(stream.ptr, self.ptr, &mut image_ptr) };
         if result == OPJ_FALSE || image_ptr.is_null() {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Decode(format!(
                 "Failed to read header: {}",
                 msg
@@ -534,7 +560,9 @@ impl OjpCodec {
     pub fn set_decoded_resolution_factor(&self, factor: u32) -> Result<(), CodecError> {
         let result = unsafe { sys::opj_set_decoded_resolution_factor(self.ptr, factor) };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Decode(format!(
                 "Failed to set resolution factor: {}",
                 msg
@@ -547,7 +575,9 @@ impl OjpCodec {
     pub fn start_compress(&self, image: &OjpImage, stream: &OjpStream) -> Result<(), CodecError> {
         let result = unsafe { sys::opj_start_compress(self.ptr, image.ptr.as_ptr(), stream.ptr) };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Encode(format!(
                 "Failed to start compress: {}",
                 msg
@@ -565,7 +595,9 @@ impl OjpCodec {
     pub fn encode(&self, stream: &OjpStream) -> Result<(), CodecError> {
         let result = unsafe { sys::opj_encode(self.ptr, stream.ptr) };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Encode(format!("Failed to encode: {}", msg)));
         }
         Ok(())
@@ -575,7 +607,9 @@ impl OjpCodec {
     pub fn end_compress(&self, stream: &OjpStream) -> Result<(), CodecError> {
         let result = unsafe { sys::opj_end_compress(self.ptr, stream.ptr) };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Encode(format!(
                 "Failed to end compress: {}",
                 msg
@@ -601,7 +635,9 @@ impl OjpCodec {
             )
         };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Encode(format!(
                 "Failed to write tile {}: {}",
                 tile_index, msg
@@ -629,7 +665,9 @@ impl OjpCodec {
             sys::opj_get_decoded_tile(self.ptr, stream.ptr, image.ptr.as_ptr(), tile_index)
         };
         if result == OPJ_FALSE {
-            let msg = take_last_error().unwrap_or_else(|| "Unknown error".into());
+            let msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Unknown error".into());
             return Err(CodecError::Decode(format!(
                 "Failed to decode tile {}: {}",
                 tile_index, msg
@@ -1019,4 +1057,89 @@ pub struct ComponentInfo {
     /// Vertical sub-sampling factor (YRsiz)
     #[allow(dead_code)]
     pub dy: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SOC plus a SIZ segment for an `x`×`y` image with `c` 8-bit components,
+    /// and nothing after it.
+    fn soc_siz(x: u32, y: u32, c: u16) -> Vec<u8> {
+        let mut v = vec![0xFF, 0x4F, 0xFF, 0x51];
+        v.extend_from_slice(&(38 + 3 * c).to_be_bytes());
+        v.extend_from_slice(&0u16.to_be_bytes()); // Rsiz
+        for n in [x, y, 0, 0, x.max(1), y.max(1), 0, 0] {
+            v.extend_from_slice(&n.to_be_bytes());
+        }
+        v.extend_from_slice(&c.to_be_bytes());
+        for _ in 0..c {
+            v.extend_from_slice(&[7, 1, 1]);
+        }
+        v
+    }
+
+    /// A SIZ with no components, which OpenJPEG rejects while reading SIZ.
+    const BAD_SIZ: &str = "Marker handler function failed to read the marker segment";
+    /// A valid SIZ with nothing after it, which runs out of stream.
+    const TRUNCATED: &str = "Stream too short";
+
+    fn read_header_error(codestream: &[u8]) -> String {
+        let codec = OjpCodec::new_decompress().unwrap();
+        let mut params: opj_dparameters_t = unsafe { std::mem::zeroed() };
+        unsafe { sys::opj_set_default_decoder_parameters(&mut params) };
+        codec.setup_decoder(&mut params).unwrap();
+        let stream = OjpStream::from_memory_read(codestream).unwrap();
+        match codec.read_header(&stream) {
+            Err(CodecError::Decode(msg)) => msg,
+            Err(other) => panic!("expected a decode error, got {other:?}"),
+            Ok(_) => panic!("expected a decode error, got a header"),
+        }
+    }
+
+    #[test]
+    fn test_openjpeg_message_reaches_codec_error() {
+        assert!(read_header_error(&soc_siz(8, 8, 0)).contains(BAD_SIZ));
+        assert!(read_header_error(&soc_siz(8, 8, 1)).contains(TRUNCATED));
+    }
+
+    #[test]
+    fn test_messages_are_per_codec() {
+        let failed = OjpCodec::new_decompress().unwrap();
+        let other = OjpCodec::new_decompress().unwrap();
+        let mut params: opj_dparameters_t = unsafe { std::mem::zeroed() };
+        unsafe { sys::opj_set_default_decoder_parameters(&mut params) };
+        failed.setup_decoder(&mut params).unwrap();
+        let bad = soc_siz(8, 8, 0);
+        let stream = OjpStream::from_memory_read(&bad).unwrap();
+        // Fail a header read without consuming the message.
+        let mut image: *mut opj_image_t = ptr::null_mut();
+        let ok = unsafe { sys::opj_read_header(stream.ptr, failed.ptr, &mut image) };
+        assert_eq!(ok, OPJ_FALSE);
+
+        // Another codec on the same thread does not see it; the failed one does.
+        assert_eq!(other.take_last_error(), None);
+        assert!(failed.take_last_error().unwrap().contains(BAD_SIZ));
+    }
+
+    #[test]
+    fn test_concurrent_decodes_do_not_mix_messages() {
+        let bad = soc_siz(8, 8, 0);
+        let truncated = soc_siz(8, 8, 1);
+        std::thread::scope(|scope| {
+            for t in 0..16 {
+                let (input, expected) = if t % 2 == 0 {
+                    (&bad, BAD_SIZ)
+                } else {
+                    (&truncated, TRUNCATED)
+                };
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        let msg = read_header_error(input);
+                        assert!(msg.contains(expected), "thread {t}: {msg}");
+                    }
+                });
+            }
+        });
+    }
 }

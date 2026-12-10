@@ -6,7 +6,6 @@
 //! These wrappers are used internally by the `JpegBlockDecoder` and `JpegBlockEncoder`
 //! implementations.
 
-use std::cell::RefCell;
 use std::ffi::CStr;
 use std::ptr;
 
@@ -17,28 +16,8 @@ use osml_libjpeg_turbo_sys::{
 };
 
 // =============================================================================
-// Thread-Local Error Storage
+// Error Messages
 // =============================================================================
-
-thread_local! {
-    static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// Store an error message in thread-local storage.
-fn store_error(msg: String) {
-    LAST_ERROR.with(|e| {
-        *e.borrow_mut() = Some(msg);
-    });
-}
-
-/// Get and clear the last error message.
-///
-/// Companion to the thread-local error hook; retained for callers that need to
-/// surface the last libjpeg error. Not currently consumed.
-#[allow(dead_code)]
-pub(super) fn take_last_error() -> Option<String> {
-    LAST_ERROR.with(|e| e.borrow_mut().take())
-}
 
 /// Get the error message from a TurboJPEG handle.
 fn get_tj_error(handle: tjhandle) -> String {
@@ -142,7 +121,6 @@ impl TjCompressor {
 
         if result != 0 {
             let err = get_tj_error(self.handle);
-            store_error(err.clone());
             if !jpeg_buf.is_null() {
                 unsafe { sys::tjFree(jpeg_buf) };
             }
@@ -251,7 +229,6 @@ impl TjDecompressor {
 
         if result != 0 {
             let err = get_tj_error(self.handle);
-            store_error(err.clone());
             return Err(CodecError::Decode(format!(
                 "Failed to read JPEG header: {}",
                 err
@@ -317,7 +294,6 @@ impl TjDecompressor {
 
         if result != 0 {
             let err = get_tj_error(self.handle);
-            store_error(err.clone());
             return Err(CodecError::Decode(format!(
                 "JPEG decompression failed: {}",
                 err

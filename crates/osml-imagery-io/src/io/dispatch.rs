@@ -7,13 +7,15 @@
 
 use std::io::Write;
 
+use super::Structures;
 use crate::error::CodecError;
 use crate::format::Format;
 use crate::owned_buffer::OwnedBuffer;
 use crate::traits::{DatasetReaderImpl, DatasetWriterImpl};
 
 /// The `format` reader over `buffer`. NITF and NSIF both open through the JBP
-/// reader, which accepts either.
+/// reader, which accepts either, resolving structure definitions through
+/// `structures` (built-ins only when `None`).
 // With every format compiled out only the `Unsupported` arm remains.
 #[cfg_attr(
     not(any(
@@ -29,10 +31,16 @@ use crate::traits::{DatasetReaderImpl, DatasetWriterImpl};
 pub(crate) fn reader_for(
     format: Format,
     buffer: OwnedBuffer,
+    structures: &Structures,
 ) -> Result<Box<dyn DatasetReaderImpl>, CodecError> {
+    // Only the NITF arm reads the registry.
+    #[cfg(not(feature = "nitf"))]
+    let _ = structures;
     Ok(match format {
         #[cfg(feature = "nitf")]
-        Format::Nitf | Format::Nsif => Box::new(crate::jbp::JBPDatasetReader::from_buffer(buffer)?),
+        Format::Nitf | Format::Nsif => Box::new(
+            crate::jbp::JBPDatasetReader::from_buffer_with_registry(buffer, structures.registry())?,
+        ),
         #[cfg(feature = "tiff")]
         Format::Tiff => Box::new(crate::tiff::TIFFDatasetReader::from_buffer(buffer)?),
         #[cfg(feature = "jpeg2000")]
@@ -51,7 +59,8 @@ pub(crate) fn reader_for(
     })
 }
 
-/// The `format` writer emitting through `output`.
+/// The `format` writer emitting through `output`, resolving NITF structure
+/// definitions through `structures` (built-ins only when `None`).
 #[cfg_attr(
     not(any(
         feature = "nitf",
@@ -66,12 +75,15 @@ pub(crate) fn reader_for(
 pub(crate) fn writer_for(
     format: Format,
     output: Box<dyn Write + Send>,
+    structures: &Structures,
 ) -> Result<Box<dyn DatasetWriterImpl>, CodecError> {
+    // Only the NITF arm reads the registry.
+    #[cfg(not(feature = "nitf"))]
+    let _ = structures;
     Ok(match format {
         #[cfg(feature = "nitf")]
         Format::Nitf | Format::Nsif => {
             use crate::jbp::{JBPDatasetWriter, NitfFormat};
-            use crate::parser::StructureRegistry;
 
             let version = if format == Format::Nitf {
                 NitfFormat::Nitf21
@@ -81,7 +93,7 @@ pub(crate) fn writer_for(
             Box::new(JBPDatasetWriter::new_with_output_and_registry(
                 output,
                 version,
-                std::sync::Arc::new(StructureRegistry::new()),
+                structures.registry(),
             )?)
         }
         #[cfg(feature = "tiff")]

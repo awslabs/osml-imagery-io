@@ -748,29 +748,15 @@ unsafe impl Send for OpenJpegEncodeState {}
 // Codec Selection
 // =============================================================================
 
-/// Environment variable for codec selection.
-const J2K_CODEC_ENV: &str = "OSML_IO_J2K_CODEC";
-
-/// Get the configured J2K codec based on environment variable.
+/// Get the J2K codec: OpenJPEG.
 ///
-/// Checks `OSML_IO_J2K_CODEC` environment variable:
-/// - `"openjpeg"` or unset: Use OpenJPEG (default)
-/// - `"nvjpeg2000"`: Use NVIDIA nvJPEG2000 (future, not yet implemented)
+/// The backend is not configurable from the environment; the crate reads no
+/// environment variables. A future GPU backend would be chosen per handle.
 ///
 /// This is an internal function - users of `JBPDatasetReader`/`JBPDatasetWriter`
 /// do not need to interact with codecs directly.
-///
-/// # Panics
-///
-/// Panics if `"nvjpeg2000"` is requested but not yet implemented.
 pub fn get_j2k_codec() -> Arc<dyn J2KCodec> {
-    match std::env::var(J2K_CODEC_ENV).as_deref() {
-        Ok("nvjpeg2000") => {
-            // Future: return Arc::new(NvJpeg2000Codec::new())
-            panic!("nvjpeg2000 codec not yet implemented")
-        }
-        _ => Arc::new(OpenJpegCodec::default()),
-    }
+    Arc::new(OpenJpegCodec::default())
 }
 
 #[cfg(test)]

@@ -7,9 +7,12 @@
 //!
 //! Definitions are searched in the following order (later overrides earlier):
 //! 1. Built-in definitions compiled into the library (lowest priority)
-//! 2. Package data directory: `$CARGO_MANIFEST_DIR/structures/`
-//! 3. Paths from `OSML_IO_STRUCTURE_PATH` environment variable
-//! 4. Runtime-registered definitions (highest priority)
+//! 2. Search paths added with [`StructureRegistry::add_search_path`], later
+//!    paths first
+//! 3. Runtime-registered definitions (highest priority)
+//!
+//! The registry reads no environment variables and shares nothing between
+//! instances: each parses the built-ins it is asked for into its own cache.
 //!
 //! # Naming Convention
 //!
@@ -22,47 +25,23 @@
 //! The subdirectory is determined by the prefix: `nitf_`, `nsif_`, `tre_`, `des_`.
 
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use super::builtins::builtin_definitions;
 use super::definition::DefinitionLoader;
 use super::error::LoadError;
 use super::types::StructureDefinition;
 
-/// Environment variable for additional structure search paths.
-const STRUCTURE_PATH_ENV: &str = "OSML_IO_STRUCTURE_PATH";
-
-/// Lazily-initialized cache of built-in definitions parsed from embedded YAML.
+/// Parse the built-in definition `name`, or `None` if there is none.
 ///
-/// Parsed once on first access and shared across all `StructureRegistry` instances.
-static BUILTIN_CACHE: OnceLock<HashMap<String, Arc<StructureDefinition>>> = OnceLock::new();
-
-/// Parse all built-in definitions and return a shared map.
-fn get_builtin_cache() -> &'static HashMap<String, Arc<StructureDefinition>> {
-    BUILTIN_CACHE.get_or_init(|| {
-        let mut map = HashMap::new();
-        for (name, yaml) in builtin_definitions() {
-            match DefinitionLoader::load_str(yaml) {
-                Ok(def) => {
-                    map.insert((*name).to_string(), Arc::new(def));
-                }
-                Err(_e) => {
-                    // Skip definitions that fail to parse at startup.
-                    // This should not happen for shipped definitions, but
-                    // we don't want to panic in a library.
-                    #[cfg(debug_assertions)]
-                    eprintln!(
-                        "Warning: failed to parse built-in definition '{}': {}",
-                        name, _e
-                    );
-                }
-            }
-        }
-        map
-    })
+/// A built-in that fails to parse is treated as absent: it should not happen
+/// for shipped definitions (a test parses them all), and a library must not
+/// panic on it.
+fn parse_builtin(name: &str) -> Option<Arc<StructureDefinition>> {
+    let (_, yaml) = builtin_definitions().iter().find(|(n, _)| *n == name)?;
+    DefinitionLoader::load_str(yaml).ok().map(Arc::new)
 }
 
 /// Registry for structure definitions with search path resolution.
@@ -92,42 +71,36 @@ pub struct StructureRegistry {
     runtime_definitions: HashMap<String, Arc<StructureDefinition>>,
     /// Cached definitions loaded from files (interior mutable for transparent caching)
     file_cache: RwLock<HashMap<String, Arc<StructureDefinition>>>,
+    /// Built-in definitions parsed so far, filled on first lookup of each name.
+    /// Per instance, so registries share no state.
+    builtin_cache: RwLock<HashMap<String, Arc<StructureDefinition>>>,
     /// Search paths in priority order (later overrides earlier)
     search_paths: Vec<PathBuf>,
 }
 
 impl StructureRegistry {
-    /// Create registry with default search paths.
+    /// Create a registry with the built-in definitions and no search paths.
     ///
-    /// Default search paths include:
-    /// 1. Package data directory (`structures/` relative to crate root)
-    /// 2. Paths from `OSML_IO_STRUCTURE_PATH` environment variable
+    /// Reads no environment variables; add search paths with
+    /// [`add_search_path`](Self::add_search_path).
     pub fn new() -> Self {
-        let mut registry = Self {
+        Self {
             runtime_definitions: HashMap::new(),
             file_cache: RwLock::new(HashMap::new()),
+            builtin_cache: RwLock::new(HashMap::new()),
             search_paths: Vec::new(),
-        };
-
-        // Add package data directory (relative to crate root)
-        if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
-            let package_data = PathBuf::from(manifest_dir).join("structures");
-            if package_data.exists() {
-                registry.search_paths.push(package_data);
-            }
         }
+    }
 
-        // Add paths from environment variable
-        if let Ok(env_paths) = env::var(STRUCTURE_PATH_ENV) {
-            for path_str in env_paths.split(':') {
-                let path = PathBuf::from(path_str);
-                if path.exists() && !registry.search_paths.contains(&path) {
-                    registry.search_paths.push(path);
-                }
-            }
+    /// The built-in definition `name`, parsed on first use and cached in this
+    /// registry.
+    fn builtin(&self, name: &str) -> Option<Arc<StructureDefinition>> {
+        if let Some(def) = self.builtin_cache.read().unwrap().get(name) {
+            return Some(Arc::clone(def));
         }
-
-        registry
+        let def = parse_builtin(name)?;
+        let mut cache = self.builtin_cache.write().unwrap();
+        Some(Arc::clone(cache.entry(name.to_string()).or_insert(def)))
     }
 
     /// Add a search path (higher priority than existing paths).
@@ -174,8 +147,8 @@ impl StructureRegistry {
         }
 
         // Fall back to built-in definitions (lowest priority)
-        if let Some(def) = get_builtin_cache().get(name) {
-            return Some(Arc::clone(def));
+        if let Some(def) = self.builtin(name) {
+            return Some(def);
         }
 
         None
@@ -212,8 +185,8 @@ impl StructureRegistry {
         }
 
         // Fall back to built-in definitions (lowest priority)
-        if let Some(def) = get_builtin_cache().get(name) {
-            return Some(Arc::clone(def));
+        if let Some(def) = self.builtin(name) {
+            return Some(def);
         }
 
         None
@@ -254,9 +227,9 @@ impl StructureRegistry {
         }
 
         // Add built-in definitions
-        for name in get_builtin_cache().keys() {
-            if !names.contains(name) {
-                names.push(name.clone());
+        for (name, _) in builtin_definitions() {
+            if !names.iter().any(|n| n == name) {
+                names.push((*name).to_string());
             }
         }
 
@@ -840,8 +813,7 @@ mod ksy_integration_tests {
 
     /// Returns the path to structures/ relative to the crate root.
     fn structures_dir() -> PathBuf {
-        let manifest = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
-        PathBuf::from(manifest).join("structures")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("structures")
     }
 
     /// Collect all .ksy files recursively under a directory.
@@ -1051,13 +1023,29 @@ mod ksy_integration_tests {
         }
     }
     #[test]
+    fn new_ignores_structure_path_env() {
+        // The bindings read OSML_IO_STRUCTURE_PATH; core never does.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tre")).unwrap();
+        std::fs::write(
+            dir.path().join("tre/tre_csdida.ksy"),
+            "meta:\n  id: tre_csdida\nseq:\n  - id: OVERRIDE\n    type: str\n    size: 70\n",
+        )
+        .unwrap();
+        std::env::set_var("OSML_IO_STRUCTURE_PATH", dir.path());
+        let registry = StructureRegistry::new();
+        std::env::remove_var("OSML_IO_STRUCTURE_PATH");
+
+        assert!(registry.search_paths().is_empty());
+        let def = registry.get("tre_csdida").unwrap();
+        assert_eq!(def.fields[0].id, "DAY", "built-in, not the env override");
+    }
+
+    #[test]
     fn builtin_definitions_resolve_without_search_paths() {
-        // Simulate the wheel scenario: create a registry with no valid search paths.
-        let mut registry = StructureRegistry {
-            runtime_definitions: HashMap::new(),
-            file_cache: RwLock::new(HashMap::new()),
-            search_paths: Vec::new(), // No filesystem paths at all
-        };
+        // The wheel scenario: a registry with no search paths at all.
+        let mut registry = StructureRegistry::new();
+        assert!(registry.search_paths().is_empty());
 
         // The critical definition that triggered the original bug
         let def = registry.get("nitf_02.10_file_header");

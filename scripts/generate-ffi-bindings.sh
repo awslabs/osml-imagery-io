@@ -230,17 +230,20 @@ gen_tiff() {
     check_header_version "$inc/tiffvers.h" TIFFLIB_MAJOR_VERSION TIFFLIB_MINOR_VERSION TIFFLIB_MICRO_VERSION "$LIBTIFF_VERSION"
 
     # What core's tiff/ffi.rs calls, plus TIFFIsCODECConfigured for the codec
-    # configuration test and TIFFGetVersion for diagnostics.
+    # configuration test and TIFFGetVersion for diagnostics. Error and warning
+    # handlers are per handle (TIFFOpenOptions + TIFFClientOpenExt), never the
+    # process-global TIFFSet*Handler*/TIFFSetTagExtender.
     local functions=(
-        TIFFClientOpen TIFFClose
+        TIFFClientOpenExt TIFFClose
+        TIFFOpenOptionsAlloc TIFFOpenOptionsFree
+        TIFFOpenOptionsSetErrorHandlerExtR TIFFOpenOptionsSetWarningHandlerExtR
         TIFFGetField TIFFSetField
+        TIFFFieldWithTag TIFFFieldPassCount TIFFFieldReadCount
         TIFFReadEncodedTile TIFFWriteEncodedTile TIFFTileSize TIFFNumberOfTiles
         TIFFReadEncodedStrip TIFFWriteEncodedStrip TIFFStripSize TIFFNumberOfStrips
         TIFFIsTiled TIFFIsBigTIFF
         TIFFSetDirectory TIFFCurrentDirectory TIFFNumberOfDirectories TIFFWriteDirectory
-        TIFFSetErrorHandler TIFFSetWarningHandler
-        TIFFSetErrorHandlerExt TIFFSetWarningHandlerExt
-        TIFFSetTagExtender TIFFMergeFieldInfo
+        TIFFMergeFieldInfo
         TIFFIsCODECConfigured TIFFGetVersion
     )
     local vars=(
@@ -260,7 +263,7 @@ gen_tiff() {
     for v in "${vars[@]}"; do args+=(--allowlist-var "$v"); done
     for t in "${types[@]}"; do args+=(--allowlist-type "$t"); done
 
-    # The error and warning handler typedefs end in a `va_list`, whose Rust
+    # The error and warning handler typedef ends in a `va_list`, whose Rust
     # spelling bindgen derives from the generating target (`*mut c_char` on
     # macOS, `[__va_list_tag; 1]` on x86_64 Linux, a struct on aarch64 Linux).
     # Declare it once as an opaque pointer instead: on every supported 64-bit

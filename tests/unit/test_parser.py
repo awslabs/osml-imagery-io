@@ -34,10 +34,11 @@ behavior the dict API has (semantic coverage is preserved via ``decode`` /
 """
 
 import mmap
+import os
 from pathlib import Path
 
 import pytest
-from aws.osml.io import StructureDefinition, StructureRegistry
+from aws.osml.io import IO, StructureDefinition, StructureRegistry
 
 # =============================================================================
 # Test Data Paths
@@ -135,6 +136,54 @@ class TestStructureRegistry:
 # =============================================================================
 # StructureDefinition Tests
 # =============================================================================
+
+class TestStructurePathEnv:
+    """``OSML_IO_STRUCTURE_PATH`` adds search paths, as the user guide describes.
+
+    The bindings read the variable (the Rust core reads no environment): each
+    new ``StructureRegistry()`` and each ``IO.open`` picks it up.
+    """
+
+    CSDIDA_OVERRIDE = (
+        "meta:\n  id: tre_csdida\n  endian: be\nseq:\n"
+        "  - id: OVERRIDE_DAY\n    type: str\n    size: 2\n    encoding: BCS-N\n"
+        "  - id: OVERRIDE_REST\n    type: str\n    size: 68\n    encoding: BCS-A\n"
+    )
+
+    @pytest.fixture
+    def override_dir(self, tmp_path):
+        (tmp_path / "tre").mkdir()
+        (tmp_path / "tre" / "tre_csdida.ksy").write_text(self.CSDIDA_OVERRIDE)
+        return tmp_path
+
+    def test_unset_means_builtins_only(self, monkeypatch):
+        monkeypatch.delenv("OSML_IO_STRUCTURE_PATH", raising=False)
+        registry = StructureRegistry()
+        assert registry.search_paths() == []
+        assert registry.get("tre_csdida").field_names[0] == "DAY"
+
+    def test_registry_honors_env_paths(self, monkeypatch, tmp_path, override_dir):
+        missing = tmp_path / "missing"
+        monkeypatch.setenv(
+            "OSML_IO_STRUCTURE_PATH", os.pathsep.join([str(override_dir), str(missing)])
+        )
+        registry = StructureRegistry()
+        # Paths that do not exist are skipped.
+        assert registry.search_paths() == [str(override_dir)]
+        assert registry.get("tre_csdida").field_names == ["OVERRIDE_DAY", "OVERRIDE_REST"]
+
+    def test_io_open_honors_env_paths(self, monkeypatch, override_dir):
+        fixture = UNIT_DATA_DIR / "nitf21-8x8-1band-8bit-file-tres.ntf"
+        monkeypatch.delenv("OSML_IO_STRUCTURE_PATH", raising=False)
+        with IO.open([str(fixture)], "r") as dataset:
+            assert dataset.metadata.entries()["CSDIDA"]["DAY"] == "26"
+
+        monkeypatch.setenv("OSML_IO_STRUCTURE_PATH", str(override_dir))
+        with IO.open([str(fixture)], "r") as dataset:
+            fields = dataset.metadata.entries()["CSDIDA"]
+        assert fields["OVERRIDE_DAY"] == "26"
+        assert "DAY" not in fields
+
 
 class TestStructureDefinition:
     """Tests for StructureDefinition class."""

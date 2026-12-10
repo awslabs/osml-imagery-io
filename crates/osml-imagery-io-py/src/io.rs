@@ -12,12 +12,16 @@
 //! | `BinaryIO` | seekable with known size → `ByteSource::ranged`; otherwise read fully → `ByteSource::bytes` |
 //! | `list[...]` + `roles=` | repeated `source_with_roles` / `sink_with_roles` |
 //! | `format=` | [`Format::from_str`](std::str::FromStr) |
+//! | `OSML_IO_STRUCTURE_PATH` | `structures(...)`: a registry with those search paths |
+
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyIOError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
 use crate::error::to_py_err;
+use crate::parser::env_structure_registry;
 use crate::stream::{probe_fsspec_refs, PyReadStream, PyWriteStream};
 use crate::{PyDatasetReader, PyDatasetWriter};
 use osml_imagery_io::{ByteSink, ByteSource, CreateOptions, Format, OpenOptions};
@@ -347,7 +351,7 @@ fn open_reader(
             .map(|s| source_for_stream(py, s))
             .collect::<PyResult<Vec<_>>>()?,
     };
-    let mut opts = OpenOptions::new();
+    let mut opts = OpenOptions::new().structures(Arc::new(env_structure_registry()));
     if let Some(f) = format {
         opts = opts.format(f);
     }
@@ -395,7 +399,7 @@ fn create_writer(
             })
             .collect::<PyResult<Vec<_>>>()?,
     };
-    let mut opts = CreateOptions::new(format);
+    let mut opts = CreateOptions::new(format).structures(Arc::new(env_structure_registry()));
     for (idx, sink) in sinks.into_iter().enumerate() {
         opts = match &roles {
             Some(roles) => opts.sink_with_roles(sink, roles[idx].iter().map(String::as_str)),

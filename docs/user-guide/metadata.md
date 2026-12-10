@@ -693,7 +693,10 @@ registry.reload()
 ```
 
 You can also set the `OSML_IO_STRUCTURE_PATH` environment variable to add
-search paths without changing code. Separate multiple paths with `:`.
+search paths without changing code. Separate multiple paths with `:` (`;` on
+Windows); directories that do not exist are skipped. The variable is read when
+a `StructureRegistry()` is created and each time `IO.open` opens or creates a
+NITF/NSIF file, so custom definitions apply to reading and writing as well.
 
 ```bash
 export OSML_IO_STRUCTURE_PATH="/team/shared/structures:/project/custom/structures"

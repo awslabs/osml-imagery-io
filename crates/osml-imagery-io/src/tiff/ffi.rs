@@ -3,14 +3,14 @@
 //! This module provides:
 //! - `MemoryReadStreamData` and POSIX-style I/O callbacks for `TIFFClientOpen`
 //! - `TiffHandle` RAII wrapper with `Drop` calling `TIFFClose`
-//! - Thread-local error/warning capture via extended handlers
+//! - Per-handle error/warning capture (`TIFFOpenOptions` handlers)
 //! - Typed tag getters and IFD navigation
 //! - Tile and strip I/O methods
 
-use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
+use std::sync::Mutex;
 
 use crate::error::CodecError;
 use crate::owned_buffer::OwnedBuffer;
@@ -18,74 +18,122 @@ use crate::owned_buffer::OwnedBuffer;
 use osml_libtiff_sys as sys;
 
 // =============================================================================
-// Thread-local Error/Warning Capture
+// Per-handle Error/Warning Capture
 // =============================================================================
 
-thread_local! {
-    static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
-    static LAST_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
+/// The last error and warning libtiff reported for one handle.
+///
+/// Boxed and owned by its [`TiffHandle`]; libtiff's per-handle handlers
+/// (installed through `TIFFOpenOptions`, never the process-global
+/// `TIFFSetErrorHandler`) receive a pointer to it as their user data, so
+/// concurrent handles never see each other's messages.
+#[derive(Default)]
+struct Messages {
+    error: Mutex<Option<String>>,
+    warning: Mutex<Option<String>>,
 }
 
-/// Extended error handler callback for libtiff.
-/// Receives a pre-formatted error string (no varargs).
-unsafe extern "C" fn tiff_error_handler_ext(
-    _clientdata: *mut c_void,
-    _module: *const c_char,
-    fmt: *const c_char,
-    _args: sys::va_list,
-) {
-    if !fmt.is_null() {
-        if let Ok(s) = CStr::from_ptr(fmt).to_str() {
-            let trimmed = s.trim().to_string();
-            LAST_ERROR.with(|e| {
-                *e.borrow_mut() = Some(trimmed);
-            });
+impl Messages {
+    fn store(slot: &Mutex<Option<String>>, fmt: *const c_char) {
+        if fmt.is_null() {
+            return;
         }
+        // SAFETY: libtiff passes a NUL-terminated format string.
+        if let Ok(s) = unsafe { CStr::from_ptr(fmt) }.to_str() {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(s.trim().to_string());
+            }
+        }
+    }
+
+    fn take(slot: &Mutex<Option<String>>) -> Option<String> {
+        slot.lock().ok().and_then(|mut guard| guard.take())
     }
 }
 
-/// Extended warning handler callback for libtiff.
-/// Receives a pre-formatted warning string (no varargs).
-unsafe extern "C" fn tiff_warning_handler_ext(
-    _clientdata: *mut c_void,
+/// Per-handle error handler. `user_data` is the handle's [`Messages`].
+///
+/// Records the message's format string (the `va_list` arguments are not
+/// expanded) and returns 1 so libtiff does not also call its global handlers.
+unsafe extern "C" fn tiff_error_handler(
+    _tif: *mut sys::TIFF,
+    user_data: *mut c_void,
     _module: *const c_char,
     fmt: *const c_char,
     _args: sys::va_list,
-) {
-    if !fmt.is_null() {
-        if let Ok(s) = CStr::from_ptr(fmt).to_str() {
-            let trimmed = s.trim().to_string();
-            LAST_WARNING.with(|w| {
-                *w.borrow_mut() = Some(trimmed);
-            });
-        }
+) -> c_int {
+    if let Some(messages) = (user_data as *const Messages).as_ref() {
+        Messages::store(&messages.error, fmt);
     }
+    1
 }
 
-/// Get and clear the last captured libtiff error message.
-fn take_last_error() -> Option<String> {
-    LAST_ERROR.with(|e| e.borrow_mut().take())
+/// Per-handle warning handler; see [`tiff_error_handler`].
+unsafe extern "C" fn tiff_warning_handler(
+    _tif: *mut sys::TIFF,
+    user_data: *mut c_void,
+    _module: *const c_char,
+    fmt: *const c_char,
+    _args: sys::va_list,
+) -> c_int {
+    if let Some(messages) = (user_data as *const Messages).as_ref() {
+        Messages::store(&messages.warning, fmt);
+    }
+    1
 }
 
-/// Get and clear the last captured libtiff warning message.
-#[allow(dead_code)]
-fn take_last_warning() -> Option<String> {
-    LAST_WARNING.with(|w| w.borrow_mut().take())
+/// The `TIFFClientOpenExt` callbacks for one stream direction.
+struct ClientProcs {
+    read: sys::TIFFReadWriteProc,
+    write: sys::TIFFReadWriteProc,
+    seek: sys::TIFFSeekProc,
+    close: sys::TIFFCloseProc,
+    size: sys::TIFFSizeProc,
 }
 
-/// Install thread-local error/warning handlers for libtiff.
-/// Suppresses default stderr output and captures messages for programmatic access.
-fn install_error_handlers() {
+/// Open a libtiff handle whose errors and warnings go to `messages`.
+///
+/// Registers the GeoTIFF tags on the new handle's first directory. Returns
+/// null on failure, with the reason in `messages.error`.
+fn client_open(
+    mode: &str,
+    clientdata: *mut c_void,
+    procs: &ClientProcs,
+    messages: &Messages,
+) -> *mut sys::TIFF {
+    let name = CString::new("memory").unwrap();
+    let mode = CString::new(mode).unwrap();
+    let user_data = messages as *const Messages as *mut c_void;
+    // SAFETY: `opts` is checked non-null and freed after the open, which copies
+    // the handlers into the handle. `messages` outlives the handle: both are
+    // owned by the `TiffHandle` under construction, which closes the handle
+    // before dropping its fields.
     unsafe {
-        // Suppress default varargs handlers (Rust can't represent varargs callbacks)
-        sys::TIFFSetErrorHandler(None);
-        sys::TIFFSetWarningHandler(None);
-        // Install extended handlers that receive pre-formatted strings
-        sys::TIFFSetErrorHandlerExt(Some(tiff_error_handler_ext));
-        sys::TIFFSetWarningHandlerExt(Some(tiff_warning_handler_ext));
+        let opts = sys::TIFFOpenOptionsAlloc();
+        if opts.is_null() {
+            return ptr::null_mut();
+        }
+        sys::TIFFOpenOptionsSetErrorHandlerExtR(opts, Some(tiff_error_handler), user_data);
+        sys::TIFFOpenOptionsSetWarningHandlerExtR(opts, Some(tiff_warning_handler), user_data);
+        let handle = sys::TIFFClientOpenExt(
+            name.as_ptr(),
+            mode.as_ptr(),
+            clientdata,
+            procs.read,
+            procs.write,
+            procs.seek,
+            procs.close,
+            procs.size,
+            None, // mapproc
+            None, // unmapproc
+            opts,
+        );
+        sys::TIFFOpenOptionsFree(opts);
+        if !handle.is_null() {
+            geotiff_merge_tags(handle);
+        }
+        handle
     }
-    // Register GeoTIFF custom tags so TIFFClientOpen knows about them
-    install_geotiff_extender();
 }
 
 // =============================================================================
@@ -409,7 +457,12 @@ unsafe impl<const N: usize> Sync for FieldInfoTable<N> {}
 
 /// Register GeoTIFF custom tags with a TIFF handle via `TIFFMergeFieldInfo`.
 ///
-/// Called after `TIFFClientOpen` to make libtiff aware of GeoTIFF tags.
+/// libtiff resets a handle's field table to its built-ins on every directory
+/// change, so this runs after the open and after each `TIFFSetDirectory` and
+/// `TIFFWriteDirectory` (instead of through the process-global
+/// `TIFFSetTagExtender`). The current directory's tags were already parsed by
+/// then; tags libtiff did not know are anonymous fields, which the merge
+/// leaves in place (see [`TiffHandle::counted_field`]).
 fn geotiff_merge_tags(handle: *mut sys::TIFF) {
     unsafe {
         sys::TIFFMergeFieldInfo(
@@ -418,36 +471,6 @@ fn geotiff_merge_tags(handle: *mut sys::TIFF) {
             GEOTIFF_FIELD_INFO.0.len() as u32,
         );
     }
-}
-
-/// Previous tag extender saved by `install_geotiff_extender`.
-static PARENT_EXTENDER: std::sync::Mutex<sys::TIFFExtendProc> = std::sync::Mutex::new(None);
-
-/// Tag extender callback installed via `TIFFSetTagExtender`.
-/// libtiff calls this for every `TIFFClientOpen`, giving us a chance to
-/// register custom tags on the newly opened handle.
-unsafe extern "C" fn geotiff_tag_extender(tif: *mut sys::TIFF) {
-    geotiff_merge_tags(tif);
-
-    // Chain to any previously installed extender
-    if let Ok(guard) = PARENT_EXTENDER.lock() {
-        if let Some(parent) = *guard {
-            parent(tif);
-        }
-    }
-}
-
-/// Install the GeoTIFF tag extender globally. Safe to call multiple times —
-/// uses `Once` to ensure the extender is installed exactly once.
-fn install_geotiff_extender() {
-    use std::sync::Once;
-    static INIT: Once = Once::new();
-    INIT.call_once(|| unsafe {
-        let prev = sys::TIFFSetTagExtender(Some(geotiff_tag_extender));
-        if let Ok(mut guard) = PARENT_EXTENDER.lock() {
-            *guard = prev;
-        }
-    });
 }
 
 // =============================================================================
@@ -803,6 +826,9 @@ pub(crate) struct TiffHandle {
     /// Prevent deallocation of the stream data while the handle is alive.
     /// libtiff holds a pointer to this data internally.
     _stream_data: StreamData,
+    /// This handle's last libtiff error and warning. libtiff holds a pointer
+    /// to it as handler user data, so it stays boxed and outlives the handle.
+    messages: Box<Messages>,
 }
 
 impl std::fmt::Debug for TiffHandle {
@@ -829,6 +855,47 @@ impl Drop for TiffHandle {
 }
 
 impl TiffHandle {
+    /// Get and clear this handle's last libtiff error message.
+    fn take_last_error(&self) -> Option<String> {
+        Messages::take(&self.messages.error)
+    }
+
+    /// Get and clear this handle's last libtiff warning message.
+    #[allow(dead_code)]
+    fn take_last_warning(&self) -> Option<String> {
+        Messages::take(&self.messages.warning)
+    }
+
+    /// Read a counted (`passcount`) tag as `(count, pointer)`.
+    ///
+    /// The count's width follows the field definition: `uint32` for
+    /// `TIFF_VARIABLE2` fields, which include the anonymous fields libtiff
+    /// creates for tags it did not know when it parsed the directory, and
+    /// `uint16` otherwise. Returns `None` when the tag is absent or the field
+    /// is not counted.
+    fn counted_field<T>(&self, tag: u32) -> Option<(usize, *const T)> {
+        // SAFETY: a lookup on a live handle; the result is libtiff-owned.
+        let field = unsafe { sys::TIFFFieldWithTag(self.handle, tag) };
+        if field.is_null() || unsafe { sys::TIFFFieldPassCount(field) } == 0 {
+            return None;
+        }
+        let mut ptr: *const T = ptr::null();
+        let (ret, count) = if unsafe { sys::TIFFFieldReadCount(field) } == sys::TIFF_VARIABLE2 {
+            let mut count: u32 = 0;
+            // SAFETY: TIFF_VARIABLE2 fields take a `uint32_t *` count.
+            let ret =
+                unsafe { sys::TIFFGetField(self.handle, tag, &mut count as *mut u32, &mut ptr) };
+            (ret, count as usize)
+        } else {
+            let mut count: u16 = 0;
+            // SAFETY: other counted fields take a `uint16_t *` count.
+            let ret =
+                unsafe { sys::TIFFGetField(self.handle, tag, &mut count as *mut u16, &mut ptr) };
+            (ret, count as usize)
+        };
+        (ret == 1 && !ptr.is_null()).then_some((count, ptr))
+    }
+
     /// Open a TIFF from a byte slice using `TIFFClientOpen` with memory callbacks.
     ///
     /// Convenience wrapper that wraps `data` in a resident `OwnedBuffer`. Prefer
@@ -857,12 +924,7 @@ impl TiffHandle {
             ));
         }
 
-        install_error_handlers();
-
-        // Clear any stale error messages
-        let _ = take_last_error();
-        let _ = take_last_warning();
-
+        let messages = Box::<Messages>::default();
         let len = buffer.len();
         let stream_data = Box::new(MemoryReadStreamData {
             source: buffer,
@@ -871,28 +933,19 @@ impl TiffHandle {
         });
 
         let clientdata = &*stream_data as *const MemoryReadStreamData as *mut c_void;
-
-        let name = CString::new("memory").unwrap();
-        let mode = CString::new("rm").unwrap(); // read, memory-mapped disabled
-
-        let handle = unsafe {
-            sys::TIFFClientOpen(
-                name.as_ptr(),
-                mode.as_ptr(),
-                clientdata,
-                Some(tiff_read_proc),
-                Some(tiff_write_proc),
-                Some(tiff_seek_proc),
-                Some(tiff_close_proc),
-                Some(tiff_size_proc),
-                None, // mapproc
-                None, // unmapproc
-            )
+        let procs = ClientProcs {
+            read: Some(tiff_read_proc),
+            write: Some(tiff_write_proc),
+            seek: Some(tiff_seek_proc),
+            close: Some(tiff_close_proc),
+            size: Some(tiff_size_proc),
         };
+        // "rm": read, memory mapping disabled.
+        let handle = client_open("rm", clientdata, &procs, &messages);
 
         if handle.is_null() {
-            let error_msg =
-                take_last_error().unwrap_or_else(|| "Unknown error opening TIFF".to_string());
+            let error_msg = Messages::take(&messages.error)
+                .unwrap_or_else(|| "Unknown error opening TIFF".to_string());
             return Err(CodecError::InvalidFormat(format!(
                 "Failed to open TIFF: {}",
                 error_msg
@@ -902,6 +955,7 @@ impl TiffHandle {
         let tiff = TiffHandle {
             handle,
             _stream_data: StreamData::Read(stream_data),
+            messages,
         };
         Ok(tiff)
     }
@@ -979,9 +1033,21 @@ impl TiffHandle {
     /// Part of the typed TIFF field API surface (see [`TiffHandle::get_field_f32`]).
     #[allow(dead_code)]
     pub fn get_field_string(&self, tag: u32) -> Result<String, CodecError> {
-        let mut ptr: *const c_char = ptr::null();
-        let ret = unsafe { sys::TIFFGetField(self.handle, tag, &mut ptr as *mut *const c_char) };
-        if ret == 1 && !ptr.is_null() {
+        // A known ASCII tag is read as a bare pointer; an anonymous one (a tag
+        // libtiff did not know when it parsed the directory) is counted.
+        let ptr = match self.counted_field::<c_char>(tag) {
+            Some((_, ptr)) => ptr,
+            None => {
+                let mut ptr: *const c_char = ptr::null();
+                let field = unsafe { sys::TIFFFieldWithTag(self.handle, tag) };
+                if !field.is_null() && unsafe { sys::TIFFFieldPassCount(field) } == 0 {
+                    // SAFETY: an uncounted ASCII field takes a `char **`.
+                    unsafe { sys::TIFFGetField(self.handle, tag, &mut ptr as *mut *const c_char) };
+                }
+                ptr
+            }
+        };
+        if !ptr.is_null() {
             let cstr = unsafe { CStr::from_ptr(ptr) };
             Ok(cstr.to_string_lossy().into_owned())
         } else {
@@ -1000,6 +1066,7 @@ impl TiffHandle {
     pub fn set_directory(&self, index: u32) -> Result<(), CodecError> {
         let ret = unsafe { sys::TIFFSetDirectory(self.handle, index) };
         if ret == 1 {
+            geotiff_merge_tags(self.handle);
             Ok(())
         } else {
             Err(CodecError::Decode(format!(
@@ -1333,8 +1400,9 @@ impl TiffHandle {
         };
 
         if bytes_read < 0 {
-            let error_msg =
-                take_last_error().unwrap_or_else(|| format!("Failed to read tile {}", tile_index));
+            let error_msg = self
+                .take_last_error()
+                .unwrap_or_else(|| format!("Failed to read tile {}", tile_index));
             return Err(CodecError::Decode(error_msg));
         }
 
@@ -1362,7 +1430,8 @@ impl TiffHandle {
         };
 
         if bytes_read < 0 {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to read strip {}", strip_index));
             return Err(CodecError::Decode(error_msg));
         }
@@ -1417,38 +1486,29 @@ impl TiffHandle {
     ///
     /// Returns `CodecError::Encode` if `TIFFClientOpen` fails.
     pub fn from_write(bigtiff: bool) -> Result<Self, CodecError> {
-        install_error_handlers();
-
-        let _ = take_last_error();
-        let _ = take_last_warning();
-
+        let messages = Box::<Messages>::default();
         let stream_data = Box::new(MemoryWriteStreamData {
             buffer: Vec::new(),
             pos: 0,
         });
 
         let clientdata = &*stream_data as *const MemoryWriteStreamData as *mut c_void;
-
-        let name = CString::new("memory").unwrap();
-        let mode = CString::new(if bigtiff { "w8" } else { "w" }).unwrap();
-
-        let handle = unsafe {
-            sys::TIFFClientOpen(
-                name.as_ptr(),
-                mode.as_ptr(),
-                clientdata,
-                Some(tiff_read_proc_writable),
-                Some(tiff_write_proc_writable),
-                Some(tiff_seek_proc_writable),
-                Some(tiff_close_proc_writable),
-                Some(tiff_size_proc_writable),
-                None, // mapproc
-                None, // unmapproc
-            )
+        let procs = ClientProcs {
+            read: Some(tiff_read_proc_writable),
+            write: Some(tiff_write_proc_writable),
+            seek: Some(tiff_seek_proc_writable),
+            close: Some(tiff_close_proc_writable),
+            size: Some(tiff_size_proc_writable),
         };
+        let handle = client_open(
+            if bigtiff { "w8" } else { "w" },
+            clientdata,
+            &procs,
+            &messages,
+        );
 
         if handle.is_null() {
-            let error_msg = take_last_error()
+            let error_msg = Messages::take(&messages.error)
                 .unwrap_or_else(|| "Unknown error creating TIFF writer".to_string());
             return Err(CodecError::Encode(format!(
                 "Failed to create TIFF writer: {}",
@@ -1459,6 +1519,7 @@ impl TiffHandle {
         let tiff = TiffHandle {
             handle,
             _stream_data: StreamData::Write(stream_data),
+            messages,
         };
         Ok(tiff)
     }
@@ -1469,7 +1530,7 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error().unwrap_or_else(|| {
+            let error_msg = self.take_last_error().unwrap_or_else(|| {
                 format!("Failed to set TIFF tag {} to u16 value {}", tag, value)
             });
             Err(CodecError::Encode(error_msg))
@@ -1482,7 +1543,7 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error().unwrap_or_else(|| {
+            let error_msg = self.take_last_error().unwrap_or_else(|| {
                 format!("Failed to set TIFF tag {} to u32 value {}", tag, value)
             });
             Err(CodecError::Encode(error_msg))
@@ -1495,7 +1556,7 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error().unwrap_or_else(|| {
+            let error_msg = self.take_last_error().unwrap_or_else(|| {
                 format!("Failed to set TIFF tag {} to i32 value {}", tag, value)
             });
             Err(CodecError::Encode(error_msg))
@@ -1509,7 +1570,7 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error().unwrap_or_else(|| {
+            let error_msg = self.take_last_error().unwrap_or_else(|| {
                 format!("Failed to set TIFF tag {} to f32 value {}", tag, value)
             });
             Err(CodecError::Encode(error_msg))
@@ -1522,7 +1583,7 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error().unwrap_or_else(|| {
+            let error_msg = self.take_last_error().unwrap_or_else(|| {
                 format!("Failed to set TIFF tag {} to f64 value {}", tag, value)
             });
             Err(CodecError::Encode(error_msg))
@@ -1538,7 +1599,8 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to set TIFF tag {} as u8 array", tag));
             Err(CodecError::Encode(error_msg))
         }
@@ -1551,7 +1613,8 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to set TIFF tag {} as f32 array", tag));
             Err(CodecError::Encode(error_msg))
         }
@@ -1564,7 +1627,8 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to set TIFF tag {} as i16 array", tag));
             Err(CodecError::Encode(error_msg))
         }
@@ -1580,7 +1644,8 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to set TIFF tag {} as i32 array", tag));
             Err(CodecError::Encode(error_msg))
         }
@@ -1615,31 +1680,20 @@ impl TiffHandle {
     /// Read a SHORT array tag from the current IFD.
     ///
     /// libtiff returns variable-length SHORT arrays (e.g., GeoKeyDirectoryTag 34735)
-    /// via `TIFFGetField(tif, tag, &count, &ptr)` where count is `u16` and ptr
-    /// points to libtiff-owned memory. We copy into a `Vec` before returning.
+    /// via `TIFFGetField(tif, tag, &count, &ptr)`, with the count's width set by
+    /// the field definition (see [`TiffHandle::counted_field`]) and ptr pointing
+    /// to libtiff-owned memory. We copy into a `Vec` before returning.
     ///
     /// Part of the typed TIFF field API surface (see [`TiffHandle::get_field_f32`]).
     #[allow(dead_code)]
     pub fn get_field_u16_array(&self, tag: u32, _count: u16) -> Result<Vec<u16>, CodecError> {
-        let mut actual_count: u16 = 0;
-        let mut ptr: *const u16 = ptr::null();
-        let ret = unsafe {
-            sys::TIFFGetField(
-                self.handle,
-                tag,
-                &mut actual_count as *mut u16,
-                &mut ptr as *mut *const u16,
-            )
-        };
-        if ret == 1 && !ptr.is_null() {
-            let len = actual_count as usize;
-            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-            Ok(slice.to_vec())
-        } else {
-            Err(CodecError::Decode(format!(
+        match self.counted_field::<u16>(tag) {
+            // SAFETY: libtiff owns `count` values at `ptr` until the directory changes.
+            Some((count, ptr)) => Ok(unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec()),
+            None => Err(CodecError::Decode(format!(
                 "TIFF tag {} not found or not a u16 array",
                 tag
-            )))
+            ))),
         }
     }
 
@@ -1674,31 +1728,20 @@ impl TiffHandle {
     /// Read a DOUBLE array tag from the current IFD.
     ///
     /// libtiff returns variable-length DOUBLE arrays (e.g., GeoDoubleParamsTag 34736,
-    /// ModelTiepointTag 33922) via `TIFFGetField(tif, tag, &count, &ptr)` where
-    /// count is `u16` and ptr points to libtiff-owned memory.
+    /// ModelTiepointTag 33922) via `TIFFGetField(tif, tag, &count, &ptr)`, with the
+    /// count's width set by the field definition (see
+    /// [`TiffHandle::counted_field`]) and ptr pointing to libtiff-owned memory.
     ///
     /// Part of the typed TIFF field API surface (see [`TiffHandle::get_field_f32`]).
     #[allow(dead_code)]
     pub fn get_field_f64_array(&self, tag: u32, _count: u16) -> Result<Vec<f64>, CodecError> {
-        let mut actual_count: u16 = 0;
-        let mut ptr: *const f64 = ptr::null();
-        let ret = unsafe {
-            sys::TIFFGetField(
-                self.handle,
-                tag,
-                &mut actual_count as *mut u16,
-                &mut ptr as *mut *const f64,
-            )
-        };
-        if ret == 1 && !ptr.is_null() {
-            let len = actual_count as usize;
-            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-            Ok(slice.to_vec())
-        } else {
-            Err(CodecError::Decode(format!(
+        match self.counted_field::<f64>(tag) {
+            // SAFETY: libtiff owns `count` values at `ptr` until the directory changes.
+            Some((count, ptr)) => Ok(unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec()),
+            None => Err(CodecError::Decode(format!(
                 "TIFF tag {} not found or not a f64 array",
                 tag
-            )))
+            ))),
         }
     }
 
@@ -1711,7 +1754,8 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to set TIFF tag {} as u16 array", tag));
             Err(CodecError::Encode(error_msg))
         }
@@ -1726,7 +1770,8 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to set TIFF tag {} as f64 array", tag));
             Err(CodecError::Encode(error_msg))
         }
@@ -1744,7 +1789,8 @@ impl TiffHandle {
         if ret == 1 {
             Ok(())
         } else {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to set TIFF tag {} as string", tag));
             Err(CodecError::Encode(error_msg))
         }
@@ -1764,8 +1810,9 @@ impl TiffHandle {
         };
 
         if bytes_written < 0 {
-            let error_msg =
-                take_last_error().unwrap_or_else(|| format!("Failed to write tile {}", tile_index));
+            let error_msg = self
+                .take_last_error()
+                .unwrap_or_else(|| format!("Failed to write tile {}", tile_index));
             return Err(CodecError::Io(std::io::Error::other(error_msg)));
         }
 
@@ -1790,7 +1837,8 @@ impl TiffHandle {
         };
 
         if bytes_written < 0 {
-            let error_msg = take_last_error()
+            let error_msg = self
+                .take_last_error()
                 .unwrap_or_else(|| format!("Failed to write strip {}", strip_index));
             return Err(CodecError::Io(std::io::Error::other(error_msg)));
         }
@@ -1893,10 +1941,12 @@ impl TiffHandle {
     pub fn write_directory(&self) -> Result<(), CodecError> {
         let ret = unsafe { sys::TIFFWriteDirectory(self.handle) };
         if ret == 1 {
+            geotiff_merge_tags(self.handle);
             Ok(())
         } else {
-            let error_msg =
-                take_last_error().unwrap_or_else(|| "Failed to write TIFF directory".to_string());
+            let error_msg = self
+                .take_last_error()
+                .unwrap_or_else(|| "Failed to write TIFF directory".to_string());
             Err(CodecError::Encode(error_msg))
         }
     }
@@ -3491,5 +3541,83 @@ mod tests {
 
         let val = handle.read_tag_value(custom).unwrap();
         assert_eq!(val, serde_json::json!(-42));
+    }
+
+    /// A classic TIFF header whose first IFD offset is out of range.
+    const BAD_IFD: &[u8] = b"II\x2a\x00\xff\xff\xff\x00";
+    const BAD_IFD_MSG: &str = "Failed to read directory";
+    /// A BigTIFF signature with a classic header.
+    const BAD_HEADER: &[u8] = b"II\x2b\x00\x08\x00\x00\x00";
+    const BAD_HEADER_MSG: &str = "Cannot read TIFF header";
+
+    fn open_error(bytes: &[u8]) -> String {
+        match TiffHandle::from_bytes(bytes) {
+            Err(CodecError::InvalidFormat(msg)) => msg,
+            other => panic!("expected InvalidFormat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_libtiff_message_reaches_codec_error() {
+        assert!(open_error(BAD_IFD).contains(BAD_IFD_MSG));
+        assert!(open_error(BAD_HEADER).contains(BAD_HEADER_MSG));
+    }
+
+    #[test]
+    fn test_messages_are_per_handle() {
+        let valid = TiffHandle::from_bytes(&make_minimal_tiff()).unwrap();
+        // Fail a raw read on `valid` without consuming its message.
+        let mut buf = [0u8; 16];
+        let n = unsafe {
+            sys::TIFFReadEncodedTile(valid.handle, 9999, buf.as_mut_ptr().cast(), buf.len() as _)
+        };
+        assert_eq!(n, -1);
+
+        // Another handle's failure reports its own message and leaves
+        // `valid`'s in place.
+        assert!(open_error(BAD_IFD).contains(BAD_IFD_MSG));
+        let msg = valid.take_last_error().expect("valid keeps its own error");
+        assert!(!msg.contains(BAD_IFD_MSG), "{msg}");
+    }
+
+    #[test]
+    fn test_concurrent_opens_do_not_mix_messages() {
+        std::thread::scope(|scope| {
+            for t in 0..16 {
+                let (input, expected) = if t % 2 == 0 {
+                    (BAD_IFD, BAD_IFD_MSG)
+                } else {
+                    (BAD_HEADER, BAD_HEADER_MSG)
+                };
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        let msg = open_error(input);
+                        assert!(msg.contains(expected), "thread {t}: {msg}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn test_geotiff_tags_registered_after_write_directory() {
+        // libtiff resets the field table on each new directory; the GeoTIFF
+        // tags must still be settable in the second IFD.
+        let handle = TiffHandle::from_write(false).unwrap();
+        for (tag, value) in [
+            (tags::IMAGE_WIDTH, 1),
+            (tags::IMAGE_LENGTH, 1),
+            (tags::TILE_WIDTH, 16),
+            (tags::TILE_LENGTH, 16),
+        ] {
+            handle.set_field_u32(tag, value).unwrap();
+        }
+        handle.set_field_u16(tags::BITS_PER_SAMPLE, 8).unwrap();
+        handle.set_field_u16(tags::SAMPLES_PER_PIXEL, 1).unwrap();
+        handle.write_encoded_tile(0, &[0u8; 256]).unwrap();
+        handle.write_directory().unwrap();
+        handle
+            .set_field_f64_array(tags::MODEL_PIXEL_SCALE_TAG, &[0.5, 0.5, 0.0])
+            .unwrap();
     }
 }
