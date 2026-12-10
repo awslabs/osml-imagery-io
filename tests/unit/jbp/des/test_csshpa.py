@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 from aws.osml.io import StructureRegistry
 
-STRUCTURES_DIR = Path("data/structures")
+STRUCTURES_DIR = Path("crates/osml-imagery-io/structures")
 
 # Per spec, DESSHL is 0062 without CC_SOURCE, 0080 with it.
 _LEN_WITHOUT_CC = 62

@@ -2,8 +2,6 @@
 //!
 //! This module contains enumerations and basic types used throughout the library.
 
-use pyo3::prelude::*;
-
 use crate::error::{CodecError, Error};
 use crate::tensor::dlpack::{DLDataType, DLDataTypeCode};
 
@@ -11,7 +9,6 @@ use crate::tensor::dlpack::{DLDataType, DLDataTypeCode};
 ///
 /// Assets are classified into one of four categories based on their content type.
 /// This enumeration follows STAC (SpatioTemporal Asset Catalog) patterns.
-#[pyclass(eq, eq_int, hash, frozen, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AssetType {
     /// Raster image data (e.g., satellite imagery, aerial photos)
@@ -28,7 +25,6 @@ pub enum AssetType {
 ///
 /// This enumeration represents the various numeric types that can be used
 /// to store pixel values in imagery data.
-#[pyclass(eq, eq_int, frozen, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PixelType {
     /// Unsigned 8-bit integer (0-255)
@@ -51,7 +47,6 @@ pub enum PixelType {
     Complex64,
 }
 
-#[pymethods]
 impl PixelType {
     /// Convert to numpy dtype string.
     ///

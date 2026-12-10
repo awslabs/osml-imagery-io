@@ -33,12 +33,12 @@ use crate::error::CodecError;
 use crate::jbp::image::nc_encoder::UncompressedBlockEncoder;
 use crate::jbp::image::types::InterleaveMode;
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 use crate::j2k::J2KEncodingHints;
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 use crate::jbp::image::j2k_encoder::Jpeg2000BlockEncoder;
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 use crate::jbp::image::jpeg_encoder::JpegNitfBlockEncoder;
 
 /// Convert a byte buffer from native-endian to big-endian.
@@ -168,12 +168,13 @@ pub trait BlockEncoder: Send + Sync {
 ///
 /// # Supported Compression Types
 /// - `NC`: Uncompressed imagery
-/// - `C3`: JPEG DCT (requires `libjpeg-turbo` feature)
-/// - `M3`: JPEG DCT with mask (requires `libjpeg-turbo` feature)
-/// - `I1`: Downsampled JPEG (requires `libjpeg-turbo` feature)
-/// - `C8`: JPEG 2000 Part 1 (requires `openjpeg` feature)
-/// - `CD`: JPEG 2000 Part 15 HTJ2K (requires `openjpeg` feature)
+/// - `C3`: JPEG DCT (requires `jpeg` feature)
+/// - `M3`: JPEG DCT with mask (requires `jpeg` feature)
+/// - `I1`: Downsampled JPEG (requires `jpeg` feature)
+/// - `C8`: JPEG 2000 Part 1 (requires `jpeg2000` feature)
+/// - `CD`: JPEG 2000 Part 15 HTJ2K (requires `jpeg2000` feature)
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "jpeg2000"), allow(unused_variables))] // `is_signed` is J2K-only
 pub fn create_block_encoder(
     ic: &str,
     nrows: u32,
@@ -184,16 +185,16 @@ pub fn create_block_encoder(
     imode: InterleaveMode,
     nppbh: u32,
     nppbv: u32,
-    #[cfg(feature = "openjpeg")] j2k_hints: Option<&J2KEncodingHints>,
-    #[cfg(not(feature = "openjpeg"))] _j2k_hints: Option<&()>,
-    #[cfg(feature = "libjpeg-turbo")] jpeg_comrat: Option<&str>,
-    #[cfg(not(feature = "libjpeg-turbo"))] _jpeg_comrat: Option<&str>,
+    #[cfg(feature = "jpeg2000")] j2k_hints: Option<&J2KEncodingHints>,
+    #[cfg(not(feature = "jpeg2000"))] _j2k_hints: Option<&()>,
+    #[cfg(feature = "jpeg")] jpeg_comrat: Option<&str>,
+    #[cfg(not(feature = "jpeg"))] _jpeg_comrat: Option<&str>,
 ) -> Result<Box<dyn BlockEncoder>, CodecError> {
     match ic.trim() {
         "NC" => Ok(Box::new(UncompressedBlockEncoder::new(
             nrows, ncols, nbands, nbpp, imode, nppbh, nppbv,
         ))),
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         "C3" | "M3" => {
             let encoder = JpegNitfBlockEncoder::new(
                 ic.trim(),
@@ -208,7 +209,7 @@ pub fn create_block_encoder(
             )?;
             Ok(Box::new(encoder))
         }
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         "I1" => {
             // I1 is a single-block downsampled JPEG with dimension constraint
             let encoder = JpegNitfBlockEncoder::new(
@@ -224,12 +225,12 @@ pub fn create_block_encoder(
             )?;
             Ok(Box::new(encoder))
         }
-        #[cfg(not(feature = "libjpeg-turbo"))]
+        #[cfg(not(feature = "jpeg"))]
         "C3" | "M3" | "I1" => Err(CodecError::Unsupported(format!(
-            "JPEG DCT compression (IC='{}') requires the 'libjpeg-turbo' feature to be enabled.",
+            "JPEG DCT compression (IC='{}') requires the 'jpeg' feature to be enabled.",
             ic.trim()
         ))),
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         "C8" => {
             let hints = j2k_hints.cloned().unwrap_or_default();
             let encoder = Jpeg2000BlockEncoder::new(
@@ -237,7 +238,7 @@ pub fn create_block_encoder(
             )?;
             Ok(Box::new(encoder))
         }
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         "CD" => {
             let hints = j2k_hints
                 .cloned()
@@ -251,9 +252,9 @@ pub fn create_block_encoder(
             )?;
             Ok(Box::new(encoder))
         }
-        #[cfg(not(feature = "openjpeg"))]
+        #[cfg(not(feature = "jpeg2000"))]
         "C8" | "CD" => Err(CodecError::Unsupported(format!(
-            "JPEG 2000 compression (IC='{}') requires the 'openjpeg' feature to be enabled.",
+            "JPEG 2000 compression (IC='{}') requires the 'jpeg2000' feature to be enabled.",
             ic.trim()
         ))),
         _ => Err(CodecError::Unsupported(format!(
@@ -301,7 +302,7 @@ mod tests {
         use crate::tensor::DlTensor;
 
         #[test]
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         fn c8_returns_encoder() {
             let result = create_block_encoder(
                 "C8",
@@ -322,7 +323,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg(not(feature = "openjpeg"))]
+        #[cfg(not(feature = "jpeg2000"))]
         fn c8_without_feature_returns_error() {
             let result = create_block_encoder(
                 "C8",
@@ -340,7 +341,7 @@ mod tests {
             assert!(result.is_err());
             match result {
                 Err(CodecError::Unsupported(msg)) => {
-                    assert!(msg.contains("openjpeg"));
+                    assert!(msg.contains("jpeg2000"));
                 }
                 _ => panic!("Expected Unsupported error"),
             }
@@ -348,7 +349,7 @@ mod tests {
 
         #[test]
         fn nc_returns_encoder() {
-            #[cfg(feature = "openjpeg")]
+            #[cfg(feature = "jpeg2000")]
             let result = create_block_encoder(
                 "NC",
                 64,
@@ -362,7 +363,7 @@ mod tests {
                 None,
                 None,
             );
-            #[cfg(not(feature = "openjpeg"))]
+            #[cfg(not(feature = "jpeg2000"))]
             let result = create_block_encoder(
                 "NC",
                 64,
@@ -384,7 +385,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         fn cd_returns_encoder() {
             let result = create_block_encoder(
                 "CD",
@@ -412,7 +413,7 @@ mod tests {
 
         #[test]
         fn unsupported_ic_returns_error() {
-            #[cfg(feature = "openjpeg")]
+            #[cfg(feature = "jpeg2000")]
             let result = create_block_encoder(
                 "XX",
                 64,
@@ -426,7 +427,7 @@ mod tests {
                 None,
                 None,
             );
-            #[cfg(not(feature = "openjpeg"))]
+            #[cfg(not(feature = "jpeg2000"))]
             let result = create_block_encoder(
                 "XX",
                 64,
@@ -451,7 +452,7 @@ mod tests {
 
         #[test]
         fn nc_with_whitespace_is_trimmed() {
-            #[cfg(feature = "openjpeg")]
+            #[cfg(feature = "jpeg2000")]
             let result = create_block_encoder(
                 "  NC  ",
                 64,
@@ -465,7 +466,7 @@ mod tests {
                 None,
                 None,
             );
-            #[cfg(not(feature = "openjpeg"))]
+            #[cfg(not(feature = "jpeg2000"))]
             let result = create_block_encoder(
                 "  NC  ",
                 64,
@@ -483,7 +484,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         fn c3_returns_encoder() {
             let result = create_block_encoder(
                 "C3",
@@ -504,7 +505,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         fn m3_returns_encoder() {
             let result = create_block_encoder(
                 "M3",
@@ -525,7 +526,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         fn i1_returns_encoder() {
             let result = create_block_encoder(
                 "I1",
@@ -546,7 +547,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         fn i1_dimension_constraint_error() {
             // I1 requires dimensions ≤2048×2048
             let result = create_block_encoder(
@@ -572,7 +573,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg(not(feature = "libjpeg-turbo"))]
+        #[cfg(not(feature = "jpeg"))]
         fn c3_without_feature_returns_error() {
             let result = create_block_encoder(
                 "C3",
@@ -590,7 +591,7 @@ mod tests {
             assert!(result.is_err());
             match result {
                 Err(CodecError::Unsupported(msg)) => {
-                    assert!(msg.contains("libjpeg-turbo"));
+                    assert!(msg.contains("'jpeg'"));
                 }
                 _ => panic!("Expected Unsupported error"),
             }
@@ -850,7 +851,6 @@ mod property_tests {
                 self.pixel_value_type(),
                 &block_data,
             )
-            .map_err(Into::into)
         }
 
         fn num_resolution_levels(&self) -> u32 {

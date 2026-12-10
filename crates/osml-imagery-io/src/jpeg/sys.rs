@@ -1030,7 +1030,7 @@ extern "C" {
 // libjpeg-turbo provides separate 12-bit libraries (libjpeg12.so) that can be
 // linked for 12-bit support. The API is identical but uses 16-bit sample types.
 
-#[cfg(feature = "libjpeg-turbo-12bit")]
+#[cfg(feature = "jpeg-12bit")]
 #[cfg_attr(not(feature = "static"), link(name = "jpeg12"))]
 extern "C" {
     /// Write 12-bit scanlines.
@@ -1171,6 +1171,7 @@ mod tests {
     /// These structs are NOT affected by the JPEG_LIB_VERSION bug — they
     /// should PASS on both unfixed and fixed code.
     #[test]
+    #[cfg(all(feature = "jpeg2000", feature = "tiff"))]
     fn test_j2k_tiff_ffi_struct_sizes() {
         use crate::j2k::sys::{
             opj_cparameters_t, opj_dparameters_t, opj_image_cmptparm_t, opj_image_comp_t,

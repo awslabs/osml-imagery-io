@@ -7,7 +7,7 @@
 //!
 //! Definitions are searched in the following order (later overrides earlier):
 //! 1. Built-in definitions compiled into the library (lowest priority)
-//! 2. Package data directory: `$CARGO_MANIFEST_DIR/data/structures/`
+//! 2. Package data directory: `$CARGO_MANIFEST_DIR/structures/`
 //! 3. Paths from `OSML_IO_STRUCTURE_PATH` environment variable
 //! 4. Runtime-registered definitions (highest priority)
 //!
@@ -100,7 +100,7 @@ impl StructureRegistry {
     /// Create registry with default search paths.
     ///
     /// Default search paths include:
-    /// 1. Package data directory (`data/structures/` relative to crate root)
+    /// 1. Package data directory (`structures/` relative to crate root)
     /// 2. Paths from `OSML_IO_STRUCTURE_PATH` environment variable
     pub fn new() -> Self {
         let mut registry = Self {
@@ -111,7 +111,7 @@ impl StructureRegistry {
 
         // Add package data directory (relative to crate root)
         if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
-            let package_data = PathBuf::from(manifest_dir).join("data").join("structures");
+            let package_data = PathBuf::from(manifest_dir).join("structures");
             if package_data.exists() {
                 registry.search_paths.push(package_data);
             }
@@ -835,7 +835,7 @@ seq:
 
 /// Integration tests that validate all shipped .ksy files parse successfully.
 ///
-/// These tests load every .ksy file from data/structures/ and verify
+/// These tests load every .ksy file from structures/ and verify
 /// compatibility with the parser. They catch regressions when new
 /// definitions are added or the parser changes.
 #[cfg(test)]
@@ -844,10 +844,10 @@ mod ksy_integration_tests {
     use crate::parser::definition::DefinitionLoader;
     use std::path::PathBuf;
 
-    /// Returns the path to data/structures/ relative to the crate root.
+    /// Returns the path to structures/ relative to the crate root.
     fn structures_dir() -> PathBuf {
         let manifest = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
-        PathBuf::from(manifest).join("data").join("structures")
+        PathBuf::from(manifest).join("structures")
     }
 
     /// Collect all .ksy files recursively under a directory.
@@ -936,7 +936,7 @@ mod ksy_integration_tests {
             known_failures_seen,
             KNOWN_PARSE_FAILURES.len() as u32,
             "Expected {} known parse failures but saw {}. \
-             A known-failure file may have been removed from data/structures/.",
+             A known-failure file may have been removed from structures/.",
             KNOWN_PARSE_FAILURES.len(),
             known_failures_seen
         );
@@ -1039,7 +1039,7 @@ mod ksy_integration_tests {
             known_issues_seen,
             KNOWN_TYPE_REF_ISSUES.len() as u32,
             "Expected {} known type-ref issues but saw {}. \
-             A known-issue file may have been removed from data/structures/.",
+             A known-issue file may have been removed from structures/.",
             KNOWN_TYPE_REF_ISSUES.len(),
             known_issues_seen
         );

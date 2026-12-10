@@ -44,7 +44,7 @@ impl FromStr for PixelValueType {
 
 impl PixelValueType {
     /// Convert to PVTYPE string for writing (3 characters, space-padded).
-    pub fn to_str(&self) -> &'static str {
+    pub fn to_str(self) -> &'static str {
         match self {
             PixelValueType::UnsignedInt => "INT",
             PixelValueType::SignedInt => "SI ",
@@ -55,7 +55,7 @@ impl PixelValueType {
     }
 
     /// Convert to `PixelType` based on NBPP (number of bits per pixel).
-    pub fn to_pixel_type(&self, nbpp: u8) -> PixelType {
+    pub fn to_pixel_type(self, nbpp: u8) -> PixelType {
         match self {
             PixelValueType::UnsignedInt => match nbpp {
                 1..=8 => PixelType::UInt8,
@@ -127,7 +127,7 @@ impl FromStr for ImageRepresentation {
 
 impl ImageRepresentation {
     /// Convert to IREP string for writing (8 characters, space-padded).
-    pub fn to_str(&self) -> &'static str {
+    pub fn to_str(self) -> &'static str {
         match self {
             ImageRepresentation::Mono => "MONO    ",
             ImageRepresentation::Rgb => "RGB     ",
@@ -179,7 +179,7 @@ impl InterleaveMode {
     }
 
     /// Convert to IMODE character for writing.
-    pub fn to_char(&self) -> char {
+    pub fn to_char(self) -> char {
         match self {
             InterleaveMode::B => 'B',
             InterleaveMode::P => 'P',
@@ -222,7 +222,7 @@ impl PixelJustification {
     ///
     /// # Returns
     /// The PJUST field value as a single character.
-    pub fn to_char(&self) -> char {
+    pub fn to_char(self) -> char {
         match self {
             PixelJustification::Right => 'R',
             PixelJustification::Left => 'L',

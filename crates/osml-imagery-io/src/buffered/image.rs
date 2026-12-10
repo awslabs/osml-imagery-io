@@ -273,14 +273,31 @@ impl BufferedImageAssetProvider {
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if `source`
     /// has a zero dimension or band count.
     pub fn from_provider(key: &str, source: Arc<dyn ImageAssetProvider>) -> crate::Result<Self> {
-        Ok(Self::from_provider_blocked(key, source, None, None)?)
+        Self::from_provider_blocked(key, source, None, None)
     }
 
-    /// [`from_provider`](Self::from_provider) with an optional different
-    /// block size, for Python's `from_provider(block_width=, block_height=)`.
-    /// A source block size of 0 (one block for the whole image) becomes the
-    /// image size.
-    pub(crate) fn from_provider_blocked(
+    /// [`from_provider`](Self::from_provider) with a different block size.
+    /// `None` keeps the source's block width or height; a source block size of
+    /// 0 (one block for the whole image) becomes the image size.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_provider`](Self::from_provider).
+    pub fn from_provider_blocked(
+        key: &str,
+        source: Arc<dyn ImageAssetProvider>,
+        block_width: Option<u32>,
+        block_height: Option<u32>,
+    ) -> crate::Result<Self> {
+        Ok(Self::from_provider_blocked_inner(
+            key,
+            source,
+            block_width,
+            block_height,
+        )?)
+    }
+
+    fn from_provider_blocked_inner(
         key: &str,
         source: Arc<dyn ImageAssetProvider>,
         block_width: Option<u32>,
@@ -335,6 +352,22 @@ impl BufferedImageAssetProvider {
 
     /// The true size `[bands, rows, cols]` of block `(block_row, block_col)`: edge
     /// blocks are smaller than the nominal block size.
+    /// The true `[bands, rows, cols]` shape of one block — smaller than the
+    /// nominal block size at the right and bottom edges. This is the shape
+    /// [`set_block`](Self::set_block) requires.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfRange`](crate::ErrorKind::OutOfRange) for a block
+    /// outside the grid.
+    pub fn block_shape_at(&self, block_row: u32, block_col: u32) -> crate::Result<[u32; 3]> {
+        let c = &self.config;
+        if block_row >= c.num_blocks_vertical() || block_col >= c.num_blocks_horizontal() {
+            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0).into());
+        }
+        Ok(self.block_dims(block_row, block_col))
+    }
+
     pub(crate) fn block_dims(&self, block_row: u32, block_col: u32) -> [u32; 3] {
         let c = &self.config;
         let rows = c.block_height.min(c.num_rows - block_row * c.block_height);
@@ -374,7 +407,11 @@ impl BufferedImageAssetProvider {
     /// # Errors
     /// `InvalidBlockCoordinates` for a block outside the grid; `InvalidInput` for a
     /// dtype or shape mismatch or a non-CPU tensor.
-    pub fn set_block(
+    pub fn set_block(&self, block_row: u32, block_col: u32, tensor: DlTensor) -> crate::Result<()> {
+        Ok(self.set_block_inner(block_row, block_col, tensor)?)
+    }
+
+    fn set_block_inner(
         &self,
         block_row: u32,
         block_col: u32,
@@ -407,7 +444,11 @@ impl BufferedImageAssetProvider {
     ///
     /// # Errors
     /// `InvalidInput` for a dtype or shape mismatch or a non-CPU tensor.
-    pub fn set_full_image(&self, tensor: DlTensor) -> Result<(), CodecError> {
+    pub fn set_full_image(&self, tensor: DlTensor) -> crate::Result<()> {
+        Ok(self.set_full_image_inner(tensor)?)
+    }
+
+    fn set_full_image_inner(&self, tensor: DlTensor) -> Result<(), CodecError> {
         let c = &self.config;
         self.check_tensor(&tensor, [c.num_bands, c.num_rows, c.num_columns])?;
 
@@ -552,6 +593,7 @@ impl BufferedImageAssetProvider {
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // callers are format tests, absent from minimal feature builds
 impl BufferedImageAssetProvider {
     /// Test-only: `set_block` from native-endian bytes of the block's true shape.
     pub(crate) fn set_block_bytes(
@@ -566,7 +608,7 @@ impl BufferedImageAssetProvider {
         }
         let shape = self.block_dims(block_row, block_col);
         let t = DlTensor::block_from_bytes(shape, c.pixel_type, data)?;
-        self.set_block(block_row, block_col, t)
+        self.set_block_inner(block_row, block_col, t)
     }
 
     /// Test-only: `set_full_image` from native-endian bytes of the image's shape.
@@ -574,7 +616,7 @@ impl BufferedImageAssetProvider {
         let c = &self.config;
         let shape = [c.num_bands, c.num_rows, c.num_columns];
         let t = DlTensor::block_from_bytes(shape, c.pixel_type, data)?;
-        self.set_full_image(t)
+        self.set_full_image_inner(t)
     }
 }
 
@@ -695,8 +737,7 @@ impl ImageAssetProvider for BufferedImageAssetProvider {
                     block.block_shape(),
                     self.config.pixel_type,
                     bands,
-                )
-                .map_err(Into::into);
+                );
             }
         }
 
@@ -734,8 +775,7 @@ impl ImageAssetProvider for BufferedImageAssetProvider {
         );
         if !assembler.has_block(block_row, block_col) {
             // Block is entirely outside the source extent: all pad.
-            return DlTensor::filled_block(out_shape, self.config.pixel_type, &pad)
-                .map_err(Into::into);
+            return DlTensor::filled_block(out_shape, self.config.pixel_type, &pad);
         }
 
         // Assemble from the source grid, then copy the overlap (the whole tile, or
@@ -917,17 +957,17 @@ mod tests {
         let full = DlTensor::zeros([1, 16, 16], PixelType::UInt8);
         assert!(matches!(
             provider.set_block(0, 0, full),
-            Err(CodecError::InvalidInput(_))
+            Err(e) if e.kind() == crate::ErrorKind::InvalidInput
         ));
         let wrong_type = DlTensor::zeros([1, 10, 16], PixelType::UInt16);
         assert!(matches!(
             provider.set_block(0, 0, wrong_type),
-            Err(CodecError::InvalidInput(_))
+            Err(e) if e.kind() == crate::ErrorKind::InvalidInput
         ));
         let out_of_grid = DlTensor::zeros([1, 10, 4], PixelType::UInt8);
         assert!(matches!(
             provider.set_block(1, 0, out_of_grid),
-            Err(CodecError::InvalidBlockCoordinates(..))
+            Err(e) if e.kind() == crate::ErrorKind::OutOfRange
         ));
         provider
             .set_block(0, 1, DlTensor::zeros([1, 10, 4], PixelType::UInt8))

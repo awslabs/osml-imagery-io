@@ -22,6 +22,10 @@ impl DlTensor {
 
     /// Copies `data` (native-endian `[bands, rows, cols]` bytes of `ty`) into a new
     /// aligned tensor. `InvalidInput` if a dimension is 0 or the length is wrong.
+    #[cfg_attr(
+        not(any(feature = "jpeg2000", all(feature = "nitf", feature = "jpeg"))),
+        allow(dead_code)
+    )]
     pub(crate) fn block_from_bytes(shape: [u32; 3], ty: PixelType, data: &[u8]) -> Result<Self> {
         DlTensor::from_bytes(usize_shape(shape), ty, data)
     }
@@ -112,12 +116,11 @@ pub(crate) fn select_bands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::CodecError;
 
     #[test]
     fn for_block_rejects_zero_dimension() {
         let err = DlTensor::for_block([1, 0, 4], PixelType::UInt8).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidInput(_)));
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -144,15 +147,15 @@ mod tests {
         let bsq = vec![0u8; 8];
         assert!(matches!(
             select_bands(&bsq, [2, 2, 2], PixelType::UInt8, Some(&[2])),
-            Err(CodecError::InvalidInput(_))
+            Err(e) if e.kind() == crate::ErrorKind::InvalidInput
         ));
         assert!(matches!(
             select_bands(&bsq, [2, 2, 2], PixelType::UInt8, Some(&[])),
-            Err(CodecError::InvalidInput(_))
+            Err(e) if e.kind() == crate::ErrorKind::InvalidInput
         ));
         assert!(matches!(
             select_bands(&bsq[..7], [2, 2, 2], PixelType::UInt8, None),
-            Err(CodecError::InvalidInput(_))
+            Err(e) if e.kind() == crate::ErrorKind::InvalidInput
         ));
     }
 

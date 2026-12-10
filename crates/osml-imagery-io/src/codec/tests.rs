@@ -466,7 +466,7 @@ fn nitf_nc_whole_block_imode_s() {
 
 // ── decode_tile == get_block: TIFF ──────────────────────────────────────────────
 
-#[cfg(feature = "libtiff")]
+#[cfg(feature = "tiff")]
 mod tiff {
     use super::*;
     use crate::tiff::{TIFFDatasetReader, TIFFDatasetWriter};
@@ -567,7 +567,7 @@ mod tiff {
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("data/unit")
+        .join("../../data/unit")
         .join(name)
 }
 
@@ -576,9 +576,9 @@ fn fixture_images(name: &str) -> (Vec<u8>, Vec<Arc<dyn ImageAssetProvider>>) {
     let buffer = OwnedBuffer::from_vec(file.clone());
     let reader: Box<dyn DatasetReaderImpl> = match Path::new(name).extension().unwrap().to_str() {
         Some("ntf") | Some("nsif") => Box::new(JBPDatasetReader::from_buffer(buffer).unwrap()),
-        #[cfg(feature = "libtiff")]
+        #[cfg(feature = "tiff")]
         Some("tif") => Box::new(crate::tiff::TIFFDatasetReader::from_buffer(buffer).unwrap()),
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         Some("j2k") => Box::new(crate::j2k::J2KDatasetReader::from_buffer(buffer).unwrap()),
         Some("dt1") => Box::new(crate::dted::DTEDDatasetReader::from_buffer(buffer).unwrap()),
         other => panic!("no reader for {other:?}"),
@@ -624,7 +624,7 @@ fn fixture_nitf_imode_s() {
     }
 }
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 #[test]
 fn fixture_nitf_j2k() {
     for index in check_fixture("nitf21-64x64-3band-8bit-j2k.ntf") {
@@ -632,7 +632,7 @@ fn fixture_nitf_j2k() {
     }
 }
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 #[test]
 fn fixture_nitf_jpeg() {
     let (_, images) = fixture_images("nitf21-64x64-3band-8bit-jpeg.ntf");
@@ -642,7 +642,7 @@ fn fixture_nitf_jpeg() {
     }
 }
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 #[test]
 fn fixture_j2k_tile_parts_are_fragments() {
     for name in [
@@ -667,7 +667,7 @@ fn fixture_j2k_tile_parts_are_fragments() {
     assert!(parts.windows(2).any(|w| w[0].end != w[1].start));
 }
 
-#[cfg(feature = "libtiff")]
+#[cfg(feature = "tiff")]
 #[test]
 fn fixture_tiff() {
     let index = check_fixture("tiff-256x256-1band-8bit-tiled-deflate.tif").remove(0);

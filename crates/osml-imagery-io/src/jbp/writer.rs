@@ -1481,6 +1481,11 @@ impl JBPDatasetWriter {
     /// # Errors
     /// Returns an error if encoding fails or if the compression type is unsupported.
     /// Returns MissingBlocks error if non-masked IC is used with sparse data.
+    // Without `jpeg` the masked-JPEG branch returns `Unsupported` before using its locals.
+    #[cfg_attr(
+        not(feature = "jpeg"),
+        allow(unused_variables, unused_mut, unreachable_code)
+    )]
     fn encode_image_with_block_encoder(
         provider: &dyn ImageAssetProvider,
         hints: &EncodingHints,
@@ -1520,7 +1525,7 @@ impl JBPDatasetWriter {
 
         // Create the block encoder based on IC code (use underlying compression for masked)
         // Skip for masked compressed images - we'll create per-block encoders later
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         let encoder: Option<Box<dyn crate::jbp::image::encoder::BlockEncoder>> =
             if is_masked_compressed {
                 None
@@ -1540,7 +1545,7 @@ impl JBPDatasetWriter {
                 )?)
             };
 
-        #[cfg(not(feature = "openjpeg"))]
+        #[cfg(not(feature = "jpeg2000"))]
         let encoder: Option<Box<dyn crate::jbp::image::encoder::BlockEncoder>> =
             if is_masked_compressed {
                 None
@@ -1657,7 +1662,7 @@ impl JBPDatasetWriter {
                             let block_height = shape[1];
                             let block_width = shape[2];
 
-                            #[cfg(feature = "libjpeg-turbo")]
+                            #[cfg(feature = "jpeg")]
                             let mut block_encoder = create_block_encoder(
                                 &encoding_ic,
                                 block_height, // Single block = block dimensions
@@ -1672,12 +1677,12 @@ impl JBPDatasetWriter {
                                 hints.comrat.as_deref(),
                             )?;
 
-                            #[cfg(not(feature = "libjpeg-turbo"))]
+                            #[cfg(not(feature = "jpeg"))]
                             return Err(CodecError::Unsupported(
-                                "JPEG DCT compression (IC=M3) requires the 'libjpeg-turbo' feature to be enabled.".into()
+                                "JPEG DCT compression (IC=M3) requires the 'jpeg' feature to be enabled.".into()
                             ));
 
-                            #[cfg(feature = "libjpeg-turbo")]
+                            #[cfg(feature = "jpeg")]
                             {
                                 // Encode the single block (tile 0,0 in this single-tile image)
                                 block_encoder.encode_block(0, 0, tile_data, shape)?;
@@ -1740,7 +1745,7 @@ impl JBPDatasetWriter {
                             //
                             // OpenJPEG requires: min_dim >= 2^decomposition_levels
                             // So: decomposition_levels <= floor(log2(min_dim))
-                            #[cfg(feature = "openjpeg")]
+                            #[cfg(feature = "jpeg2000")]
                             let block_hints = {
                                 use crate::j2k::comrat::J2KEncodingHints;
 
@@ -1767,7 +1772,7 @@ impl JBPDatasetWriter {
                                 })
                             };
 
-                            #[cfg(feature = "openjpeg")]
+                            #[cfg(feature = "jpeg2000")]
                             let mut block_encoder = create_block_encoder(
                                 &encoding_ic,
                                 block_height, // Single tile = block dimensions
@@ -1782,7 +1787,7 @@ impl JBPDatasetWriter {
                                 hints.comrat.as_deref(),
                             )?;
 
-                            #[cfg(not(feature = "openjpeg"))]
+                            #[cfg(not(feature = "jpeg2000"))]
                             let mut block_encoder = create_block_encoder(
                                 &encoding_ic,
                                 block_height,
@@ -2947,7 +2952,6 @@ mod tests {
         ) -> crate::Result<DlTensor> {
             let len = self.data.len() as u32;
             DlTensor::block_from_bytes([1, 1, len], self.pixel_value_type(), &self.data.clone())
-                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -3679,7 +3683,6 @@ mod tests {
             _bands: Option<&[u32]>,
         ) -> crate::Result<DlTensor> {
             DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
-                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -4924,7 +4927,10 @@ mod tests {
         use crate::owned_buffer::OwnedBuffer;
         use crate::traits::DatasetReaderImpl;
 
-        const FIXTURE: &str = "data/unit/nitf21-8x8-1band-8bit-file-get_all.ntf";
+        const FIXTURE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/unit/nitf21-8x8-1band-8bit-file-get_all.ntf"
+        );
         let path = Path::new(FIXTURE);
         if !path.exists() {
             eprintln!("skipping: {} not found", FIXTURE);
@@ -5278,7 +5284,6 @@ mod property_tests {
         ) -> crate::Result<DlTensor> {
             let len = self.data.len() as u32;
             DlTensor::block_from_bytes([1, 1, len], self.pixel_value_type(), &self.data.clone())
-                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -5908,7 +5913,6 @@ mod bugfix_tests {
             _bands: Option<&[u32]>,
         ) -> crate::Result<DlTensor> {
             DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
-                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -6279,7 +6283,6 @@ mod metadata_writing_tests {
             _bands: Option<&[u32]>,
         ) -> crate::Result<DlTensor> {
             DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
-                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1

@@ -42,22 +42,22 @@ pub use comrat::{generate_comrat, hints_to_comrat, J2KComrat, J2KEncodingHints};
 
 // Standalone reader/writer types
 pub use image::J2KImageAssetProvider;
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 pub use reader::J2KDatasetReader;
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 pub use writer::J2KDatasetWriter;
 
 // OpenJPEG implementation (feature-gated)
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 pub(crate) mod sys;
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 pub(crate) mod ffi;
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 mod openjpeg;
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 pub use openjpeg::{get_j2k_codec, OpenJpegCodec, OpenJpegEncodeState};
 
 /// Decodes one JPEG 2000 chunk (see [`crate::codec::decode_tile`]).
@@ -66,7 +66,7 @@ pub use openjpeg::{get_j2k_codec, OpenJpegCodec, OpenJpegEncodeState};
 /// order; they are framed as a single-tile codestream (every part's `Isot` patched,
 /// SIZ rewritten to the tile's true extent). Without one, the chunk is a complete
 /// codestream.
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 pub(crate) fn decode_j2k_chunk(
     p: &crate::codec::J2kParams,
     bytes: &[u8],
@@ -126,5 +126,9 @@ pub(crate) fn decode_j2k_chunk(
             expected
         )));
     }
-    crate::tensor::DlTensor::block_from_bytes(shape, pixel_type, &result.data)
+    Ok(crate::tensor::DlTensor::block_from_bytes(
+        shape,
+        pixel_type,
+        &result.data,
+    )?)
 }

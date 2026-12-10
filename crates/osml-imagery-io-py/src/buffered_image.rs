@@ -7,15 +7,13 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::bindings::callback_provider::{
-    is_duck_typed_image_provider, PyCallbackImageAssetProvider,
-};
-use crate::bindings::tensor::{ingest_block, tensor_to_numpy};
-use crate::bindings::{PyImageAssetProvider, PyMetadataProvider};
-use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
-use crate::error::CodecError;
-use crate::traits::{AssetMetadata, ImageAssetProvider};
-use crate::types::{AssetType, PixelType};
+use crate::callback_provider::{is_duck_typed_image_provider, PyCallbackImageAssetProvider};
+use crate::error::to_py_err;
+use crate::tensor::{ingest_block, tensor_to_numpy};
+use crate::{PyAssetType, PyPixelType};
+use crate::{PyImageAssetProvider, PyMetadataProvider};
+use osml_imagery_io::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
+use osml_imagery_io::{AssetMetadata, ImageAssetProvider};
 
 /// Constructs image assets entirely in memory.
 ///
@@ -142,7 +140,7 @@ impl PyBufferedImageAssetProvider {
         num_bands=1,
         block_width=256,
         block_height=256,
-        pixel_type=PixelType::UInt8,
+        pixel_type=PyPixelType::UInt8,
         num_bits_per_pixel=None,
         actual_bits_per_pixel=None,
         metadata=None,
@@ -157,7 +155,7 @@ impl PyBufferedImageAssetProvider {
         num_bands: u32,
         block_width: u32,
         block_height: u32,
-        pixel_type: PixelType,
+        pixel_type: PyPixelType,
         num_bits_per_pixel: Option<u32>,
         actual_bits_per_pixel: Option<u32>,
         metadata: Option<&PyMetadataProvider>,
@@ -167,7 +165,7 @@ impl PyBufferedImageAssetProvider {
         let mut config = MemoryImageConfig::new(num_columns, num_rows)
             .with_bands(num_bands)
             .with_block_size(block_width, block_height)
-            .with_pixel_type(pixel_type);
+            .with_pixel_type(pixel_type.into());
 
         if let Some(nbpp) = num_bits_per_pixel {
             config = config.with_bits_per_pixel(nbpp);
@@ -279,7 +277,8 @@ impl PyBufferedImageAssetProvider {
             src,
             block_width,
             block_height,
-        )?;
+        )
+        .map_err(to_py_err)?;
         if let Some(m) = metadata {
             buffered = buffered.with_metadata(m.inner().clone());
         }
@@ -326,7 +325,7 @@ impl PyBufferedImageAssetProvider {
         let c = self.inner.config();
         let shape = [c.num_bands, c.num_rows, c.num_columns].map(|d| d as usize);
         let tensor = ingest_block(data, shape, c.pixel_type)?;
-        self.inner.set_full_image(tensor)?;
+        self.inner.set_full_image(tensor).map_err(to_py_err)?;
         Ok(())
     }
 
@@ -367,18 +366,17 @@ impl PyBufferedImageAssetProvider {
     ///         provider.set_block(row, col, block)
     /// ```
     fn set_block(&self, block_row: u32, block_col: u32, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        // Coordinates are checked first so an out-of-grid block reports
-        // `InvalidBlockCoordinates`, and the true edge-block shape is known.
-        let c = self.inner.config();
-        if block_row >= c.num_blocks_vertical() || block_col >= c.num_blocks_horizontal() {
-            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0).into());
-        }
+        // The shape is looked up first, so an out-of-grid block reports its
+        // coordinates (`IndexError`) before the data is examined.
         let shape = self
             .inner
-            .block_dims(block_row, block_col)
+            .block_shape_at(block_row, block_col)
+            .map_err(to_py_err)?
             .map(|d| d as usize);
-        let tensor = ingest_block(data, shape, c.pixel_type)?;
-        self.inner.set_block(block_row, block_col, tensor)?;
+        let tensor = ingest_block(data, shape, self.inner.config().pixel_type)?;
+        self.inner
+            .set_block(block_row, block_col, tensor)
+            .map_err(to_py_err)?;
         Ok(())
     }
 
@@ -416,14 +414,14 @@ impl PyBufferedImageAssetProvider {
 
     /// Asset category.
     #[getter]
-    fn asset_type(&self) -> AssetType {
-        AssetType::Image
+    fn asset_type(&self) -> PyAssetType {
+        PyAssetType::Image
     }
 
     /// Raw asset bytes as a ``BytesIO`` object.
     #[getter]
     fn raw_asset<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let bytes = self.inner.raw_asset()?;
+        let bytes = self.inner.raw_asset().map_err(to_py_err)?;
         let py_bytes = PyBytes::new(py, &bytes);
 
         let io_module = py.import("io")?;
@@ -491,8 +489,8 @@ impl PyBufferedImageAssetProvider {
 
     /// Pixel data type.
     #[getter]
-    fn pixel_value_type(&self) -> PixelType {
-        self.inner.pixel_value_type()
+    fn pixel_value_type(&self) -> PyPixelType {
+        self.inner.pixel_value_type().into()
     }
 
     /// Value used for padding incomplete edge blocks.
@@ -541,7 +539,7 @@ impl PyBufferedImageAssetProvider {
     fn has_block(&self, block_row: u32, block_col: u32, resolution_level: u32) -> PyResult<bool> {
         self.inner
             .has_block(block_row, block_col, resolution_level)
-            .map_err(|e| e.into())
+            .map_err(to_py_err)
     }
 
     /// Read a block of pixel data as a NumPy array.
@@ -587,7 +585,8 @@ impl PyBufferedImageAssetProvider {
         let bands_slice = bands.as_deref();
         let block = self
             .inner
-            .get_block(block_row, block_col, resolution_level, bands_slice)?;
+            .get_block(block_row, block_col, resolution_level, bands_slice)
+            .map_err(to_py_err)?;
         tensor_to_numpy(py, block)
     }
 
@@ -622,14 +621,16 @@ impl PyBufferedImageAssetProvider {
     ) -> PyResult<Py<PyAny>> {
         let bands_slice = bands.as_deref();
         let inner = Arc::clone(&self.inner);
-        let tensor = py.detach(|| {
-            inner.read_window(
-                crate::window::Window::from(window),
-                resolution_level,
-                bands_slice,
-                fill_value,
-            )
-        })?;
+        let tensor = py
+            .detach(|| {
+                inner.read_window(
+                    osml_imagery_io::Window::from(window),
+                    resolution_level,
+                    bands_slice,
+                    fill_value,
+                )
+            })
+            .map_err(to_py_err)?;
         tensor_to_numpy(py, tensor)
     }
 }

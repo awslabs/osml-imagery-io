@@ -196,7 +196,7 @@ impl JpegBlockDecoder {
     /// - 1.2: 8-bit grayscale decoding
     /// - 1.4: 8-bit RGB decoding
     /// - 1.5: YCbCr601 to RGB conversion
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     pub fn decode_block(&self, jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         use crate::jpeg::ffi;
 
@@ -226,10 +226,10 @@ impl JpegBlockDecoder {
     }
 
     /// Decode a JPEG compressed block (stub when libjpeg-turbo is not available).
-    #[cfg(not(feature = "libjpeg-turbo"))]
+    #[cfg(not(feature = "jpeg"))]
     pub fn decode_block(&self, _jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         Err(CodecError::Unsupported(
-            "JPEG decoding requires the libjpeg-turbo feature".into(),
+            "JPEG decoding requires the jpeg feature".into(),
         ))
     }
 
@@ -253,7 +253,7 @@ impl JpegBlockDecoder {
     ///
     /// # Requirements
     /// - 1.6: Multiband JPEG decoding (IMODE=B or S)
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     pub fn decode_multiband_block(&self, jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         use crate::jpeg::ffi;
 
@@ -317,10 +317,10 @@ impl JpegBlockDecoder {
     }
 
     /// Decode a multiband JPEG block (stub when libjpeg-turbo is not available).
-    #[cfg(not(feature = "libjpeg-turbo"))]
+    #[cfg(not(feature = "jpeg"))]
     pub fn decode_multiband_block(&self, _jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         Err(CodecError::Unsupported(
-            "JPEG decoding requires the libjpeg-turbo feature".into(),
+            "JPEG decoding requires the jpeg feature".into(),
         ))
     }
 
@@ -364,7 +364,7 @@ impl JpegBlockDecoder {
 /// - 1.4: Decode RGB 24-bit JPEG blocks
 /// - 1.5: Decode YCbCr601 24-bit JPEG blocks with color space conversion
 /// - 1.6: Decode multiband JPEG (IMODE=B or S)
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 pub struct JpegNitfBlockDecoder {
     /// The raw image data (JPEG compressed blocks)
     image_data: OwnedBuffer,
@@ -397,7 +397,7 @@ pub struct JpegNitfBlockDecoder {
     block_offsets: std::sync::OnceLock<Vec<(usize, usize)>>,
 }
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 impl JpegNitfBlockDecoder {
     /// Create a new JPEG NITF block decoder from image subheader.
     ///
@@ -633,7 +633,7 @@ impl JpegNitfBlockDecoder {
     }
 }
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 impl BlockDecoder for JpegNitfBlockDecoder {
     fn decode_block(
         &self,
@@ -798,15 +798,15 @@ impl BlockDecoder for JpegNitfBlockDecoder {
 // - image_data is OwnedBuffer (immutable, shared via Arc internally)
 // - jpeg_decoder contains only primitive types and JpegCodec (which is Send+Sync)
 // - All other fields are primitive types
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 unsafe impl Send for JpegNitfBlockDecoder {}
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 unsafe impl Sync for JpegNitfBlockDecoder {}
 
 /// Decodes one IC=C3 chunk (see [`crate::codec::decode_tile`]): a block's JPEG
 /// stream, or for multiband IMODE B/S its length-prefixed per-band streams. Edge
 /// blocks are encoded at the nominal block size (JBP-2021.2-063/064) and decode at it.
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 pub(crate) fn decode_jpeg_chunk(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
     let color_space = match p.color_space {
         JpegColor::Grayscale => JpegColorSpace::Grayscale,
@@ -843,13 +843,13 @@ pub(crate) fn decode_jpeg_chunk(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor
             expected
         )));
     }
-    DlTensor::block_from_bytes(shape, ty, &decoded)
+    Ok(DlTensor::block_from_bytes(shape, ty, &decoded)?)
 }
 
 /// Find the end of a JPEG stream by looking for the EOI marker (0xFFD9).
 ///
 /// Returns the byte offset just after the EOI marker, or None if not found.
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 fn find_jpeg_end(data: &[u8]) -> Option<usize> {
     // Look for EOI marker (0xFF 0xD9)
     for i in 0..data.len().saturating_sub(1) {
@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(decoder.bits_per_pixel(), 12);
     }
 
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     #[test]
     fn test_12bit_decode_returns_unsupported_error() {
         // 12-bit JPEG decoding requires a specially compiled libjpeg12 library
@@ -1069,10 +1069,10 @@ mod tests {
     }
 
     // =========================================================================
-    // Decode Tests (require libjpeg-turbo feature)
+    // Decode Tests (require jpeg feature)
     // =========================================================================
 
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     mod decode_tests {
         use super::*;
         use crate::jpeg::ffi::compress_8bit;
@@ -1357,7 +1357,7 @@ mod tests {
     // JpegNitfBlockDecoder Validation Tests
     // =========================================================================
 
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     mod nitf_decoder_tests {
         use super::*;
         use crate::jbp::image::facade::ImageSubheaderFacade;

@@ -15,7 +15,7 @@
 //!
 //! This struct is NOT exposed as a `#[pyclass]` — it is a crate-internal
 //! implementation detail used only by the IO dispatch layer in
-//! `crate::bindings::io`.
+//! `crate::io`.
 
 use std::ops::Range;
 
@@ -24,9 +24,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
-use crate::error::Error;
-use crate::remote::RangeReader;
-use crate::sink::StreamWriter;
+use osml_imagery_io::{Error, RangeReader, StreamWriter};
 
 /// A transport error from the Python stream, built with [`Error::transport`].
 fn transport(msg: String) -> Error {
@@ -40,9 +38,8 @@ fn bytes_from_py(b: Bound<'_, PyBytes>) -> Bytes {
 }
 
 /// Adapts a Python **seekable** file-like object to the [`RangeReader`] seam so
-/// a [`crate::remote::RangeFetcher`] (and, above it, a `Remote`
-/// [`OwnedBuffer`](crate::owned_buffer::OwnedBuffer)) can pull arbitrary byte
-/// ranges on demand instead of downloading the whole file.
+/// a [`ByteSource::ranged`](osml_imagery_io::ByteSource::ranged) source can pull
+/// arbitrary byte ranges on demand instead of downloading the whole file.
 ///
 /// Each [`get_bytes`](RangeReader::get_bytes) acquires the GIL, seeks the Python
 /// stream to the absolute offset, and reads exactly the range. The total size
@@ -52,7 +49,7 @@ fn bytes_from_py(b: Bound<'_, PyBytes>) -> Bytes {
 ///
 /// The IO dispatch layer is responsible for verifying the wrapped object is
 /// seekable and has a known size before constructing this adapter (see
-/// `probe_seekable_size` in `crate::bindings::io`); this struct assumes both.
+/// `probe_seekable_size` in `crate::io`); this struct assumes both.
 ///
 /// When the wrapped object is an fsspec file handle, the IO dispatch layer also
 /// recovers its `(filesystem, path)` back-references (via [`probe_fsspec_refs`])
@@ -412,7 +409,7 @@ mod tests {
     #[test]
     fn pyreadstream_get_byte_ranges_over_fsspec_localfilesystem() {
         Python::attach(|py| {
-            crate::bindings::test_support::import_fsspec(py);
+            crate::test_support::import_fsspec(py);
             // Write a known 256-byte payload to a temp file, then open it through
             // fsspec's LocalFileSystem so the handle carries `.fs`/`.path`.
             let code = "\
@@ -457,7 +454,7 @@ handle = fs.open(p, 'rb')
     #[test]
     fn pyreadstream_get_byte_ranges_serial_fallback_for_bytesio() {
         Python::attach(|py| {
-            crate::bindings::test_support::import_fsspec(py);
+            crate::test_support::import_fsspec(py);
             let io_module = py.import("io").unwrap();
             let payload: Vec<u8> = (0..=255).collect();
             let py_bytes = PyBytes::new(py, &payload);
@@ -485,7 +482,7 @@ handle = fs.open(p, 'rb')
     #[test]
     fn pyreadstream_get_byte_ranges_short_range_errors() {
         Python::attach(|py| {
-            crate::bindings::test_support::import_fsspec(py);
+            crate::test_support::import_fsspec(py);
             let code = "\
 import fsspec, tempfile, os
 d = tempfile.mkdtemp()
@@ -506,7 +503,7 @@ handle = fs.open(p, 'rb')
             let err = stream
                 .get_byte_ranges(std::slice::from_ref(&(12..22)))
                 .unwrap_err();
-            assert_eq!(err.kind(), crate::ErrorKind::Transport, "{err:?}");
+            assert_eq!(err.kind(), osml_imagery_io::ErrorKind::Transport, "{err:?}");
             assert!(err.to_string().contains("short range"), "{err}");
         });
     }

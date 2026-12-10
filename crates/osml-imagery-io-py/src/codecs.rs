@@ -1,7 +1,7 @@
 //! Python bindings for standalone codec decode functions.
 //!
 //! Each function builds a [`CodecConfig`] from its keyword parameters and decodes
-//! through [`codec::decode_tile`](crate::codec::decode_tile) — the one decode entry
+//! through [`codec::decode_tile`](osml_imagery_io::codec::decode_tile) — the one decode entry
 //! point — returning a NumPy array that views the decoded tensor without a copy.
 //! They have no file or format context: they accept compressed bytes and decoder
 //! parameters, as `zarr_codecs.py` supplies them.
@@ -9,24 +9,19 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use std::str::FromStr;
+use osml_imagery_io::codec::{decode_tile, legacy, CodecConfig};
+use osml_imagery_io::{DlTensor, Error};
 
-use crate::codec::{decode_chunk, CodecConfig, JbpRawParams, Params};
-use crate::error::CodecError;
-use crate::jbp::image::types::{InterleaveMode, PixelJustification, PixelValueType};
-use crate::tensor::DlTensor;
-use crate::types::PixelType;
-
+use super::error::to_py_err;
 use super::tensor::tensor_to_numpy;
 
-/// Decodes `data` with `params` without holding the GIL.
-fn decode(py: Python<'_>, params: Params, data: &[u8]) -> Result<DlTensor, CodecError> {
-    let config = CodecConfig::new(params);
-    py.detach(|| decode_chunk(&config, data))
+/// Decodes `data` with `config` without holding the GIL.
+fn decode(py: Python<'_>, config: CodecConfig, data: &[u8]) -> Result<DlTensor, Error> {
+    py.detach(|| decode_tile(&config, data))
 }
 
-/// Every decode failure of the non-J2K functions is a `ValueError`, as it has always been.
-fn value_error(e: CodecError) -> PyErr {
+/// Every failure of the non-J2K functions is a `ValueError`, as it has always been.
+fn value_error(e: Error) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
@@ -43,7 +38,6 @@ fn value_error(e: CodecError) -> PyErr {
 /// :param resolution_level: Target resolution level (0 = full resolution, default 0).
 /// :returns: NumPy ndarray with shape (bands, height, width).
 /// :raises ValueError: If the codestream is invalid or decoding fails.
-#[cfg(feature = "openjpeg")]
 #[pyfunction]
 #[pyo3(signature = (codestream, main_header=None, resolution_level=0))]
 pub fn decode_jpeg2000(
@@ -52,12 +46,8 @@ pub fn decode_jpeg2000(
     main_header: Option<&[u8]>,
     resolution_level: u32,
 ) -> PyResult<Py<PyAny>> {
-    let params = Params::J2k(crate::codec::J2kParams {
-        main_header: main_header.map(<[u8]>::to_vec),
-        resolution_level,
-        pixel_type: None,
-    });
-    let tensor = decode(py, params, codestream)?;
+    let config = legacy::j2k(main_header, resolution_level);
+    let tensor = decode(py, config, codestream).map_err(to_py_err)?;
     tensor_to_numpy(py, tensor)
 }
 
@@ -65,18 +55,6 @@ pub fn decode_jpeg2000(
 ///
 /// The string should be a single character: "B", "P", "R", or "S".
 /// This helper is reused by both `decode_jpeg` and `decode_jbp_block`.
-fn parse_imode(imode: &str) -> PyResult<InterleaveMode> {
-    let c = imode.chars().next().ok_or_else(|| {
-        PyValueError::new_err("Invalid interleave mode: empty string. Expected: B, P, R, or S")
-    })?;
-    InterleaveMode::from_char(c).map_err(|_| {
-        PyValueError::new_err(format!(
-            "Invalid interleave mode '{}'. Expected: B, P, R, or S",
-            imode
-        ))
-    })
-}
-
 /// Decode a JPEG stream into a NumPy array.
 ///
 /// Returns an ndarray with shape ``(num_bands, block_height, block_width)``
@@ -91,7 +69,6 @@ fn parse_imode(imode: &str) -> PyResult<InterleaveMode> {
 /// :param color_space: Color space string ("MONO", "RGB", or "YCbCr601").
 /// :returns: NumPy ndarray with shape (num_bands, block_height, block_width).
 /// :raises ValueError: If parameters are invalid or decoding fails.
-#[cfg(feature = "libjpeg-turbo")]
 #[pyfunction]
 pub fn decode_jpeg(
     py: Python<'_>,
@@ -103,15 +80,16 @@ pub fn decode_jpeg(
     imode: &str,
     color_space: &str,
 ) -> PyResult<Py<PyAny>> {
-    let params = Params::Jpeg(crate::codec::JpegParams {
+    let config = legacy::jpeg(
         bits_per_pixel,
         num_bands,
         block_width,
         block_height,
-        imode: parse_imode(imode)?,
-        color_space: crate::codec::JpegColor::from_str(color_space).map_err(value_error)?,
-    });
-    let tensor = decode(py, params, data).map_err(value_error)?;
+        imode,
+        color_space,
+    )
+    .map_err(value_error)?;
+    let tensor = decode(py, config, data).map_err(value_error)?;
     tensor_to_numpy(py, tensor)
 }
 
@@ -119,40 +97,6 @@ pub fn decode_jpeg(
 ///
 /// Valid values for the codec binding: "INT", "SI", "R", "C".
 /// Bi-level ("B") is not supported in this context.
-fn parse_pvtype(pvtype: &str) -> PyResult<PixelValueType> {
-    let invalid = || {
-        PyValueError::new_err(format!(
-            "Invalid pixel value type '{}'. Expected: INT, SI, R, or C",
-            pvtype
-        ))
-    };
-    let pv = PixelValueType::from_str(pvtype).map_err(|_| invalid())?;
-    if pv == PixelValueType::BiLevel {
-        return Err(invalid());
-    }
-    Ok(pv)
-}
-
-/// Validate that the nbpp/pvtype combination is supported.
-///
-/// Returns the `PixelType` on success, or raises `ValueError` for unsupported combos.
-fn validate_nbpp_pvtype(nbpp: u8, pvtype: &str, pv: &PixelValueType) -> PyResult<PixelType> {
-    let valid = match pv {
-        PixelValueType::UnsignedInt => matches!(nbpp, 8 | 16 | 32),
-        PixelValueType::SignedInt => matches!(nbpp, 8 | 16 | 32),
-        PixelValueType::Real => matches!(nbpp, 32 | 64),
-        PixelValueType::Complex => nbpp == 64,
-        PixelValueType::BiLevel => false,
-    };
-    if !valid {
-        return Err(PyValueError::new_err(format!(
-            "Unsupported nbpp={} for pvtype='{}'",
-            nbpp, pvtype
-        )));
-    }
-    Ok(pv.to_pixel_type(nbpp))
-}
-
 /// Decode an uncompressed JBP/NITF/NSIF image block into a NumPy array.
 ///
 /// Performs interleave conversion (imode → BSQ) and big-endian to
@@ -183,21 +127,9 @@ pub fn decode_jbp_block(
     imode: &str,
     pvtype: &str,
 ) -> PyResult<Py<PyAny>> {
-    let imode = parse_imode(imode)?;
-    let pv = parse_pvtype(pvtype)?;
-    validate_nbpp_pvtype(nbpp, pvtype, &pv)?;
-    let params = Params::JbpRaw(JbpRawParams {
-        nbpp,
-        abpp: nbpp,
-        pvtype: pv,
-        imode,
-        nbands: num_bands,
-        pjust: PixelJustification::Right,
-        block_width,
-        block_height,
-        band_separated: false,
-    });
-    let tensor = decode(py, params, data).map_err(value_error)?;
+    let config = legacy::jbp_raw(num_bands, block_height, block_width, nbpp, imode, pvtype)
+        .map_err(value_error)?;
+    let tensor = decode(py, config, data).map_err(value_error)?;
     tensor_to_numpy(py, tensor)
 }
 
@@ -223,7 +155,6 @@ pub fn decode_jbp_block(
 /// :param jpeg_tables: Optional JPEG quantization/Huffman tables for JPEG tiles.
 /// :returns: NumPy ndarray with shape (bands, tile_height, tile_width).
 /// :raises ValueError: If parameters are invalid or decoding fails.
-#[cfg(feature = "libtiff")]
 #[pyfunction]
 #[pyo3(signature = (data, compression, bits_per_sample, samples_per_pixel,
                     photometric, planar_config, predictor, tile_width,
@@ -245,21 +176,19 @@ pub fn decode_tiff_tile(
     sample_format: u16,
     jpeg_tables: Option<&[u8]>,
 ) -> PyResult<Py<PyAny>> {
-    let params = Params::Tiff(crate::codec::TiffParams {
+    let config = legacy::tiff(
         compression,
         bits_per_sample,
         samples_per_pixel,
         photometric,
         planar_config,
-        predictor: Some(predictor),
+        predictor,
         tile_width,
         tile_height,
         sample_format,
-        jpeg_tables: jpeg_tables.map(<[u8]>::to_vec),
-        band_separated: false,
-        short_final_rows: None,
-    });
-    let tensor = decode(py, params, data).map_err(value_error)?;
+        jpeg_tables,
+    );
+    let tensor = decode(py, config, data).map_err(value_error)?;
     tensor_to_numpy(py, tensor)
 }
 
@@ -297,12 +226,8 @@ pub fn decode_dted_tile(
     trim_left: u32,
     trim_right: u32,
 ) -> PyResult<Py<PyAny>> {
-    let params = Params::Dted(crate::codec::DtedParams {
-        num_lat_points,
-        num_lon_lines,
-        record_size,
-        trim: [trim_top, trim_bottom, trim_left, trim_right],
-    });
-    let tensor = decode(py, params, data).map_err(value_error)?;
+    let trim = [trim_top, trim_bottom, trim_left, trim_right];
+    let config = legacy::dted(num_lat_points, num_lon_lines, record_size, trim);
+    let tensor = decode(py, config, data).map_err(value_error)?;
     tensor_to_numpy(py, tensor)
 }

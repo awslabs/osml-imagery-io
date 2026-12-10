@@ -13,7 +13,8 @@ mod image;
 mod metadata;
 mod text;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "nitf", feature = "png", feature = "dted"))]
+// fixtures span these formats
 mod round_trip_tests;
 
 pub use data::BufferedDataAssetProvider;

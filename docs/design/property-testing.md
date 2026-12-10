@@ -92,7 +92,7 @@ These thresholds ensure lossy compression maintains acceptable visual quality wh
 
 ## Test Organization
 
-The top-level split is by container format, matching the Rust source layout (`src/jbp/`, `src/tiff/`) and the unit test naming (`test_jbp_reader.py`, `test_tiff_reader.py`). Profiles (NSIF, GeoTIFF, COG) live within their base container's directory. Cross-format tests and shared infrastructure remain at the top level.
+The top-level split is by container format, matching the Rust source layout (`crates/osml-imagery-io/src/jbp/`, `crates/osml-imagery-io/src/tiff/`) and the unit test naming (`test_jbp_reader.py`, `test_tiff_reader.py`). Profiles (NSIF, GeoTIFF, COG) live within their base container's directory. Cross-format tests and shared infrastructure remain at the top level.
 
 ```
 tests/property/

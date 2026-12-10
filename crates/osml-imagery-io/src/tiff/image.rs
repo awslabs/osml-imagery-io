@@ -1467,6 +1467,7 @@ mod tests {
     /// a final strip stored clipped (5 rows of 2-row strips), chunky and planar,
     /// uncompressed and LZW.
     #[test]
+    #[cfg(all(feature = "nitf", feature = "png", feature = "dted"))] // shared helper in codec::tests
     fn test_stripped_chunks_decode_like_get_block() {
         for compression in [tags::COMPRESSION_NONE, tags::COMPRESSION_LZW] {
             for planar in [tags::PLANAR_CONFIG_CONTIG, tags::PLANAR_CONFIG_SEPARATE] {

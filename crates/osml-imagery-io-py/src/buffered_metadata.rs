@@ -9,10 +9,10 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
-use crate::bindings::metadata::json_value_to_py;
-use crate::bindings::PyMetadataProvider;
-use crate::buffered::BufferedMetadataProvider;
-use crate::traits::MetadataProvider;
+use crate::metadata::json_value_to_py;
+use crate::PyMetadataProvider;
+use osml_imagery_io::buffered::BufferedMetadataProvider;
+use osml_imagery_io::MetadataProvider;
 
 /// Convert a Python object to a serde_json::Value.
 ///

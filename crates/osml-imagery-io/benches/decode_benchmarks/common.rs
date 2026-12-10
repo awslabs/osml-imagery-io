@@ -1,4 +1,18 @@
-//! Shared constants and synthetic data generation helpers for all decode benchmarks.
+//! Shared constants and helpers for the decode benchmarks.
+//!
+//! Every benchmark goes through the public API: build an in-memory image,
+//! write it with [`create`], reopen the bytes with [`open`], and time
+//! `get_block` on the reopened image.
+
+use std::sync::Arc;
+
+use criterion::{BenchmarkId, Criterion, Throughput};
+use osml_imagery_io::{
+    create, open, AssetProvider, AssetType, BufferedImageAssetProvider, BufferedMetadataProvider,
+    ByteSink, ByteSource, DlTensor, Format, ImageAssetProvider, MemoryImageConfig, PixelType, Role,
+    SinkOutput,
+};
+use serde_json::Value;
 
 /// Number of rows in the standard benchmark image.
 pub const NROWS: u32 = 2048;
@@ -6,17 +20,15 @@ pub const NROWS: u32 = 2048;
 pub const NCOLS: u32 = 2048;
 /// Number of bands in the standard benchmark image.
 pub const NBANDS: u32 = 3;
-/// Number of bits per pixel.
-pub const NBPP: u8 = 8;
 /// Total uncompressed data size in bytes: 2048 × 2048 × 3 = 12,582,912.
 pub const DATA_SIZE: usize = (NROWS as usize) * (NCOLS as usize) * (NBANDS as usize);
 /// Criterion sample size for all benchmark groups.
 pub const SAMPLE_SIZE: usize = 20;
 
-/// Generate deterministic, non-trivial synthetic pixel data.
+/// Deterministic, non-trivial synthetic pixel bytes.
 ///
-/// Produces a repeatable byte pattern that avoids all-zero or all-constant data,
-/// ensuring compression codecs and interleave kernels do real work.
+/// Avoids all-zero or constant data so compression codecs and interleave
+/// kernels do real work.
 pub fn generate_synthetic_pixels(size: usize) -> Vec<u8> {
     (0..size)
         .map(|i| {
@@ -27,4 +39,95 @@ pub fn generate_synthetic_pixels(size: usize) -> Vec<u8> {
                 .wrapping_add(42)
         })
         .collect()
+}
+
+/// A single-block in-memory image filled with `pixels` (band-sequential,
+/// native byte order), carrying `hints` as its asset metadata.
+pub fn single_block_image(
+    shape: [u32; 3],
+    pixel_type: PixelType,
+    pixels: &[u8],
+    hints: &[(&str, Value)],
+) -> BufferedImageAssetProvider {
+    let [bands, rows, cols] = shape;
+    let config = MemoryImageConfig::new(cols, rows)
+        .with_bands(bands)
+        .with_block_size(cols, rows)
+        .with_pixel_type(pixel_type);
+    let metadata = BufferedMetadataProvider::new();
+    for (key, value) in hints {
+        metadata.set(key, value.clone());
+    }
+    let provider =
+        BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(metadata));
+    let tensor =
+        DlTensor::from_bytes(shape.map(|n| n as usize), pixel_type, pixels).expect("tensor");
+    provider.set_full_image(tensor).expect("set_full_image");
+    provider
+}
+
+/// The standard 2048×2048×3 u8 image with `hints` as its asset metadata.
+pub fn standard_image(hints: &[(&str, Value)]) -> BufferedImageAssetProvider {
+    single_block_image(
+        [NBANDS, NROWS, NCOLS],
+        PixelType::UInt8,
+        &generate_synthetic_pixels(DATA_SIZE),
+        hints,
+    )
+}
+
+/// Writes `image` (plus optional dataset-level `metadata`) as `format` into
+/// memory and returns the encoded bytes.
+pub fn encode(
+    format: Format,
+    image: BufferedImageAssetProvider,
+    metadata: Option<BufferedMetadataProvider>,
+) -> Vec<u8> {
+    let mut writer = create(ByteSink::memory(), format).expect("create");
+    writer
+        .add_asset(
+            "image:0",
+            AssetProvider::from(image),
+            "Benchmark Image",
+            "",
+            Vec::<Role>::new(),
+        )
+        .expect("add_asset");
+    if let Some(metadata) = metadata {
+        writer
+            .set_metadata(Arc::new(metadata))
+            .expect("set_metadata");
+    }
+    match writer.close().expect("close").into_iter().next() {
+        Some(SinkOutput::Memory(bytes)) => bytes.to_vec(),
+        other => panic!("expected one in-memory output, got {other:?}"),
+    }
+}
+
+/// Opens encoded bytes and returns the first image asset.
+pub fn first_image(bytes: Vec<u8>) -> Arc<dyn ImageAssetProvider> {
+    let reader = open(ByteSource::bytes(bytes)).expect("open");
+    let key = reader.get_asset_keys(Some(AssetType::Image), None)[0].clone();
+    reader
+        .get_asset(&key)
+        .expect("get_asset")
+        .into_image()
+        .expect("an image asset")
+}
+
+/// Times `get_block(0, 0, 0, None)` on `image` as `group/decode_block/id`.
+pub fn bench_first_block(
+    c: &mut Criterion,
+    group: &str,
+    id: &str,
+    bytes_per_iter: usize,
+    image: &dyn ImageAssetProvider,
+) {
+    let mut group = c.benchmark_group(group);
+    group.throughput(Throughput::Bytes(bytes_per_iter as u64));
+    group.sample_size(SAMPLE_SIZE);
+    group.bench_function(BenchmarkId::new("decode_block", id), |b| {
+        b.iter(|| image.get_block(0, 0, 0, None).expect("get_block"));
+    });
+    group.finish();
 }

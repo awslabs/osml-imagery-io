@@ -28,7 +28,7 @@ use crate::traits::metadata::MetadataProvider;
 use crate::traits::reader::DatasetReaderImpl;
 use crate::types::{AssetType, PixelType};
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 use crate::j2k::openjpeg::get_j2k_codec;
 
 /// JP2 file signature box (first 12 bytes of a JP2 file).
@@ -78,7 +78,7 @@ impl J2KDatasetReader {
     /// metadata (dimensions, bands, bit depth, tile grid). Does NOT decode
     /// pixel data — that is deferred to `get_block()` calls on the
     /// `ImageAssetProvider`.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     pub fn from_buffer(buffer: OwnedBuffer) -> Result<Self, CodecError> {
         let codec = get_j2k_codec();
         Self::from_buffer_with_codec(buffer, codec)
@@ -650,7 +650,7 @@ mod tests {
     /// Uses 64×64 minimum tile size to satisfy OpenJPEG's code-block and
     /// decomposition level constraints. Decomposition levels are set to 0
     /// (single resolution) to keep the codestream minimal.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     fn make_j2k_codestream(
         width: u32,
         height: u32,
@@ -686,7 +686,7 @@ mod tests {
     /// Encode a single-band tiled J2K codestream via the dataset writer (which
     /// splits the source block into the encoder's tiles), for multi-tile
     /// remote-decode tests. Returns the assembled `.j2k` bytes.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     fn make_tiled_j2k_codestream(
         width: u32,
         height: u32,
@@ -732,12 +732,12 @@ mod tests {
     }
 
     /// Shared `(offset, len)` fetch log produced by the fake reader.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     type FetchLog = std::sync::Arc<std::sync::Mutex<Vec<(u64, usize)>>>;
 
     /// Build a `Remote` `OwnedBuffer` over `data` (no eager header prefetch) plus
     /// a handle to the reader's `(offset, len)` fetch log.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     fn remote_buffer(data: &[u8]) -> (OwnedBuffer, FetchLog) {
         use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
         let reader = FakeReader::new(data.to_vec());
@@ -827,7 +827,7 @@ mod tests {
     /// whole file in one shot. Pixels are byte-identical to a resident decode.
     /// Pseudo-random single-band pixels via a reproducible LCG (no runtime RNG).
     /// High entropy keeps the lossless codestream large.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     fn lcg_pixels(count: usize) -> Vec<u8> {
         let mut state: u32 = 0x1234_5678;
         (0..count)
@@ -841,7 +841,7 @@ mod tests {
     /// Correctness: a tiled J2K decodes over a `Remote` buffer with
     /// pixels byte-identical to a resident decode, across the whole tile grid,
     /// with no reliance on parsed tile-part metadata.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_remote_tiled_j2k_decode_matches_resident() {
         let (w, h) = (256usize, 256usize);
@@ -881,7 +881,7 @@ mod tests {
     /// OpenJPEG's internal stream buffer (1 MiB) does not pull the whole file.
     /// A small file would be swallowed by the stream buffer in one fill, making
     /// the check vacuous, so the codestream is deliberately sized above it.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_remote_j2k_single_tile_does_not_fetch_whole_file() {
         use crate::j2k::openjpeg::stream_buffer_size;
@@ -915,7 +915,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_roundtrip_grayscale_8bit() {
         // 64x64 grayscale
@@ -962,7 +962,7 @@ mod tests {
         assert_eq!(data, pixels);
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_roundtrip_rgb_8bit() {
         // 64x64 RGB in BSQ: 3 bands × 4096 pixels
@@ -985,7 +985,7 @@ mod tests {
         assert_eq!(data, pixels);
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_get_asset_invalid_key() {
         let pixels: Vec<u8> = vec![0; 64 * 64];
@@ -999,7 +999,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_close_clears_assets() {
         let pixels: Vec<u8> = vec![0; 64 * 64];
@@ -1015,7 +1015,7 @@ mod tests {
             .is_empty());
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_invalid_block_coordinates() {
         let pixels: Vec<u8> = vec![0; 64 * 64];
@@ -1037,7 +1037,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_invalid_resolution_level() {
         let pixels: Vec<u8> = vec![0; 64 * 64];
@@ -1053,7 +1053,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_band_subset() {
         // 64x64 RGB
@@ -1087,7 +1087,7 @@ mod tests {
         assert_eq!(&data[npix..], &pixels[..npix]);
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_has_block() {
         let pixels: Vec<u8> = vec![0; 64 * 64];
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(!image.has_block(0, 0, 99).unwrap());
     }
 
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_16bit_unsigned() {
         // 64x64 single-band UInt16

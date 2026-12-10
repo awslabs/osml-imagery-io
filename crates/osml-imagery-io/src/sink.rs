@@ -139,7 +139,7 @@ impl ByteSink {
 
     /// The name used for role inference: the explicit
     /// [`named`](ByteSink::named) name, else a path sink's path.
-    pub(crate) fn name(&self) -> Option<String> {
+    pub fn name(&self) -> Option<String> {
         match (&self.name, &self.kind) {
             (Some(n), _) => Some(n.clone()),
             (None, Some(SinkKind::Path(p))) => Some(p.to_string_lossy().into_owned()),

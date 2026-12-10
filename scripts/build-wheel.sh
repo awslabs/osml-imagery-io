@@ -62,7 +62,7 @@ echo "  DEP_ZSTD_ROOT=$DEP_ZSTD_ROOT"
 echo "  DEP_LERC_ROOT=$DEP_LERC_ROOT"
 echo ""
 
-maturin build $PROFILE --features static,extension-module,openjpeg,libjpeg-turbo,libtiff
+maturin build $PROFILE --features static,extension-module
 
 echo ""
 echo "Wheel(s) built:"

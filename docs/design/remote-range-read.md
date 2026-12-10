@@ -173,7 +173,7 @@ and those parts are fetched in parallel rather than serially.
 
 ## Fetch and Prefetch Seam
 
-The range machinery lives in `src/remote/`, deliberately independent of
+The range machinery lives in `crates/osml-imagery-io/src/remote/`, deliberately independent of
 `OwnedBuffer`:
 
 ```

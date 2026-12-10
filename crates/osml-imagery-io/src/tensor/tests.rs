@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 fn is_invalid_input<T: fmt::Debug>(r: &Result<T>) -> bool {
-    matches!(r, Err(CodecError::InvalidInput(_)))
+    matches!(r, Err(e) if e.kind() == crate::ErrorKind::InvalidInput)
 }
 
 fn is_unsupported<T: fmt::Debug>(r: &Result<T>) -> bool {
-    matches!(r, Err(CodecError::Unsupported(_)))
+    matches!(r, Err(e) if e.kind() == crate::ErrorKind::Unsupported)
 }
 
 // ── Test producer ───────────────────────────────────────────────────────────────────

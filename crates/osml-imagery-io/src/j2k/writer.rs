@@ -32,7 +32,7 @@ use crate::role::Role;
 use crate::traits::{AssetProvider, DatasetWriterImpl, MetadataProvider};
 use crate::types::{AssetType, PixelType};
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 use crate::j2k::openjpeg::get_j2k_codec;
 
 /// Parsed encoding hints extracted from metadata.
@@ -84,7 +84,7 @@ impl J2KDatasetWriter {
     ///
     /// The file is opened immediately and wrapped in a `BufWriter<File>`,
     /// then delegated to `new_with_output`.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     pub fn new(path: impl AsRef<Path>) -> Result<Self, CodecError> {
         let file = File::create(path.as_ref()).map_err(CodecError::Io)?;
         let buf_writer = BufWriter::new(file);
@@ -96,7 +96,7 @@ impl J2KDatasetWriter {
     /// Accepts any `Box<dyn Write + Send>`, enabling output to files, Python
     /// streams (via `PyWriteStream`), in-memory buffers, or any other
     /// `Write` implementation.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     pub fn new_with_output(output: Box<dyn Write + Send>) -> Result<Self, CodecError> {
         Self::new_with_output_and_codec(output, get_j2k_codec())
     }
@@ -358,7 +358,7 @@ impl DatasetWriterImpl for J2KDatasetWriter {
 // Tests
 // =============================================================================
 
-#[cfg(all(test, feature = "openjpeg"))]
+#[cfg(all(test, feature = "jpeg2000"))]
 mod tests {
     use super::*;
     use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};

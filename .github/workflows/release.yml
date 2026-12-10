@@ -138,7 +138,7 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --features static,extension-module,openjpeg,libjpeg-turbo,libtiff
+          args: --release --features static,extension-module
         env:
           DEP_OPENJP2_ROOT: ${{ runner.temp }}/deps/openjpeg
           DEP_JPEG_ROOT: ${{ runner.temp }}/deps/jpeg
@@ -172,7 +172,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: "2_28"
-          args: --release --features static,extension-module,openjpeg,libjpeg-turbo,libtiff
+          args: --release --features static,extension-module
           before-script-linux: |
             set -euo pipefail
 

@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 from aws.osml.io import StructureRegistry
 
-STRUCTURES_DIR = Path("data/structures")
+STRUCTURES_DIR = Path("crates/osml-imagery-io/structures")
 
 # Public spec ground truth: a representative spread of note-h codes and the
 # byte size of the parameter each indexes, read directly from Table Z.3-1.

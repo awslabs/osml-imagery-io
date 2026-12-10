@@ -26,7 +26,7 @@ use crate::j2k::comrat::J2KEncodingHints;
 use crate::j2k::{J2KCodec, J2KEncodeParams, J2KEncodeState};
 use crate::jbp::image::encoder::BlockEncoder;
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 use crate::j2k::get_j2k_codec;
 
 // =============================================================================
@@ -95,7 +95,7 @@ impl Jpeg2000BlockEncoder {
     /// # Errors
     /// Returns `CodecError::Unsupported` if the codec doesn't support HTJ2K
     /// encoding when `hints.htj2k` is true.
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     pub fn new(
         nrows: u32,
         ncols: u32,

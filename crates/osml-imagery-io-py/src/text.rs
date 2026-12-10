@@ -8,9 +8,10 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::bindings::PyMetadataProvider;
-use crate::traits::TextAssetProvider;
-use crate::types::AssetType;
+use crate::error::to_py_err;
+use crate::PyAssetType;
+use crate::PyMetadataProvider;
+use osml_imagery_io::TextAssetProvider;
 
 /// Provides access to text content stored within a geospatial dataset.
 ///
@@ -86,14 +87,14 @@ impl PyTextAssetProvider {
 
     /// The asset category.
     #[getter]
-    fn asset_type(&self) -> AssetType {
-        AssetType::Text
+    fn asset_type(&self) -> PyAssetType {
+        PyAssetType::Text
     }
 
     /// The raw asset bytes as a ``BytesIO`` object.
     #[getter]
     fn raw_asset<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let bytes = self.inner.raw_asset()?;
+        let bytes = self.inner.raw_asset().map_err(to_py_err)?;
         let py_bytes = PyBytes::new(py, &bytes);
 
         let io_module = py.import("io")?;
@@ -117,7 +118,7 @@ impl PyTextAssetProvider {
     ///     character encoding.
     #[getter]
     fn text(&self) -> PyResult<String> {
-        Ok(self.inner.text()?)
+        self.inner.text().map_err(to_py_err)
     }
 
     /// The character encoding of the text content (e.g., ``"UTF-8"``, ``"ASCII"``).

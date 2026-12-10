@@ -11,8 +11,17 @@ use std::str::FromStr;
 
 use crate::error::{CodecError, Error};
 use crate::j2k::reader::{J2K_SOC, JP2_SIGNATURE};
-use crate::jbp::format::{NITF21_MAGIC, NSIF10_MAGIC};
-use crate::png::reader::PNG_SIGNATURE;
+
+/// NITF 2.1 file header magic (`FHDR` + `FVER`). Shared with the JBP reader,
+/// which is feature-gated, so the constant lives here where sniffing can
+/// always see it — as do the NSIF and PNG signatures below.
+pub(crate) const NITF21_MAGIC: &[u8; 9] = b"NITF02.10";
+
+/// NSIF 1.0 file header magic (`FHDR` + `FVER`).
+pub(crate) const NSIF10_MAGIC: &[u8; 9] = b"NSIF01.00";
+
+/// The 8-byte PNG file signature.
+pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// JPEG SOI (Start of Image) marker. Shared with the JPEG reader, which is
 /// feature-gated, so the constant lives here where sniffing can always see it.
@@ -141,12 +150,19 @@ impl Format {
     /// reader and writer are compiled out.
     pub(crate) fn ensure_supported(self) -> Result<(), CodecError> {
         let missing: Option<(&str, &str)> = match self {
-            #[cfg(not(feature = "libtiff"))]
-            Format::Tiff => Some(("TIFF", "libtiff")),
-            #[cfg(not(feature = "openjpeg"))]
-            Format::Jpeg2000 => Some(("JPEG 2000", "openjpeg")),
-            #[cfg(not(feature = "libjpeg-turbo"))]
-            Format::Jpeg => Some(("JPEG", "libjpeg-turbo")),
+            #[cfg(not(feature = "tiff"))]
+            Format::Tiff => Some(("TIFF", "tiff")),
+            #[cfg(not(feature = "jpeg2000"))]
+            Format::Jpeg2000 => Some(("JPEG 2000", "jpeg2000")),
+            #[cfg(not(feature = "jpeg"))]
+            Format::Jpeg => Some(("JPEG", "jpeg")),
+            #[cfg(not(feature = "png"))]
+            Format::Png => Some(("PNG", "png")),
+            #[cfg(not(feature = "dted"))]
+            Format::Dted => Some(("DTED", "dted")),
+            #[cfg(not(feature = "nitf"))]
+            Format::Nitf | Format::Nsif => Some(("NITF/NSIF", "nitf")),
+            #[allow(unreachable_patterns)] // every format compiled out
             _ => None,
         };
         match missing {
@@ -409,7 +425,7 @@ mod tests {
 
     #[test]
     fn sniff_matches_real_fixtures() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/unit");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/unit");
         let mut checked = 0;
         for entry in walk(&dir) {
             let Some(by_ext) = Format::from_path(&entry) else {

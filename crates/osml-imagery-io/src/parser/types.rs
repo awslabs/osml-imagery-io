@@ -11,17 +11,17 @@ use super::expression::{Expression, Node};
 #[derive(Debug, Clone)]
 pub struct StructureDefinition {
     /// Unique identifier for this structure
-    pub id: String,
+    pub(crate) id: String,
     /// Human-readable title
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     /// Default byte order (big or little endian)
-    pub endian: Endian,
+    pub(crate) endian: Endian,
     /// Ordered sequence of field definitions
-    pub fields: Vec<FieldDefinition>,
+    pub(crate) fields: Vec<FieldDefinition>,
     /// Named nested type definitions
-    pub types: HashMap<String, StructureDefinition>,
+    pub(crate) types: HashMap<String, StructureDefinition>,
     /// Enumeration definitions
-    pub enums: HashMap<String, EnumDefinition>,
+    pub(crate) enums: HashMap<String, EnumDefinition>,
     /// Compile-time constants declared in the top-level `consts:` section.
     ///
     /// Each entry is an intermediary [`Node`] — a scalar or a string-keyed
@@ -31,7 +31,7 @@ pub struct StructureDefinition {
     /// (which resolve enclosing scalars via the scalar-only inherited snapshot,
     /// not a `Map` node), the loader stamps the file-level consts onto every
     /// nested type's `consts` so each scope seeds them directly.
-    pub consts: HashMap<String, Node>,
+    pub(crate) consts: HashMap<String, Node>,
     /// Typed parameters this type declares (`params:` section).
     ///
     /// A parameterized type reference (`type: foo(expr)`) evaluates each argument
@@ -40,7 +40,7 @@ pub struct StructureDefinition {
     /// is the scoped, unambiguous alternative to threading the positional
     /// `_index` across a nesting boundary. Empty for types that take no
     /// parameters.
-    pub params: Vec<ParamDefinition>,
+    pub(crate) params: Vec<ParamDefinition>,
 }
 
 impl StructureDefinition {

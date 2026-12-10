@@ -125,13 +125,13 @@ def check_local_files() -> Check:
         return c.skip("PDF corpus not present; see reference-materials/CATALOG.md")
 
     by_name: dict[str, list[Path]] = defaultdict(list)
-    for root in (REFDIR, REPO / "data" / "structures"):
+    for root in (REFDIR, REPO / "crates" / "osml-imagery-io" / "structures"):
         if root.exists():
             for p in root.rglob("*"):
                 if p.is_file():
                     by_name[p.name].append(p)
 
-    search_roots = [REFDIR, REFDIR / "JBP", REPO / "data" / "structures", REPO]
+    search_roots = [REFDIR, REFDIR / "JBP", REPO / "crates" / "osml-imagery-io" / "structures", REPO]
     if (sd := stdi_dir()):
         search_roots.append(sd)
 
@@ -253,11 +253,11 @@ def _lookup_tags(readme: str, start: str, end: str | None) -> set[str]:
 
 def check_extension_coverage() -> Check:
     """Every .ksy has a lookup row, and every lookup row has a .ksy."""
-    c = Check("TRE/DES lookup tables cover data/structures")
-    ds = REPO / "data" / "structures"
+    c = Check("TRE/DES lookup tables cover crates/osml-imagery-io/structures")
+    ds = REPO / "crates" / "osml-imagery-io" / "structures"
     readme = read(REFDIR / "README.md")
     if not ds.exists() or not readme:
-        return c.skip("data/structures or reference-materials/README.md missing")
+        return c.skip("crates/osml-imagery-io/structures or reference-materials/README.md missing")
 
     groups = {
         "TRE": (ds / "tre", "tre_", "## TRE Lookup", "## DES Lookup"),

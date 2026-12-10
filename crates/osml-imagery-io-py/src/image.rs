@@ -8,11 +8,12 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::bindings::tensor::tensor_to_numpy;
-use crate::bindings::PyMetadataProvider;
-use crate::traits::ImageAssetProvider;
-use crate::types::{AssetType, PixelType};
-use crate::window::Window;
+use crate::error::to_py_err;
+use crate::tensor::tensor_to_numpy;
+use crate::PyMetadataProvider;
+use crate::{PyAssetType, PyPixelType};
+use osml_imagery_io::ImageAssetProvider;
+use osml_imagery_io::Window;
 
 /// Provides blocked (tiled) access to the pixel data of an image asset.
 ///
@@ -103,14 +104,14 @@ impl PyImageAssetProvider {
 
     /// Asset category.
     #[getter]
-    fn asset_type(&self) -> AssetType {
-        AssetType::Image
+    fn asset_type(&self) -> PyAssetType {
+        PyAssetType::Image
     }
 
     /// Raw asset bytes as a ``BytesIO`` object.
     #[getter]
     fn raw_asset<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let bytes = self.inner.raw_asset()?;
+        let bytes = self.inner.raw_asset().map_err(to_py_err)?;
         let py_bytes = PyBytes::new(py, &bytes);
 
         let io_module = py.import("io")?;
@@ -178,8 +179,8 @@ impl PyImageAssetProvider {
 
     /// Pixel data type.
     #[getter]
-    fn pixel_value_type(&self) -> PixelType {
-        self.inner.pixel_value_type()
+    fn pixel_value_type(&self) -> PyPixelType {
+        self.inner.pixel_value_type().into()
     }
 
     /// Value used for padding incomplete edge blocks.
@@ -236,7 +237,7 @@ impl PyImageAssetProvider {
     fn has_block(&self, block_row: u32, block_col: u32, resolution_level: u32) -> PyResult<bool> {
         self.inner
             .has_block(block_row, block_col, resolution_level)
-            .map_err(|e| e.into())
+            .map_err(to_py_err)
     }
 
     /// Read a block of pixel data as a NumPy array.
@@ -287,8 +288,9 @@ impl PyImageAssetProvider {
     ) -> PyResult<Py<PyAny>> {
         let bands_slice = bands.as_deref();
         let inner = Arc::clone(&self.inner);
-        let block =
-            py.detach(|| inner.get_block(block_row, block_col, resolution_level, bands_slice))?;
+        let block = py
+            .detach(|| inner.get_block(block_row, block_col, resolution_level, bands_slice))
+            .map_err(to_py_err)?;
         // Zero-copy: the array views the decoded buffer and its `base` owns it.
         tensor_to_numpy(py, block)
     }
@@ -338,14 +340,16 @@ impl PyImageAssetProvider {
     ) -> PyResult<Py<PyAny>> {
         let bands_slice = bands.as_deref();
         let inner = Arc::clone(&self.inner);
-        let tensor = py.detach(|| {
-            inner.read_window(
-                Window::from(window),
-                resolution_level,
-                bands_slice,
-                fill_value,
-            )
-        })?;
+        let tensor = py
+            .detach(|| {
+                inner.read_window(
+                    Window::from(window),
+                    resolution_level,
+                    bands_slice,
+                    fill_value,
+                )
+            })
+            .map_err(to_py_err)?;
         tensor_to_numpy(py, tensor)
     }
 

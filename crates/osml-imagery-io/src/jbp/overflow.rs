@@ -76,7 +76,7 @@ impl OverflowSource {
     /// assert_eq!(OverflowSource::FileHeaderUdhd.to_desoflw(), "UDHD  ");
     /// assert_eq!(OverflowSource::ImageIxshd.to_desoflw(), "IXSHD ");
     /// ```
-    pub fn to_desoflw(&self) -> &'static str {
+    pub fn to_desoflw(self) -> &'static str {
         match self {
             OverflowSource::FileHeaderUdhd => "UDHD  ",
             OverflowSource::FileHeaderXhd => "UDHDX ",

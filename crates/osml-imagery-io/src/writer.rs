@@ -117,30 +117,6 @@ impl fmt::Debug for DatasetWriter {
     }
 }
 
-/// `From<FormatWriter>` for the format writers that are still public. The
-/// format writer owns its output, so the resulting writer has no sinks.
-macro_rules! from_format_writer {
-    ($($(#[$attr:meta])* $ty:ty),* $(,)?) => {$(
-        $(#[$attr])*
-        impl From<$ty> for DatasetWriter {
-            fn from(writer: $ty) -> Self {
-                Self::with_sinks(Box::new(writer), Vec::new())
-            }
-        }
-    )*};
-}
-
-from_format_writer!(
-    crate::jbp::JBPDatasetWriter,
-    #[cfg(feature = "libtiff")]
-    crate::tiff::TIFFDatasetWriter,
-    crate::j2k::J2KDatasetWriter,
-    #[cfg(feature = "libjpeg-turbo")]
-    crate::jpeg::JPEGDatasetWriter,
-    crate::png::PNGDatasetWriter,
-    crate::dted::DTEDDatasetWriter,
-);
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;

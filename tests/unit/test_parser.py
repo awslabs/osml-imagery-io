@@ -44,7 +44,7 @@ from aws.osml.io import StructureDefinition, StructureRegistry
 # =============================================================================
 
 UNIT_DATA_DIR = Path("data/unit")
-STRUCTURES_DIR = Path("data/structures")
+STRUCTURES_DIR = Path("crates/osml-imagery-io/structures")
 SYNTHETIC_NITF = UNIT_DATA_DIR / "nitf21-256x256-3band-8bit-nc.ntf"
 
 # IMRFCA has 4 repeated BCS-N fields, each with repeat-expr: 20 and size: 22.

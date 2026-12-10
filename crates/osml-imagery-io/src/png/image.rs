@@ -168,7 +168,6 @@ impl ImageAssetProvider for PNGImageAssetProvider {
             self.pixel_type,
             bands,
         )
-        .map_err(Into::into)
     }
 
     fn num_resolution_levels(&self) -> u32 {

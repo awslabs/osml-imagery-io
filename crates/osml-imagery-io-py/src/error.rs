@@ -7,7 +7,7 @@
 //!
 //! | Kind | Detail | Exception |
 //! |---|---|---|
-//! | any | `Callback` | `RuntimeError` |
+//! | `Transport` | source is a [`CallbackError`] | `RuntimeError` |
 //! | `NotFound` | `Key(k)` | `KeyError(k)` |
 //! | `InvalidInput` | `Key(k)` (duplicate key) | `ValueError("Duplicate key: k")` |
 //! | `InvalidInput` | — | `ValueError` |
@@ -15,18 +15,50 @@
 //! | `OutOfRange` | — (resolution level) | `ValueError` |
 //! | `InvalidData` | `CallerData` (parse, mask table) | `ValueError` |
 //! | anything else | | `IOError` |
+//!
+//! The orphan rule forbids `impl From<Error> for PyErr` here, so binding code
+//! converts explicitly with `.map_err(to_py_err)`.
 
+use std::fmt;
+
+use osml_imagery_io::{Error, ErrorDetail, ErrorKind};
 use pyo3::exceptions::{PyIOError, PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::PyErr;
 
-use crate::error::CodecError;
-use crate::{Error, ErrorDetail, ErrorKind};
+/// A Python exception raised inside a duck-typed provider callback.
+///
+/// Core has no notion of Python: the adapter returns it through
+/// [`Error::transport`], and [`to_py_err`] recognizes it as the error's
+/// source and raises `RuntimeError` with this message.
+#[derive(Debug)]
+pub(crate) struct CallbackError(pub(crate) String);
+
+impl fmt::Display for CallbackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Python error: {}", self.0)
+    }
+}
+
+impl std::error::Error for CallbackError {}
+
+/// The core error for a failed Python callback.
+pub(crate) fn callback_error(message: impl Into<String>) -> Error {
+    Error::transport(CallbackError(message.into()))
+}
 
 /// The Python exception for `err`.
-pub(crate) fn to_pyerr(err: &Error) -> PyErr {
-    let msg = || err.to_string();
-    match (err.kind(), err.detail()) {
-        (_, ErrorDetail::Callback) => PyRuntimeError::new_err(msg()),
+pub(crate) fn to_py_err(err: Error) -> PyErr {
+    if let Some(cb) =
+        std::error::Error::source(&err).and_then(|s| s.downcast_ref::<CallbackError>())
+    {
+        return PyRuntimeError::new_err(cb.to_string());
+    }
+    exception(err.kind(), err.detail(), err.to_string())
+}
+
+/// The exception class and message for an error's kind, detail, and message.
+fn exception(kind: ErrorKind, detail: ErrorDetail<'_>, msg: String) -> PyErr {
+    match (kind, detail) {
         (ErrorKind::NotFound, ErrorDetail::Key(key)) => PyKeyError::new_err(key.to_string()),
         (ErrorKind::InvalidInput, ErrorDetail::Key(key)) => {
             PyValueError::new_err(format!("Duplicate key: {key}"))
@@ -41,22 +73,10 @@ pub(crate) fn to_pyerr(err: &Error) -> PyErr {
         ) => PyIndexError::new_err(format!(
             "Invalid block: row={row}, col={col}, level={level}"
         )),
-        (ErrorKind::OutOfRange, ErrorDetail::Block { .. }) => PyIndexError::new_err(msg()),
+        (ErrorKind::OutOfRange, ErrorDetail::Block { .. }) => PyIndexError::new_err(msg),
         (ErrorKind::OutOfRange | ErrorKind::InvalidInput, _)
-        | (ErrorKind::InvalidData, ErrorDetail::CallerData) => PyValueError::new_err(msg()),
-        _ => PyIOError::new_err(msg()),
-    }
-}
-
-impl From<Error> for PyErr {
-    fn from(err: Error) -> PyErr {
-        to_pyerr(&err)
-    }
-}
-
-impl From<CodecError> for PyErr {
-    fn from(err: CodecError) -> PyErr {
-        to_pyerr(&err.into())
+        | (ErrorKind::InvalidData, ErrorDetail::CallerData) => PyValueError::new_err(msg),
+        _ => PyIOError::new_err(msg),
     }
 }
 
@@ -67,109 +87,143 @@ mod tests {
     use pyo3::prelude::*;
     use pyo3::types::PyType;
 
-    /// Every `CodecError` variant keeps the exception class and message it had
-    /// before the mapping moved onto `kind()` + `detail()`.
+    fn assert_raises(py: Python<'_>, err: PyErr, class: &str, message: &str) {
+        let ty = err.get_type(py);
+        assert_eq!(ty.name().unwrap().to_string(), class, "{message}");
+        assert!(ty.is_subclass(&PyType::new::<PyException>(py)).unwrap());
+        assert_eq!(err.value(py).str().unwrap().to_string(), message);
+    }
+
+    /// Every (kind, detail, message) core produces — pinned per variant by
+    /// core's `every_variant_kind_detail_and_message` — keeps the exception
+    /// class and message it had before the mapping moved onto the public
+    /// surface.
     #[test]
     fn exception_classes_and_messages_are_unchanged() {
-        let s = || "x".to_string();
-        let cases: Vec<(CodecError, &str, String)> = vec![
+        use ErrorKind::*;
+        let other = ErrorDetail::Other;
+        let block = |row, col, level| ErrorDetail::Block { row, col, level };
+        let cases: Vec<(ErrorKind, ErrorDetail<'static>, &str, &str, &str)> = vec![
+            (Io, other, "IO error: io", "OSError", "IO error: io"),
             (
-                CodecError::Io(std::io::Error::other("io")),
+                InvalidData,
+                other,
+                "Invalid format: x",
                 "OSError",
-                "IO error: io".into(),
+                "Invalid format: x",
             ),
-            (CodecError::InvalidFormat(s()), "OSError", "Invalid format: x".into()),
-            (CodecError::Unsupported(s()), "OSError", "Unsupported feature: x".into()),
-            (CodecError::Decode(s()), "OSError", "Decode error: x".into()),
-            (CodecError::Encode(s()), "OSError", "Encode error: x".into()),
-            (CodecError::AssetNotFound("k".into()), "KeyError", "'k'".into()),
             (
-                CodecError::InvalidBlockCoordinates(1, 2, 3),
+                Unsupported,
+                other,
+                "Unsupported feature: x",
+                "OSError",
+                "Unsupported feature: x",
+            ),
+            (
+                InvalidData,
+                other,
+                "Decode error: x",
+                "OSError",
+                "Decode error: x",
+            ),
+            (
+                Encode,
+                other,
+                "Encode error: x",
+                "OSError",
+                "Encode error: x",
+            ),
+            (
+                NotFound,
+                ErrorDetail::Key("k"),
+                "Asset not found: k",
+                "KeyError",
+                "'k'",
+            ),
+            (
+                OutOfRange,
+                block(1, 2, Some(3)),
+                "Invalid block coordinates: row=1, col=2, level=3",
                 "IndexError",
-                "Invalid block: row=1, col=2, level=3".into(),
+                "Invalid block: row=1, col=2, level=3",
             ),
             (
-                CodecError::InvalidResolutionLevel(4),
+                OutOfRange,
+                other,
+                "Invalid resolution level: 4",
                 "ValueError",
-                "Invalid resolution level: 4".into(),
+                "Invalid resolution level: 4",
             ),
-            (CodecError::Parse(s()), "ValueError", "Parse error: x".into()),
             (
-                CodecError::DuplicateKey("k".into()),
+                InvalidData,
+                ErrorDetail::CallerData,
+                "Parse error: x",
                 "ValueError",
-                "Duplicate key: k".into(),
+                "Parse error: x",
             ),
-            (CodecError::InvalidInput(s()), "ValueError", "Invalid input: x".into()),
             (
-                CodecError::InvalidResolutionLevelRange {
-                    requested: 7,
-                    available: 6,
-                    max_valid: 5,
-                },
+                InvalidInput,
+                ErrorDetail::Key("k"),
+                "Duplicate asset key: k",
                 "ValueError",
-                "Invalid resolution level: requested level 7, but only 6 levels available (0-5)"
-                    .into(),
+                "Duplicate key: k",
             ),
             (
-                CodecError::J2KDecode {
-                    message: s(),
-                    byte_offset: 9,
-                },
+                InvalidInput,
+                other,
+                "Invalid input: x",
+                "ValueError",
+                "Invalid input: x",
+            ),
+            (
+                InvalidData,
+                other,
+                "J2K decode error at byte offset 9: x",
                 "OSError",
-                "J2K decode error at byte offset 9: x".into(),
+                "J2K decode error at byte offset 9: x",
             ),
             (
-                CodecError::J2KEncode {
-                    reason: s(),
-                    width: 1,
-                    height: 2,
-                    num_components: 3,
-                    bits_per_component: 8,
-                    lossless: true,
-                },
-                "OSError",
-                "J2K encode error: x (params: 1x2, 3 bands, 8 bpp, lossless=true)".into(),
-            ),
-            (
-                CodecError::BlockNotFound { row: 1, col: 2 },
+                OutOfRange,
+                block(1, 2, None),
+                "Block not found: row=1, col=2",
                 "IndexError",
-                "Block not found: row=1, col=2".into(),
+                "Block not found: row=1, col=2",
             ),
             (
-                CodecError::MissingBlocks {
-                    expected: 4,
-                    provided: 1,
-                    ic: "NC".into(),
-                },
+                InvalidData,
+                ErrorDetail::CallerData,
+                "Invalid mask table: x",
                 "ValueError",
-                "Missing blocks for non-masked IC 'NC': expected 4 blocks, but only 1 were provided"
-                    .into(),
+                "Invalid mask table: x",
             ),
             (
-                CodecError::InvalidMaskTable { reason: s() },
-                "ValueError",
-                "Invalid mask table: x".into(),
-            ),
-            (CodecError::Python(s()), "RuntimeError", "Python error: x".into()),
-            (
-                CodecError::Transport("t".into()),
+                Transport,
+                other,
+                "Transport error: t",
                 "OSError",
-                "Transport error: t".into(),
+                "Transport error: t",
             ),
         ];
         Python::attach(|py| {
-            for (err, class, message) in cases {
-                let label = format!("{err:?}");
-                let py_err: PyErr = err.into();
-                let ty = py_err.get_type(py);
-                assert_eq!(ty.name().unwrap().to_string(), class, "{label}");
-                assert!(ty.is_subclass(&PyType::new::<PyException>(py)).unwrap());
-                assert_eq!(
-                    py_err.value(py).str().unwrap().to_string(),
-                    message,
-                    "{label}"
-                );
+            for (kind, detail, msg, class, message) in cases {
+                assert_raises(py, exception(kind, detail, msg.into()), class, message);
             }
+        });
+    }
+
+    #[test]
+    fn callback_errors_raise_runtime_error() {
+        Python::attach(|py| {
+            let err = to_py_err(callback_error("boom"));
+            assert_raises(py, err, "RuntimeError", "Python error: boom");
+        });
+    }
+
+    #[test]
+    fn transport_errors_raise_io_error() {
+        Python::attach(|py| {
+            let err = to_py_err(Error::transport("reset"));
+            assert_raises(py, err, "OSError", "Transport error: reset");
         });
     }
 }

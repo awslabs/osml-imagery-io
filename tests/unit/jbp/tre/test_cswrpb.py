@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 from aws.osml.io import StructureRegistry
 
-STRUCTURES_DIR = Path("data/structures")
+STRUCTURES_DIR = Path("crates/osml-imagery-io/structures")
 
 _V21 = "+1.00000000000000E+00"  # 21-char BCS scientific-notation value
 

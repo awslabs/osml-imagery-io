@@ -1,5 +1,5 @@
 pub mod common;
 pub mod dted;
-pub mod jbp;
+pub mod nitf;
 pub mod png;
 pub mod tiff;

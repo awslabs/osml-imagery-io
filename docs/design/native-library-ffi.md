@@ -10,9 +10,9 @@ The project links against three native C libraries for image codec support:
 
 | Library | Purpose | Linking | Rust module |
 |---------|---------|---------|-------------|
-| OpenJPEG (libopenjp2) | JPEG 2000 encode/decode | Dynamic (dev), Static (release) | `src/j2k/` |
-| libjpeg-turbo | JPEG encode/decode | Dynamic (dev), Static (release) | `src/jpeg/` |
-| libtiff | TIFF read/write | Dynamic (dev), Static (release) | `src/tiff/` |
+| OpenJPEG (libopenjp2) | JPEG 2000 encode/decode | Dynamic (dev), Static (release) | `crates/osml-imagery-io/src/j2k/` |
+| libjpeg-turbo | JPEG encode/decode | Dynamic (dev), Static (release) | `crates/osml-imagery-io/src/jpeg/` |
+| libtiff | TIFF read/write | Dynamic (dev), Static (release) | `crates/osml-imagery-io/src/tiff/` |
 
 Each library has a `sys.rs` module containing raw `#[repr(C)]` struct definitions and
 `extern "C"` function declarations. These must exactly match the C headers for the
@@ -126,7 +126,7 @@ layout is identical regardless of precision.
 
 ## FFI Surface Area by Library
 
-### OpenJPEG (`src/j2k/sys.rs`)
+### OpenJPEG (`crates/osml-imagery-io/src/j2k/sys.rs`)
 
 Six `#[repr(C)]` structs cross the FFI boundary:
 
@@ -143,9 +143,9 @@ The codec, stream, and codestream info/index types are opaque (zero-sized).
 then passed to `opj_set_default_encoder_parameters` / `opj_set_default_decoder_parameters`
 which write the full struct. A size mismatch causes stack corruption — this was the root
 cause of a segfault in the statically linked J2K encode path, where the vendored
-OpenJPEG headers disagreed with the struct sizes assumed by `src/j2k/ffi.rs`.
+OpenJPEG headers disagreed with the struct sizes assumed by `crates/osml-imagery-io/src/j2k/ffi.rs`.
 
-### libjpeg-turbo (`src/jpeg/sys.rs`)
+### libjpeg-turbo (`crates/osml-imagery-io/src/jpeg/sys.rs`)
 
 Two API surfaces:
 
@@ -165,7 +165,7 @@ structs and must also be correct.
 **Risk level: Medium.** Currently dormant because only TurboJPEG is used. Becomes high
 when 12-bit JPEG support is enabled.
 
-### libtiff (`src/tiff/sys.rs`)
+### libtiff (`crates/osml-imagery-io/src/tiff/sys.rs`)
 
 One `#[repr(C)]` struct: `TIFFFieldInfo` (24 bytes), used for custom tag registration.
 

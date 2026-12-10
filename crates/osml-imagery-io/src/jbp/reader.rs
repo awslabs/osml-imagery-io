@@ -123,7 +123,7 @@ impl JBPDatasetReader {
         let format = validate_nitf_magic(probe_data)?;
 
         // Create structure registry for all NITF structure definitions
-        // All definitions are loaded from KSY files in data/structures/
+        // All definitions are loaded from KSY files in structures/
         let registry = Arc::new(StructureRegistry::new());
 
         // Load file header structure definition from registry (KSY file)
@@ -1993,7 +1993,10 @@ mod remote_tests {
     use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
     use std::path::Path;
 
-    const NC_UNIT_FILE: &str = "data/unit/nitf21-256x256-3band-8bit-nc.ntf";
+    const NC_UNIT_FILE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/unit/nitf21-256x256-3band-8bit-nc.ntf"
+    );
 
     /// Shared `(offset, len)` fetch log produced by the fake reader.
     type FetchLog = std::sync::Arc<std::sync::Mutex<Vec<(u64, usize)>>>;
@@ -2692,7 +2695,12 @@ mod nitf_integration_tests {
     fn get_integration_data_dir() -> std::path::PathBuf {
         std::env::var("OSML_IO_INTEGRATION_DATA")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("data/integration"))
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../data/integration"
+                ))
+            })
     }
 
     /// Recursively find all NITF files in a directory.

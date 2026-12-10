@@ -16,7 +16,7 @@ use crate::traits::AssetProvider;
 use crate::types::PixelType;
 
 fn fixture(name: &str) -> String {
-    format!("{}/data/unit/{name}", env!("CARGO_MANIFEST_DIR"))
+    format!("{}/../../data/unit/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
 fn fixture_bytes(name: &str) -> Vec<u8> {

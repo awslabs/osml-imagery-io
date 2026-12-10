@@ -30,7 +30,7 @@ use crate::jbp::image::types::InterleaveMode;
 use crate::jbp::image::jpeg_decoder::JpegColorSpace;
 use crate::jpeg::JpegCodec;
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 use crate::jpeg::JpegComrat;
 
 /// Block encoder for JPEG DCT compressed imagery.
@@ -182,7 +182,7 @@ impl JpegBlockEncoder {
     /// - 2.3: 12-bit returns error (not supported)
     /// - 2.4: 8-bit RGB encoding
     /// - 2.5: YCbCr601 color space handling
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     pub fn encode_block(&self, pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         use crate::jpeg::ffi;
 
@@ -237,10 +237,10 @@ impl JpegBlockEncoder {
     }
 
     /// Encode a block to JPEG format (stub when libjpeg-turbo is not available).
-    #[cfg(not(feature = "libjpeg-turbo"))]
+    #[cfg(not(feature = "jpeg"))]
     pub fn encode_block(&self, _pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         Err(CodecError::Unsupported(
-            "JPEG encoding requires the libjpeg-turbo feature".into(),
+            "JPEG encoding requires the jpeg feature".into(),
         ))
     }
 
@@ -264,7 +264,7 @@ impl JpegBlockEncoder {
     ///
     /// # Requirements
     /// - 2.6: Multiband JPEG encoding (IMODE=B or S)
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     pub fn encode_multiband_block(&self, pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         use crate::jpeg::ffi;
 
@@ -333,10 +333,10 @@ impl JpegBlockEncoder {
     }
 
     /// Encode a multiband block (stub when libjpeg-turbo is not available).
-    #[cfg(not(feature = "libjpeg-turbo"))]
+    #[cfg(not(feature = "jpeg"))]
     pub fn encode_multiband_block(&self, _pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         Err(CodecError::Unsupported(
-            "JPEG encoding requires the libjpeg-turbo feature".into(),
+            "JPEG encoding requires the jpeg feature".into(),
         ))
     }
 
@@ -387,7 +387,7 @@ impl JpegBlockEncoder {
 /// - 2.4: Encode 3-band RGB images (IMODE=P)
 /// - 2.5: Convert RGB to YCbCr601 before compression
 /// - 2.6: Encode multiband images (IMODE=B or S)
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 pub struct JpegNitfBlockEncoder {
     /// The underlying JPEG encoder
     jpeg_encoder: JpegBlockEncoder,
@@ -423,7 +423,7 @@ pub struct JpegNitfBlockEncoder {
     bytes_per_pixel: usize,
 }
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 impl JpegNitfBlockEncoder {
     /// Create a new JPEG NITF block encoder.
     ///
@@ -541,7 +541,7 @@ impl JpegNitfBlockEncoder {
     }
 }
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 impl BlockEncoder for JpegNitfBlockEncoder {
     fn encode_block(
         &mut self,
@@ -675,10 +675,10 @@ impl BlockEncoder for JpegNitfBlockEncoder {
 // Safety: JpegNitfBlockEncoder is thread-safe
 // - jpeg_encoder contains only primitive types and JpegCodec (which is Send+Sync)
 // - All other fields are primitive types or standard collections
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 unsafe impl Send for JpegNitfBlockEncoder {}
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 unsafe impl Sync for JpegNitfBlockEncoder {}
 
 #[cfg(test)]
@@ -892,10 +892,10 @@ mod tests {
     }
 
     // =========================================================================
-    // Encode Tests (require libjpeg-turbo feature)
+    // Encode Tests (require jpeg feature)
     // =========================================================================
 
-    #[cfg(feature = "libjpeg-turbo")]
+    #[cfg(feature = "jpeg")]
     mod encode_tests {
         use super::*;
         use crate::jpeg::ffi::decompress_8bit;
