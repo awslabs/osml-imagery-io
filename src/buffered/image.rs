@@ -9,6 +9,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::assembly::{pad_pixel_bytes, TileAssembler};
 use crate::error::CodecError;
+use crate::tensor::{resolve_bands, select_bands, DlTensor};
 use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
 use crate::types::PixelType;
 
@@ -171,11 +172,12 @@ pub struct BufferedImageAssetProvider {
     /// Detailed description
     description: String,
     /// Semantic roles
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Image configuration
     config: MemoryImageConfig,
-    /// Block data storage (block_row, block_col) -> data
-    blocks: RwLock<HashMap<(u32, u32), Vec<u8>>>,
+    /// Block storage (block_row, block_col) -> tensor, held exactly as `set_block`
+    /// received it
+    blocks: RwLock<HashMap<(u32, u32), DlTensor>>,
     /// Set of block coordinates that have been provided via set_block()
     /// Used for sparse image support with masked IC values
     provided_blocks: RwLock<HashSet<(u32, u32)>>,
@@ -203,7 +205,7 @@ impl BufferedImageAssetProvider {
                 "{}x{} {}-band {} image",
                 config.num_columns, config.num_rows, config.num_bands, config.irep
             ),
-            roles: vec!["data".to_string()],
+            roles: vec![crate::Role::DATA],
             config,
             blocks: RwLock::new(HashMap::new()),
             provided_blocks: RwLock::new(HashSet::new()),
@@ -261,6 +263,57 @@ impl BufferedImageAssetProvider {
         self
     }
 
+    /// A copy-on-write view of `source`: same geometry, blocking, pixel type,
+    /// title, description, and metadata. Blocks not replaced through
+    /// [`set_block`](Self::set_block) are read from `source` on demand, so
+    /// nothing is copied up front.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if `source`
+    /// has a zero dimension or band count.
+    pub fn from_provider(key: &str, source: Arc<dyn ImageAssetProvider>) -> crate::Result<Self> {
+        Ok(Self::from_provider_blocked(key, source, None, None)?)
+    }
+
+    /// [`from_provider`](Self::from_provider) with an optional different
+    /// block size, for Python's `from_provider(block_width=, block_height=)`.
+    /// A source block size of 0 (one block for the whole image) becomes the
+    /// image size.
+    pub(crate) fn from_provider_blocked(
+        key: &str,
+        source: Arc<dyn ImageAssetProvider>,
+        block_width: Option<u32>,
+        block_height: Option<u32>,
+    ) -> Result<Self, CodecError> {
+        let (cols, rows, bands) = (source.num_columns(), source.num_rows(), source.num_bands());
+        if cols == 0 || rows == 0 || bands == 0 {
+            return Err(CodecError::InvalidInput(format!(
+                "source image '{}' is {cols}x{rows} with {bands} bands; every dimension must be positive",
+                source.key()
+            )));
+        }
+        let or_whole = |b: u32, whole: u32| if b == 0 { whole } else { b };
+        let bw =
+            block_width.unwrap_or_else(|| or_whole(source.num_pixels_per_block_horizontal(), cols));
+        let bh =
+            block_height.unwrap_or_else(|| or_whole(source.num_pixels_per_block_vertical(), rows));
+        if bw == 0 || bh == 0 {
+            return Err(CodecError::InvalidInput(
+                "block width and height must be positive".into(),
+            ));
+        }
+        let config = MemoryImageConfig::new(cols, rows)
+            .with_bands(bands)
+            .with_block_size(bw, bh)
+            .with_pixel_type(source.pixel_value_type())
+            .with_actual_bits_per_pixel(source.actual_bits_per_pixel());
+        Ok(Self::new(key, config)
+            .with_title(source.title(), source.description())
+            .with_metadata(source.metadata())
+            .with_source(source))
+    }
+
     /// Get the image configuration.
     pub fn config(&self) -> &MemoryImageConfig {
         &self.config
@@ -280,22 +333,60 @@ impl BufferedImageAssetProvider {
             .unwrap_or_default()
     }
 
-    /// Set block data at the given coordinates.
+    /// The true size `[bands, rows, cols]` of block `(block_row, block_col)`: edge
+    /// blocks are smaller than the nominal block size.
+    pub(crate) fn block_dims(&self, block_row: u32, block_col: u32) -> [u32; 3] {
+        let c = &self.config;
+        let rows = c.block_height.min(c.num_rows - block_row * c.block_height);
+        let cols = c.block_width.min(c.num_columns - block_col * c.block_width);
+        [c.num_bands, rows, cols]
+    }
+
+    /// Checks that `tensor` is a CPU tensor of the configured pixel type and of
+    /// `expected` shape.
+    fn check_tensor(&self, tensor: &DlTensor, expected: [u32; 3]) -> Result<(), CodecError> {
+        if tensor.pixel_type() != Some(self.config.pixel_type) {
+            return Err(CodecError::InvalidInput(format!(
+                "tensor dtype {:?} does not match the provider's pixel type {:?}",
+                tensor.dtype(),
+                self.config.pixel_type
+            )));
+        }
+        if tensor.block_shape() != expected || tensor.shape() != expected.map(|d| d as usize) {
+            return Err(CodecError::InvalidInput(format!(
+                "tensor shape {:?} does not match the expected [bands, rows, cols] {:?}",
+                tensor.shape(),
+                expected
+            )));
+        }
+        // Stored tensors are read back through `as_bytes`, so they must be on the CPU.
+        tensor.as_bytes()?;
+        Ok(())
+    }
+
+    /// Set one block's pixels.
     ///
-    /// # Arguments
-    /// * `block_row` - Row index of the block
-    /// * `block_col` - Column index of the block
-    /// * `data` - Raw pixel data in band-sequential (BSQ) format
+    /// `tensor` must have the provider's pixel type and the block's true shape
+    /// `[bands, rows, cols]` (edge blocks are smaller than the nominal block size), as
+    /// `get_block` returns it. The tensor is stored as-is, without copying; a later
+    /// `get_block` of this block returns a copy.
     ///
-    /// # Returns
-    /// Ok(()) on success, or an error if coordinates are invalid.
-    pub fn set_block(&self, block_row: u32, block_col: u32, data: &[u8]) -> Result<(), CodecError> {
+    /// # Errors
+    /// `InvalidBlockCoordinates` for a block outside the grid; `InvalidInput` for a
+    /// dtype or shape mismatch or a non-CPU tensor.
+    pub fn set_block(
+        &self,
+        block_row: u32,
+        block_col: u32,
+        tensor: DlTensor,
+    ) -> Result<(), CodecError> {
         let num_blocks_h = self.config.num_blocks_horizontal();
         let num_blocks_v = self.config.num_blocks_vertical();
 
         if block_row >= num_blocks_v || block_col >= num_blocks_h {
             return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
         }
+        self.check_tensor(&tensor, self.block_dims(block_row, block_col))?;
 
         let mut blocks = self.blocks.write().map_err(|_| {
             CodecError::Decode("Failed to acquire write lock on blocks".to_string())
@@ -305,32 +396,20 @@ impl BufferedImageAssetProvider {
             CodecError::Decode("Failed to acquire write lock on provided_blocks".to_string())
         })?;
 
-        blocks.insert((block_row, block_col), data.to_vec());
+        blocks.insert((block_row, block_col), tensor);
         provided.insert((block_row, block_col));
         Ok(())
     }
 
-    /// Set the full image data from a contiguous array.
+    /// Set the whole image from one `[bands, rows, cols]` tensor of the provider's
+    /// pixel type, split into blocks. A single-block image stores the tensor as-is;
+    /// otherwise each block is copied out of it.
     ///
-    /// The data should be in band-sequential format (bands, rows, cols).
-    /// This method will split the data into blocks automatically.
-    ///
-    /// # Arguments
-    /// * `data` - Raw pixel data in band-sequential format
-    pub fn set_full_image(&self, data: &[u8]) -> Result<(), CodecError> {
-        let bytes_per_pixel = self.config.pixel_type.bytes_per_pixel();
-        let expected_size = (self.config.num_rows as usize)
-            * (self.config.num_columns as usize)
-            * (self.config.num_bands as usize)
-            * bytes_per_pixel;
-
-        if data.len() != expected_size {
-            return Err(CodecError::Decode(format!(
-                "Data size mismatch: expected {} bytes, got {}",
-                expected_size,
-                data.len()
-            )));
-        }
+    /// # Errors
+    /// `InvalidInput` for a dtype or shape mismatch or a non-CPU tensor.
+    pub fn set_full_image(&self, tensor: DlTensor) -> Result<(), CodecError> {
+        let c = &self.config;
+        self.check_tensor(&tensor, [c.num_bands, c.num_rows, c.num_columns])?;
 
         // Split into blocks (data is already in BSQ format)
         let num_blocks_h = self.config.num_blocks_horizontal();
@@ -344,10 +423,17 @@ impl BufferedImageAssetProvider {
             CodecError::Decode("Failed to acquire write lock on provided_blocks".to_string())
         })?;
 
+        if num_blocks_h == 1 && num_blocks_v == 1 {
+            blocks.insert((0, 0), tensor);
+            provided.insert((0, 0));
+            return Ok(());
+        }
+
+        let data = tensor.as_bytes()?;
         for block_row in 0..num_blocks_v {
             for block_col in 0..num_blocks_h {
-                let block_data = self.extract_block_bsq(data, block_row, block_col)?;
-                blocks.insert((block_row, block_col), block_data);
+                let block = self.extract_block_bsq(data, block_row, block_col)?;
+                blocks.insert((block_row, block_col), block);
                 provided.insert((block_row, block_col));
             }
         }
@@ -361,7 +447,7 @@ impl BufferedImageAssetProvider {
         bsq_data: &[u8],
         block_row: u32,
         block_col: u32,
-    ) -> Result<Vec<u8>, CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         let bytes_per_pixel = self.config.pixel_type.bytes_per_pixel();
         let num_bands = self.config.num_bands as usize;
         let num_rows = self.config.num_rows as usize;
@@ -377,9 +463,12 @@ impl BufferedImageAssetProvider {
         let block_rows = end_row - start_row;
         let block_cols = end_col - start_col;
         let block_band_size = block_rows * block_cols * bytes_per_pixel;
-        let block_size = num_bands * block_band_size;
 
-        let mut block_data = vec![0u8; block_size];
+        let mut tensor = DlTensor::for_block(
+            [num_bands as u32, block_rows as u32, block_cols as u32],
+            self.config.pixel_type,
+        )?;
+        let block_data = tensor.as_mut_bytes()?;
 
         // Extract each band
         for band in 0..num_bands {
@@ -398,7 +487,7 @@ impl BufferedImageAssetProvider {
             }
         }
 
-        Ok(block_data)
+        Ok(tensor)
     }
 
     /// Get the raw image data in band-sequential format.
@@ -422,7 +511,8 @@ impl BufferedImageAssetProvider {
 
         for block_row in 0..num_blocks_v {
             for block_col in 0..num_blocks_h {
-                if let Some(block_data) = blocks.get(&(block_row, block_col)) {
+                if let Some(block) = blocks.get(&(block_row, block_col)) {
+                    let block_data = block.as_bytes()?;
                     // Calculate block bounds
                     let start_row = (block_row * self.config.block_height) as usize;
                     let start_col = (block_col * self.config.block_width) as usize;
@@ -461,6 +551,33 @@ impl BufferedImageAssetProvider {
     }
 }
 
+#[cfg(test)]
+impl BufferedImageAssetProvider {
+    /// Test-only: `set_block` from native-endian bytes of the block's true shape.
+    pub(crate) fn set_block_bytes(
+        &self,
+        block_row: u32,
+        block_col: u32,
+        data: &[u8],
+    ) -> Result<(), CodecError> {
+        let c = &self.config;
+        if block_row >= c.num_blocks_vertical() || block_col >= c.num_blocks_horizontal() {
+            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
+        }
+        let shape = self.block_dims(block_row, block_col);
+        let t = DlTensor::block_from_bytes(shape, c.pixel_type, data)?;
+        self.set_block(block_row, block_col, t)
+    }
+
+    /// Test-only: `set_full_image` from native-endian bytes of the image's shape.
+    pub(crate) fn set_full_image_bytes(&self, data: &[u8]) -> Result<(), CodecError> {
+        let c = &self.config;
+        let shape = [c.num_bands, c.num_rows, c.num_columns];
+        let t = DlTensor::block_from_bytes(shape, c.pixel_type, data)?;
+        self.set_full_image(t)
+    }
+}
+
 impl AssetMetadata for BufferedImageAssetProvider {
     fn key(&self) -> &str {
         &self.key
@@ -478,12 +595,12 @@ impl AssetMetadata for BufferedImageAssetProvider {
         "application/vnd.nitf.image"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-        self.get_raw_bsq()
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+        Ok(self.get_raw_bsq()?.into())
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -497,7 +614,7 @@ impl ImageAssetProvider for BufferedImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         if resolution_level != 0 {
             return Ok(false);
         }
@@ -544,13 +661,14 @@ impl ImageAssetProvider for BufferedImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         if resolution_level != 0 {
             return Err(CodecError::InvalidBlockCoordinates(
                 block_row,
                 block_col,
                 resolution_level,
-            ));
+            )
+            .into());
         }
 
         let num_blocks_h = self.config.num_blocks_horizontal();
@@ -561,171 +679,95 @@ impl ImageAssetProvider for BufferedImageAssetProvider {
                 block_row,
                 block_col,
                 resolution_level,
-            ));
+            )
+            .into());
         }
 
-        // Check local overrides first
-        let has_local = {
+        // Serve local overrides first. The stored tensor cannot move out through
+        // `&self`, and `get_block` returns a writable, owned buffer, so this copies.
+        {
             let blocks = self.blocks.read().map_err(|_| {
                 CodecError::Decode("Failed to acquire read lock on blocks".to_string())
             })?;
-            blocks.contains_key(&(block_row, block_col))
-        };
-
-        if has_local {
-            // Serve from local block storage
-            let blocks = self.blocks.read().map_err(|_| {
-                CodecError::Decode("Failed to acquire read lock on blocks".to_string())
-            })?;
-
-            let block_data = blocks.get(&(block_row, block_col)).ok_or_else(|| {
-                CodecError::Decode(format!("Block ({}, {}) not found", block_row, block_col))
-            })?;
-
-            // Calculate actual block dimensions (may be smaller for edge blocks)
-            let start_row = block_row * self.config.block_height;
-            let start_col = block_col * self.config.block_width;
-            let block_rows = (self.config.block_height).min(self.config.num_rows - start_row);
-            let block_cols = (self.config.block_width).min(self.config.num_columns - start_col);
-
-            let num_bands = if let Some(band_indices) = bands {
-                band_indices.len() as u32
-            } else {
-                self.config.num_bands
-            };
-
-            // If specific bands requested, extract them from BSQ data
-            let output_data = if let Some(band_indices) = bands {
-                let bytes_per_pixel = self.config.pixel_type.bytes_per_pixel();
-                let block_band_size = (block_rows * block_cols) as usize * bytes_per_pixel;
-                let mut extracted = Vec::with_capacity(band_indices.len() * block_band_size);
-
-                for &band in band_indices {
-                    let src_band_start = (band as usize) * block_band_size;
-                    let src_band_end = src_band_start + block_band_size;
-                    if src_band_end <= block_data.len() {
-                        extracted.extend_from_slice(&block_data[src_band_start..src_band_end]);
-                    }
-                }
-                extracted
-            } else {
-                block_data.clone()
-            };
-
-            // Return shape as [bands, rows, cols] (CHW format)
-            Ok((output_data, [num_bands, block_rows, block_cols]))
-        } else if let Some(ref source) = self.source {
-            let src_bw = source.num_pixels_per_block_horizontal();
-            let src_bh = source.num_pixels_per_block_vertical();
-            let (src_grid_rows, src_grid_cols) = source.block_grid_size();
-            let block_within_source = block_row < src_grid_rows && block_col < src_grid_cols;
-
-            let (all_band_data, shape) = if src_bw == self.config.block_width
-                && src_bh == self.config.block_height
-                && block_within_source
-            {
-                source.get_block(block_row, block_col, resolution_level, None)?
-            } else {
-                let assembler = TileAssembler::new(
-                    source.as_ref(),
-                    self.config.block_width,
-                    self.config.block_height,
-                );
-
-                if !assembler.has_block(block_row, block_col) {
-                    // Block is entirely outside source extent — return pad-filled buffer
-                    let block_rows = self
-                        .config
-                        .block_height
-                        .min(self.config.num_rows - block_row * self.config.block_height);
-                    let block_cols = self
-                        .config
-                        .block_width
-                        .min(self.config.num_columns - block_col * self.config.block_width);
-                    let pad = pad_pixel_bytes(self.pad_pixel_value(), self.config.pixel_type);
-                    let buf_size = (block_rows as usize)
-                        * (block_cols as usize)
-                        * (self.config.num_bands as usize)
-                        * pad.len();
-                    let mut buf = vec![0u8; buf_size];
-                    if pad.iter().any(|&b| b != 0) {
-                        for chunk in buf.chunks_exact_mut(pad.len()) {
-                            chunk.copy_from_slice(&pad);
-                        }
-                    }
-                    (buf, [self.config.num_bands, block_rows, block_cols])
-                } else {
-                    let (tile_data, tile_shape) =
-                        assembler.get_output_tile(block_row, block_col)?;
-                    let [_bands, tile_rows, tile_cols] = tile_shape;
-
-                    // Expected block dimensions for this position
-                    let block_rows = self
-                        .config
-                        .block_height
-                        .min(self.config.num_rows - block_row * self.config.block_height);
-                    let block_cols = self
-                        .config
-                        .block_width
-                        .min(self.config.num_columns - block_col * self.config.block_width);
-
-                    if tile_rows == block_rows && tile_cols == block_cols {
-                        (tile_data, tile_shape)
-                    } else {
-                        // Partial overlap — pad to expected block dimensions
-                        let pad = pad_pixel_bytes(self.pad_pixel_value(), self.config.pixel_type);
-                        let bpp = pad.len();
-                        let out_size = (block_rows as usize)
-                            * (block_cols as usize)
-                            * (self.config.num_bands as usize)
-                            * bpp;
-                        let mut buf = vec![0u8; out_size];
-                        if pad.iter().any(|&b| b != 0) {
-                            for chunk in buf.chunks_exact_mut(bpp) {
-                                chunk.copy_from_slice(&pad);
-                            }
-                        }
-                        let out_band_size = (block_rows as usize) * (block_cols as usize) * bpp;
-                        let tile_band_size = (tile_rows as usize) * (tile_cols as usize) * bpp;
-                        for band in 0..self.config.num_bands as usize {
-                            for row in 0..tile_rows as usize {
-                                let src_off =
-                                    band * tile_band_size + row * (tile_cols as usize) * bpp;
-                                let dst_off =
-                                    band * out_band_size + row * (block_cols as usize) * bpp;
-                                let copy_bytes = (tile_cols as usize) * bpp;
-                                buf[dst_off..dst_off + copy_bytes]
-                                    .copy_from_slice(&tile_data[src_off..src_off + copy_bytes]);
-                            }
-                        }
-                        (buf, [self.config.num_bands, block_rows, block_cols])
-                    }
-                }
-            };
-
-            // Apply band subsetting if requested
-            if let Some(band_indices) = bands {
-                let [_, rows, cols] = shape;
-                let bytes_per_pixel = self.config.pixel_type.bytes_per_pixel();
-                let block_band_size = (rows as usize) * (cols as usize) * bytes_per_pixel;
-                let mut extracted = Vec::with_capacity(band_indices.len() * block_band_size);
-                for &band in band_indices {
-                    let src_band_start = (band as usize) * block_band_size;
-                    let src_band_end = src_band_start + block_band_size;
-                    if src_band_end <= all_band_data.len() {
-                        extracted.extend_from_slice(&all_band_data[src_band_start..src_band_end]);
-                    }
-                }
-                Ok((extracted, [band_indices.len() as u32, rows, cols]))
-            } else {
-                Ok((all_band_data, shape))
+            if let Some(block) = blocks.get(&(block_row, block_col)) {
+                return select_bands(
+                    block.as_bytes()?,
+                    block.block_shape(),
+                    self.config.pixel_type,
+                    bands,
+                )
+                .map_err(Into::into);
             }
-        } else {
-            Err(CodecError::Decode(format!(
+        }
+
+        let Some(ref source) = self.source else {
+            return Err(CodecError::Decode(format!(
                 "Block ({}, {}) not found",
                 block_row, block_col
-            )))
+            ))
+            .into());
+        };
+
+        let src_bw = source.num_pixels_per_block_horizontal();
+        let src_bh = source.num_pixels_per_block_vertical();
+        let (src_grid_rows, src_grid_cols) = source.block_grid_size();
+        let block_within_source = block_row < src_grid_rows && block_col < src_grid_cols;
+
+        // Matching grids: the source's tensor passes straight through, band
+        // selection included.
+        if src_bw == self.config.block_width
+            && src_bh == self.config.block_height
+            && block_within_source
+        {
+            return source.get_block(block_row, block_col, resolution_level, bands);
         }
+
+        let requested_bands = resolve_bands(bands, self.config.num_bands)?;
+        let [num_bands, block_rows, block_cols] = self.block_dims(block_row, block_col);
+        let pad = pad_pixel_bytes(self.pad_pixel_value(), self.config.pixel_type);
+        let out_shape = [requested_bands.len() as u32, block_rows, block_cols];
+
+        let assembler = TileAssembler::new(
+            source.as_ref(),
+            self.config.block_width,
+            self.config.block_height,
+        );
+        if !assembler.has_block(block_row, block_col) {
+            // Block is entirely outside the source extent: all pad.
+            return DlTensor::filled_block(out_shape, self.config.pixel_type, &pad)
+                .map_err(Into::into);
+        }
+
+        // Assemble from the source grid, then copy the overlap (the whole tile, or
+        // a partial overlap into the pad-filled block) for each requested band.
+        let tile = assembler.get_output_tile(block_row, block_col)?;
+        let [tile_bands, tile_rows, tile_cols] = tile.block_shape();
+        if tile_bands != num_bands {
+            return Err(CodecError::Decode(format!(
+                "source tile has {tile_bands} bands, provider is configured for {num_bands}"
+            ))
+            .into());
+        }
+        if bands.is_none() && tile_rows == block_rows && tile_cols == block_cols {
+            return Ok(tile);
+        }
+        let mut out = DlTensor::filled_block(out_shape, self.config.pixel_type, &pad)?;
+        let bpp = pad.len();
+        let tile_data = tile.as_bytes()?;
+        let dst = out.as_mut_bytes()?;
+        let out_band_size = (block_rows as usize) * (block_cols as usize) * bpp;
+        let tile_band_size = (tile_rows as usize) * (tile_cols as usize) * bpp;
+        let copy_rows = tile_rows.min(block_rows) as usize;
+        let copy_bytes = (tile_cols.min(block_cols) as usize) * bpp;
+        for (dst_band, &src_band) in requested_bands.iter().enumerate() {
+            for row in 0..copy_rows {
+                let src_off = src_band as usize * tile_band_size + row * (tile_cols as usize) * bpp;
+                let dst_off = dst_band * out_band_size + row * (block_cols as usize) * bpp;
+                dst[dst_off..dst_off + copy_bytes]
+                    .copy_from_slice(&tile_data[src_off..src_off + copy_bytes]);
+            }
+        }
+        Ok(out)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -826,17 +868,84 @@ mod tests {
     }
 
     #[test]
+    fn set_block_stores_tensor_without_copy_and_get_block_copies() {
+        let config = MemoryImageConfig::new(20, 10)
+            .with_bands(2)
+            .with_block_size(16, 16)
+            .with_pixel_type(PixelType::UInt16);
+        let provider = BufferedImageAssetProvider::new("img", config);
+
+        // Edge block (0, 1) is 4 columns wide.
+        let t = DlTensor::from_vec([2, 10, 4], (0..80u16).collect()).unwrap();
+        let ptr = t.as_bytes().unwrap().as_ptr();
+        provider.set_block(0, 1, t).unwrap();
+        let stored = provider.blocks.read().unwrap();
+        assert_eq!(
+            stored[&(0, 1)].as_bytes().unwrap().as_ptr(),
+            ptr,
+            "stored as-is"
+        );
+        drop(stored);
+
+        let out = provider.get_block(0, 1, 0, None).unwrap();
+        assert_ne!(
+            out.as_bytes().unwrap().as_ptr(),
+            ptr,
+            "get_block returns a copy"
+        );
+        assert!(!out.is_read_only());
+        assert_eq!(
+            out.as_slice::<u16>().unwrap(),
+            (0..80u16).collect::<Vec<_>>()
+        );
+
+        let sub = provider.get_block(0, 1, 0, Some(&[1])).unwrap();
+        assert_eq!(sub.shape(), [1, 10, 4]);
+        assert_eq!(
+            sub.as_slice::<u16>().unwrap(),
+            (40..80u16).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn set_block_rejects_wrong_dtype_and_shape() {
+        let config = MemoryImageConfig::new(20, 10)
+            .with_block_size(16, 16)
+            .with_pixel_type(PixelType::UInt8);
+        let provider = BufferedImageAssetProvider::new("img", config);
+        // Nominal-size tensor for an edge block.
+        let full = DlTensor::zeros([1, 16, 16], PixelType::UInt8);
+        assert!(matches!(
+            provider.set_block(0, 0, full),
+            Err(CodecError::InvalidInput(_))
+        ));
+        let wrong_type = DlTensor::zeros([1, 10, 16], PixelType::UInt16);
+        assert!(matches!(
+            provider.set_block(0, 0, wrong_type),
+            Err(CodecError::InvalidInput(_))
+        ));
+        let out_of_grid = DlTensor::zeros([1, 10, 4], PixelType::UInt8);
+        assert!(matches!(
+            provider.set_block(1, 0, out_of_grid),
+            Err(CodecError::InvalidBlockCoordinates(..))
+        ));
+        provider
+            .set_block(0, 1, DlTensor::zeros([1, 10, 4], PixelType::UInt8))
+            .unwrap();
+    }
+
+    #[test]
     fn test_set_and_get_block() {
         let config = MemoryImageConfig::new(256, 256).with_block_size(256, 256);
         let provider = BufferedImageAssetProvider::new("test", config);
 
         // Create test data (1 band, 256x256 pixels, 1 byte per pixel) in BSQ format
         let block_data = vec![128u8; 256 * 256];
-        provider.set_block(0, 0, &block_data).unwrap();
+        provider.set_block_bytes(0, 0, &block_data).unwrap();
 
         assert!(provider.has_block(0, 0, 0).unwrap());
 
-        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = provider.get_block(0, 0, 0, None).unwrap().into_test_parts();
         // Shape is now [bands, rows, cols] (CHW format)
         assert_eq!(shape, [1, 256, 256]);
         assert_eq!(data.len(), 256 * 256);
@@ -1050,7 +1159,7 @@ mod retiling_tests {
                         }
                     }
                 }
-                provider.set_block(br, bc, &data).unwrap();
+                provider.set_block_bytes(br, bc, &data).unwrap();
             }
         }
         provider
@@ -1084,8 +1193,14 @@ mod retiling_tests {
 
         for row in 0..4u32 {
             for col in 0..4u32 {
-                let (data, shape) = buffered.get_block(row, col, 0, None).unwrap();
-                let (expected, expected_shape) = source.get_block(row, col, 0, None).unwrap();
+                let (data, shape) = buffered
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                let (expected, expected_shape) = source
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, expected_shape);
                 assert_eq!(data, expected);
             }
@@ -1107,7 +1222,10 @@ mod retiling_tests {
 
         for row in 0..2u32 {
             for col in 0..2u32 {
-                let (data, shape) = buffered.get_block(row, col, 0, None).unwrap();
+                let (data, shape) = buffered
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 8, 8]);
                 for r in 0..8usize {
                     for c in 0..8usize {
@@ -1141,7 +1259,10 @@ mod retiling_tests {
 
         for row in 0..4u32 {
             for col in 0..4u32 {
-                let (data, shape) = buffered.get_block(row, col, 0, None).unwrap();
+                let (data, shape) = buffered
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 4, 4]);
                 for r in 0..4usize {
                     for c in 0..4usize {
@@ -1168,7 +1289,7 @@ mod retiling_tests {
         let buffered = BufferedImageAssetProvider::new("buffered", config).with_source(source);
 
         // Block (3, 0) starts at y=12, source is only 8 tall → fully outside
-        let (data, shape) = buffered.get_block(3, 0, 0, None).unwrap();
+        let (data, shape) = buffered.get_block(3, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 4, 4]);
         assert!(data.iter().all(|&b| b == 0)); // pad value is 0.0 → all zeros
     }
@@ -1188,7 +1309,7 @@ mod retiling_tests {
 
         let reference = build_reference(10, 10, 1, 1);
 
-        let (data, shape) = buffered.get_block(1, 1, 0, None).unwrap();
+        let (data, shape) = buffered.get_block(1, 1, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 8, 8]);
 
         // First 2 rows, 2 cols should have real data; rest should be zero (pad)
@@ -1227,7 +1348,10 @@ mod retiling_tests {
         // All blocks should be fully within source → no padding needed
         for row in 0..4u32 {
             for col in 0..4u32 {
-                let (data, shape) = buffered.get_block(row, col, 0, None).unwrap();
+                let (data, shape) = buffered
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(shape, [1, 4, 4]);
                 for r in 0..4usize {
                     for c in 0..4usize {
@@ -1254,7 +1378,7 @@ mod retiling_tests {
             .with_pixel_type(PixelType::UInt16);
         let buffered = BufferedImageAssetProvider::new("buffered", config).with_source(source);
 
-        let (data, shape) = buffered.get_block(1, 1, 0, None).unwrap();
+        let (data, shape) = buffered.get_block(1, 1, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 4, 4]);
         assert_eq!(data.len(), 4 * 4 * 2); // 16 pixels × 2 bytes
         assert!(data.iter().all(|&b| b == 0));
@@ -1272,12 +1396,15 @@ mod retiling_tests {
         let buffered = BufferedImageAssetProvider::new("buffered", config).with_source(source);
 
         // Request only band 1
-        let (data, shape) = buffered.get_block(0, 0, 0, Some(&[1])).unwrap();
+        let (data, shape) = buffered
+            .get_block(0, 0, 0, Some(&[1]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [1, 8, 8]);
         assert_eq!(data.len(), 8 * 8);
 
         // Verify it matches band 1 from full assembly
-        let (full_data, _) = buffered.get_block(0, 0, 0, None).unwrap();
+        let (full_data, _) = buffered.get_block(0, 0, 0, None).unwrap().into_test_parts();
         let band_size = 8 * 8;
         let band1_data = &full_data[band_size..2 * band_size];
         assert_eq!(data, band1_data);
@@ -1296,9 +1423,9 @@ mod retiling_tests {
 
         // Set a local override for block (0, 0)
         let override_data = vec![255u8; 8 * 8];
-        buffered.set_block(0, 0, &override_data).unwrap();
+        buffered.set_block_bytes(0, 0, &override_data).unwrap();
 
-        let (data, shape) = buffered.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = buffered.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 8, 8]);
         assert_eq!(data, override_data);
     }
@@ -1316,7 +1443,7 @@ mod retiling_tests {
 
         let reference = build_reference(8, 8, 3, 1);
 
-        let (data, shape) = buffered.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = buffered.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 8, 8]);
         assert_eq!(data, reference);
     }
@@ -1335,7 +1462,7 @@ mod retiling_tests {
         let reference = build_reference(10, 10, 1, 1);
 
         // Bottom-right block (2, 2) covers pixels (8,8)→(10,10) = 2x2
-        let (data, shape) = buffered.get_block(2, 2, 0, None).unwrap();
+        let (data, shape) = buffered.get_block(2, 2, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 2]);
         for r in 0..2usize {
             for c in 0..2usize {

@@ -17,7 +17,8 @@ use crate::bindings::stream::{probe_fsspec_refs, PyReadStream, PyWriteStream};
 use crate::bindings::{PyDatasetReader, PyDatasetWriter};
 use crate::composite::{CompositeDatasetReader, CompositeDatasetWriter};
 use crate::owned_buffer::OwnedBuffer;
-use crate::remote::{HeaderAwarePolicy, StreamFetcher};
+use crate::sink::{open_sink, ByteSink, SinkCommit};
+use crate::{ByteSource, Format};
 
 /// Accepts a single string, a list of strings, a single file-like object,
 /// or a list of file-like objects from Python.
@@ -111,9 +112,10 @@ use crate::jbp::{JBPDatasetReader, JBPDatasetWriter, NitfFormat};
 use crate::jpeg::{JPEGDatasetReader, JPEGDatasetWriter};
 use crate::parser::StructureRegistry;
 use crate::png::{PNGDatasetReader, PNGDatasetWriter};
+use crate::reader::DatasetReader;
 #[cfg(feature = "libtiff")]
 use crate::tiff;
-use crate::traits::{DatasetReader, DatasetWriter, ImageAssetProvider};
+use crate::traits::{DatasetReaderImpl, DatasetWriterImpl, ImageAssetProvider};
 use crate::types::AssetType;
 
 /// Represents a parsed URI with its scheme and path components.
@@ -344,7 +346,7 @@ impl IO {
                         // Local `file`/plain paths keep the mmap path below.
                         if let Some(reader) = try_open_remote_reader(py, &path, filesystem, format)?
                         {
-                            let reader = PyDatasetReader::new(reader);
+                            let reader = PyDatasetReader::new(DatasetReader::from_impl(reader));
                             return Ok(reader.into_pyobject(py)?.into_any().unbind());
                         }
                         let reader = create_reader(&parsed, format)?;
@@ -362,13 +364,14 @@ impl IO {
                         };
                         // A remote destination — an explicit `filesystem=` or a
                         // URL whose scheme resolves to an fsspec filesystem —
-                        // opens through fsspec; the library owns and closes the
-                        // handle so the upload commits. Local `file`/plain paths
-                        // fall through to the local `File` path below.
-                        if let Some((writer, handle)) =
+                        // opens through fsspec; the library owns the handle and
+                        // commits it on a successful close (discards it on
+                        // failure). Local `file`/plain paths fall through to the
+                        // local `File` path below.
+                        if let Some((writer, sink)) =
                             try_open_writer_remote(py, &path, filesystem, &format_str)?
                         {
-                            let writer = PyDatasetWriter::new_owning(writer, handle);
+                            let writer = PyDatasetWriter::with_sinks(writer, vec![sink]);
                             return Ok(writer.into_pyobject(py)?.into_any().unbind());
                         }
                         let writer = create_writer(&parsed, &format_str)?;
@@ -542,7 +545,7 @@ fn strip_rset_suffix(path: &str) -> String {
 ///
 /// Looks for the first `image:0` asset and attempts to get it as an
 /// `ImageAssetProvider`. Returns `None` if no image asset is found.
-fn extract_primary_image(reader: &dyn DatasetReader) -> Option<Arc<dyn ImageAssetProvider>> {
+fn extract_primary_image(reader: &dyn DatasetReaderImpl) -> Option<Arc<dyn ImageAssetProvider>> {
     let keys = reader.get_asset_keys(Some(AssetType::Image), None);
     let key = keys.first()?;
     let asset = reader.get_asset(key).ok()?;
@@ -561,7 +564,7 @@ fn create_multi_path_reader(
     filesystem: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyDatasetReader> {
     let boxed = create_multi_path_reader_boxed(py, paths, format, filesystem)?;
-    Ok(PyDatasetReader::new(boxed))
+    Ok(PyDatasetReader::new(DatasetReader::from_impl(boxed)))
 }
 
 /// Internal: creates a boxed composite reader from multiple paths.
@@ -578,7 +581,7 @@ fn create_multi_path_reader_boxed(
     paths: &[String],
     format: Option<&str>,
     filesystem: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Box<dyn DatasetReader>> {
+) -> PyResult<Box<dyn DatasetReaderImpl>> {
     // Open the base reader from the first path
     let base_reader = open_source_reader(py, &paths[0], filesystem, format)?;
 
@@ -654,18 +657,18 @@ fn detect_write_format(parsed: &ParsedUri) -> Option<String> {
 /// assets go to the base writer.
 ///
 /// Each path opens through [`open_source_writer`], so remoteness is decided per
-/// source — a remote URL or a shared `filesystem` opens through fsspec and yields
-/// a handle the library must close; a local path stays a local `File`. The
-/// retained remote handles are collected and handed to
-/// [`PyDatasetWriter::new_owning_many`] so every remote key commits on close.
+/// source — a remote URL or a shared `filesystem` opens through fsspec; a local
+/// path stays a local `File`. Every source's sink is collected in open order and
+/// handed to [`PyDatasetWriter::with_sinks`], so every key commits on a
+/// successful close and all are aborted on failure.
 fn create_multi_path_writer(
     py: Python<'_>,
     paths: &[String],
     format: &str,
     filesystem: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyDatasetWriter> {
-    let (base_writer, base_handle) = open_source_writer(py, &paths[0], filesystem, format)?;
-    let mut owned_handles: Vec<Py<PyAny>> = base_handle.into_iter().collect();
+    let (base_writer, base_sink) = open_source_writer(py, &paths[0], filesystem, format)?;
+    let mut sinks = vec![base_sink];
 
     let mut rset_writers = Vec::new();
     for path in &paths[1..] {
@@ -675,8 +678,8 @@ fn create_multi_path_writer(
                 path
             ))
         })?;
-        let (writer, handle) = open_source_writer(py, path, filesystem, format)?;
-        owned_handles.extend(handle);
+        let (writer, sink) = open_source_writer(py, path, filesystem, format)?;
+        sinks.push(sink);
         rset_writers.push((level, writer));
     }
 
@@ -684,14 +687,11 @@ fn create_multi_path_writer(
     // writers (e.g. TIFFDatasetWriter) can handle overview assets natively
     // within a single file (COG multi-IFD layout).
     if rset_writers.is_empty() {
-        return Ok(PyDatasetWriter::new_owning_many(base_writer, owned_handles));
+        return Ok(PyDatasetWriter::with_sinks(base_writer, sinks));
     }
 
     let composite = CompositeDatasetWriter::new(base_writer, rset_writers);
-    Ok(PyDatasetWriter::new_owning_many(
-        Box::new(composite),
-        owned_handles,
-    ))
+    Ok(PyDatasetWriter::with_sinks(Box::new(composite), sinks))
 }
 
 /// Creates a DatasetReader for the given URI.
@@ -701,12 +701,12 @@ fn create_multi_path_writer(
 /// byte slices to the format-specific readers.
 fn create_reader(parsed: &ParsedUri, format: Option<&str>) -> PyResult<PyDatasetReader> {
     let boxed = create_reader_boxed(parsed, format)?;
-    Ok(PyDatasetReader::new(boxed))
+    Ok(PyDatasetReader::new(DatasetReader::from_impl(boxed)))
 }
 
 /// Internal: creates a boxed DatasetReader for the given URI.
 ///
-/// This is the core reader creation logic, returning a `Box<dyn DatasetReader>`
+/// This is the core reader creation logic, returning a `Box<dyn DatasetReaderImpl>`
 /// that can be used directly (e.g., in composite readers) or wrapped in
 /// `PyDatasetReader` for Python exposure.
 // Complexity comes from the flat format-dispatch match (one arm per supported
@@ -716,7 +716,7 @@ fn create_reader(parsed: &ParsedUri, format: Option<&str>) -> PyResult<PyDataset
 fn create_reader_boxed(
     parsed: &ParsedUri,
     format: Option<&str>,
-) -> PyResult<Box<dyn DatasetReader>> {
+) -> PyResult<Box<dyn DatasetReaderImpl>> {
     // Validate scheme is supported. Remote URLs (s3://, …) — single-path or
     // multi-path — are resolved through fsspec via `try_open_remote_reader`
     // (invoked by `open_source_reader` for list entries and by `IO.open`
@@ -871,20 +871,18 @@ fn create_reader_boxed(
 /// This function determines the appropriate writer implementation based on
 /// the URI scheme and file format.
 fn create_writer(parsed: &ParsedUri, format: &str) -> PyResult<PyDatasetWriter> {
-    let boxed = create_writer_boxed(parsed, format)?;
-    Ok(PyDatasetWriter::new(boxed))
+    let (writer, sink) = create_writer_boxed(parsed, format)?;
+    Ok(PyDatasetWriter::with_sinks(writer, vec![sink]))
 }
 
-/// Internal: creates a boxed DatasetWriter for the given URI.
+/// Internal: creates a boxed DatasetWriter for the given URI, paired with the
+/// commit half of its sink.
 ///
-/// This is the core writer creation logic, returning a `Box<dyn DatasetWriter>`
-/// that can be used directly (e.g., in composite writers) or wrapped in
-/// `PyDatasetWriter` for Python exposure.
-///
-/// The writer is backed by a file on disk — this function opens the file,
-/// wraps it in a `BufWriter`, then delegates to
-/// [`create_writer_boxed_from_output`] for the format-specific dispatch.
-fn create_writer_boxed(parsed: &ParsedUri, format: &str) -> PyResult<Box<dyn DatasetWriter>> {
+/// The writer is backed by a file on disk ([`ByteSink::path`], which creates or
+/// truncates the file now), then [`create_writer_from_sink`] performs the
+/// format-specific dispatch. The result can be used directly (e.g., in
+/// composite writers) or wrapped in `PyDatasetWriter` for Python exposure.
+fn create_writer_boxed(parsed: &ParsedUri, format: &str) -> PyResult<SourceWriter> {
     // Validate scheme is supported. Every remote destination — a single path or
     // each entry of a multi-path R-set list — is intercepted upstream by
     // `open_source_writer`/`try_open_writer_remote` and opened through fsspec, so it
@@ -903,10 +901,17 @@ fn create_writer_boxed(parsed: &ParsedUri, format: &str) -> PyResult<Box<dyn Dat
         }
     }
 
-    let file = File::create(&parsed.path).map_err(CodecError::Io)?;
-    let buf_writer = std::io::BufWriter::new(file);
-    let output: Box<dyn Write + Send> = Box::new(buf_writer);
-    create_writer_boxed_from_output(output, format)
+    create_writer_from_sink(ByteSink::path(&parsed.path), format)
+}
+
+/// Internal: opens `sink` and builds the `format` writer over its write half,
+/// returning the writer with the sink's commit half. The caller wraps both in a
+/// [`SinkedWriter`] (via [`PyDatasetWriter::with_sinks`]), which commits the
+/// sink on a successful close and aborts it otherwise.
+fn create_writer_from_sink(sink: ByteSink, format: &str) -> PyResult<SourceWriter> {
+    let (output, commit) = open_sink(sink).map_err(CodecError::Io)?;
+    let writer = create_writer_boxed_from_output(output, format)?;
+    Ok((writer, commit))
 }
 
 /// Internal: creates a boxed `DatasetWriter` targeting a generic `Write` output.
@@ -918,7 +923,7 @@ fn create_writer_boxed(parsed: &ParsedUri, format: &str) -> PyResult<Box<dyn Dat
 fn create_writer_boxed_from_output(
     output: Box<dyn Write + Send>,
     format: &str,
-) -> PyResult<Box<dyn DatasetWriter>> {
+) -> PyResult<Box<dyn DatasetWriterImpl>> {
     match format.to_lowercase().as_str() {
         "nitf" | "nitf21" | "nitf2.1" => {
             let registry = Arc::new(StructureRegistry::new());
@@ -1122,19 +1127,17 @@ fn normalize_roles(
 /// Returns the format-appropriate eager header-region hint (in bytes) when remote
 /// reading is worthwhile, or `None` to take the full-read path.
 fn remote_header_hint(format: &str) -> Option<u64> {
-    // Header + tile-offset tables cluster at the front of these formats; a
-    // conservative eager prefetch coalesces the bootstrap reads. Under-sizing
-    // self-heals via an extra fetch (the prefetch is a pure optimization), so
-    // these are deliberately modest defaults, tuned later against the
-    // bytes-fetched benchmark metric.
-    match format.to_lowercase().as_str() {
-        #[cfg(feature = "libtiff")]
-        "tiff" | "tif" | "gtif" | "gtiff" | "geotiff" => Some(64 * 1024),
-        #[cfg(feature = "openjpeg")]
-        "j2k" | "jp2" | "jpeg2000" => Some(64 * 1024),
-        "nitf" | "nitf21" | "nitf2.1" | "nsif" | "nsif10" | "nsif1.0" | "jbp" => Some(64 * 1024),
-        "dted" | "dt0" | "dt1" | "dt2" | "dt3" | "dt4" | "dt5" => Some(4 * 1024),
-        _ => None,
+    // The hint table itself lives with `ByteSource` in core
+    // (`crate::source::remote_header_hint`); this wrapper adds the
+    // feature gates, so a format whose codec is compiled out takes the
+    // full-read path as before.
+    let format: Format = format.parse().ok()?;
+    match format {
+        #[cfg(not(feature = "libtiff"))]
+        Format::Tiff => None,
+        #[cfg(not(feature = "openjpeg"))]
+        Format::Jpeg2000 => None,
+        _ => crate::source::remote_header_hint(format),
     }
 }
 
@@ -1198,9 +1201,11 @@ fn try_build_remote_buffer(
     stream_obj: &Py<PyAny>,
     format: &str,
 ) -> PyResult<Option<OwnedBuffer>> {
-    let Some(header_hint) = remote_header_hint(format) else {
+    if remote_header_hint(format).is_none() {
         return Ok(None);
-    };
+    }
+    // `remote_header_hint` returned Some, so the name parses.
+    let parsed: Format = format.parse()?;
     let Some(total_size) = probe_seekable_size(py, stream_obj) else {
         return Ok(None);
     };
@@ -1210,11 +1215,7 @@ fn try_build_remote_buffer(
     // non-fsspec handle (io.BytesIO, plain file) keeps the serial fallback.
     let fsspec = probe_fsspec_refs(py, stream_obj);
     let reader = PyReadStream::new(stream_obj.clone_ref(py), total_size, fsspec);
-    let fetcher = StreamFetcher::with_policy(
-        Box::new(reader),
-        Box::new(HeaderAwarePolicy::new(header_hint)),
-    );
-    Ok(Some(OwnedBuffer::from_remote(fetcher)))
+    Ok(Some(ByteSource::ranged(reader).into_buffer(parsed)?))
 }
 
 /// Returns `true` when `path` is a URL with a non-local scheme (e.g. `s3://`,
@@ -1280,7 +1281,7 @@ fn try_open_remote_reader(
     path: &str,
     filesystem: Option<&Bound<'_, PyAny>>,
     format: Option<&str>,
-) -> PyResult<Option<Box<dyn DatasetReader>>> {
+) -> PyResult<Option<Box<dyn DatasetReaderImpl>>> {
     // Resolve the (filesystem, path-to-open) pair. An explicit filesystem opens
     // the path verbatim (the fsspec filesystem strips any scheme itself); a bare
     // remote URL resolves through fsspec.core.url_to_fs.
@@ -1334,7 +1335,7 @@ fn try_open_remote_reader(
     Ok(Some(reader))
 }
 
-/// Opens one path entry into a `Box<dyn DatasetReader>`: remote (fsspec) when the
+/// Opens one path entry into a `Box<dyn DatasetReaderImpl>`: remote (fsspec) when the
 /// entry is a remote URL or an explicit `filesystem` is supplied; memory-mapped
 /// local otherwise.
 ///
@@ -1348,7 +1349,7 @@ fn open_source_reader(
     path: &str,
     filesystem: Option<&Bound<'_, PyAny>>,
     format: Option<&str>,
-) -> PyResult<Box<dyn DatasetReader>> {
+) -> PyResult<Box<dyn DatasetReaderImpl>> {
     if let Some(reader) = try_open_remote_reader(py, path, filesystem, format)? {
         return Ok(reader);
     }
@@ -1391,7 +1392,7 @@ fn read_stream_bytes(py: Python<'_>, stream_obj: &Py<PyAny>) -> PyResult<Vec<u8>
 ///
 /// Shared by [`create_reader_from_stream`] and [`open_multi_stream_with_roles`]
 /// so all format dispatch lives in one place.
-fn reader_from_buffer(format: &str, buffer: OwnedBuffer) -> PyResult<Box<dyn DatasetReader>> {
+fn reader_from_buffer(format: &str, buffer: OwnedBuffer) -> PyResult<Box<dyn DatasetReaderImpl>> {
     match format.to_lowercase().as_str() {
         "nitf" | "nitf21" | "nitf2.1" | "nsif" | "nsif10" | "nsif1.0" | "jbp" => {
             Ok(Box::new(JBPDatasetReader::from_buffer(buffer)?))
@@ -1441,12 +1442,12 @@ fn create_reader_from_stream(
     format: &str,
 ) -> PyResult<PyDatasetReader> {
     let reader = create_reader_from_stream_boxed(py, stream_obj, format)?;
-    Ok(PyDatasetReader::new(reader))
+    Ok(PyDatasetReader::new(DatasetReader::from_impl(reader)))
 }
 
 /// Creates a boxed `DatasetReader` from a Python stream.
 ///
-/// This is the core stream-reader logic returning a `Box<dyn DatasetReader>`;
+/// This is the core stream-reader logic returning a `Box<dyn DatasetReaderImpl>`;
 /// [`create_reader_from_stream`] wraps it in `PyDatasetReader` for Python
 /// exposure, while remote openers ([`try_open_remote_reader`]) use the box
 /// directly so it can be assembled into composite readers.
@@ -1454,7 +1455,7 @@ fn create_reader_from_stream_boxed(
     py: Python<'_>,
     stream_obj: &Py<PyAny>,
     format: &str,
-) -> PyResult<Box<dyn DatasetReader>> {
+) -> PyResult<Box<dyn DatasetReaderImpl>> {
     let buffer = match try_build_remote_buffer(py, stream_obj, format)? {
         Some(remote) => remote,
         None => OwnedBuffer::from_vec(read_stream_bytes(py, stream_obj)?),
@@ -1478,42 +1479,35 @@ fn validate_writable_stream(py: Python<'_>, stream_obj: &Py<PyAny>) -> PyResult<
     Ok(())
 }
 
-/// Wraps a validated Python stream in `PyWriteStream` → `BufWriter` →
-/// `Box<dyn Write + Send>`.
-fn stream_to_boxed_output(stream_obj: Py<PyAny>) -> Box<dyn Write + Send> {
-    let pws = PyWriteStream::new(stream_obj);
-    let buf_writer = std::io::BufWriter::new(pws);
-    Box::new(buf_writer)
+/// The sink over a validated caller-supplied Python stream. The caller owns the
+/// stream, so the sink neither closes nor discards it.
+fn caller_stream_sink(stream_obj: Py<PyAny>) -> ByteSink {
+    ByteSink::writer(PyWriteStream::new(stream_obj))
 }
 
 /// Creates a `DatasetWriter` that writes to a Python stream.
 ///
-/// Validates the stream has `.write()` and `.flush()` methods, wraps it in
-/// `PyWriteStream` → `BufWriter` → `Box<dyn Write + Send>`, then dispatches
-/// to the format-specific writer via [`create_writer_boxed_from_output`].
+/// Validates the stream has `.write()` and `.flush()` methods, wraps it in a
+/// caller-owned `PyWriteStream` sink, then dispatches to the format-specific
+/// writer via [`create_writer_from_sink`].
 fn create_writer_for_stream(
     py: Python<'_>,
     stream_obj: Py<PyAny>,
     format: &str,
 ) -> PyResult<PyDatasetWriter> {
     validate_writable_stream(py, &stream_obj)?;
-    let output = stream_to_boxed_output(stream_obj);
-    let writer = create_writer_boxed_from_output(output, format)?;
-    Ok(PyDatasetWriter::new(writer))
+    let (writer, sink) = create_writer_from_sink(caller_stream_sink(stream_obj), format)?;
+    Ok(PyDatasetWriter::with_sinks(writer, vec![sink]))
 }
 
-/// The remote format writer paired with the retained Python handle the library
-/// opened for it (and must close after finalize). Returned by
-/// [`try_open_writer_remote`] and consumed by [`PyDatasetWriter::new_owning`].
-type RemoteWriter = (Box<dyn DatasetWriter>, Py<PyAny>);
-
-/// A format writer paired with an optional retained Python handle: `Some` when the
-/// source was remote (the library must close it on commit), `None` when it was a
-/// local `File`. Returned by [`open_source_writer`], the per-source write seam.
-type SourceWriter = (Box<dyn DatasetWriter>, Option<Py<PyAny>>);
+/// A format writer paired with the commit half of the sink it writes to.
+/// Returned by every per-source write seam ([`create_writer_boxed`],
+/// [`try_open_writer_remote`], [`open_source_writer`]); the commit halves of a
+/// dataset's sinks are collected in open order into a [`SinkedWriter`].
+type SourceWriter = (Box<dyn DatasetWriterImpl>, SinkCommit);
 
 /// Attempts to open a *remote* single-path write destination through fsspec,
-/// returning `Ok(Some((writer, handle)))` when the destination is remote and
+/// returning `Ok(Some((writer, sink)))` when the destination is remote and
 /// `Ok(None)` when it is local (so the caller falls back to the local `File`
 /// path).
 ///
@@ -1521,16 +1515,15 @@ type SourceWriter = (Box<dyn DatasetWriter>, Option<Py<PyAny>>);
 /// remote when either an explicit `filesystem` is supplied, or `path` is a URL
 /// with a non-local scheme (`s3://`, …) resolved via `fsspec.core.url_to_fs`.
 /// The resolved `(filesystem, path)` is opened with `fs.open(path, "wb")` and the
-/// handle is wrapped in the existing `PyWriteStream` → `BufWriter` sink, then
-/// dispatched through [`create_writer_boxed_from_output`] — the same seam the
-/// caller-supplied-stream writer uses.
+/// handle is wrapped in a library-owned `PyWriteStream` sink, then dispatched
+/// through [`create_writer_from_sink`] — the same seam the caller-supplied-stream
+/// writer uses.
 ///
-/// The only structural difference from the read twin is that it **returns the
-/// Python handle** alongside the writer. Object-store uploads commit on the
-/// handle's `.close()` (not `.flush()`), and `PyWriteStream` never closes the
-/// handle, so the library — which opened this handle — must close it after the
-/// format writer finalizes. The caller stores the handle on
-/// [`PyDatasetWriter::new_owning`], whose `close()` performs that ordered close.
+/// The library opened this handle, so the sink ends it: object-store uploads
+/// commit on the handle's `.close()` (not `.flush()`), which the sink's `finish`
+/// calls after the format writer closes successfully; on any failure, or if the
+/// writer is dropped unclosed, the sink's `abort` discards the handle instead,
+/// so a partial object is not committed.
 ///
 /// `format` is the already-resolved format string (explicit or extension-derived
 /// by the caller), mirroring [`create_writer_boxed_from_output`]'s contract.
@@ -1539,7 +1532,7 @@ fn try_open_writer_remote(
     path: &str,
     filesystem: Option<&Bound<'_, PyAny>>,
     format: &str,
-) -> PyResult<Option<RemoteWriter>> {
+) -> PyResult<Option<SourceWriter>> {
     // Resolve the (filesystem, path-to-open) pair. An explicit filesystem opens
     // the path verbatim (the fsspec filesystem strips any scheme itself); a bare
     // remote URL resolves through fsspec.core.url_to_fs. Mirrors the read twin.
@@ -1582,21 +1575,20 @@ fn try_open_writer_remote(
         })?;
     let handle_obj: Py<PyAny> = handle.unbind();
     validate_writable_stream(py, &handle_obj)?;
-    let output = stream_to_boxed_output(handle_obj.clone_ref(py));
-    let writer = create_writer_boxed_from_output(output, format)?;
-    Ok(Some((writer, handle_obj)))
+    let sink = ByteSink::writer(PyWriteStream::new_owning(handle_obj));
+    Ok(Some(create_writer_from_sink(sink, format)?))
 }
 
-/// Opens one path entry into a `Box<dyn DatasetWriter>` paired with the retained
-/// Python handle the library must close (`Some`) when the destination is remote,
-/// or `None` when it is a local `File`.
+/// Opens one path entry into a `Box<dyn DatasetWriterImpl>` paired with the commit
+/// half of its sink: a library-owned fsspec handle when the destination is
+/// remote, or a local file.
 ///
 /// This is the write-side twin of [`open_source_reader`]: it decides remoteness
 /// per source (an explicit `filesystem`, or a remote URL scheme) so the multi-path
 /// write routines can route a base and each `.rN` overview through one seam,
 /// exactly as the multi-path read routines do. A remote entry opens through
-/// [`try_open_writer_remote`] and yields its handle; a local entry falls back to
-/// [`create_writer_boxed`] and yields no handle (the caller owns nothing to close).
+/// [`try_open_writer_remote`]; a local entry falls back to
+/// [`create_writer_boxed`].
 /// `format` is the already-resolved format string, matching
 /// [`try_open_writer_remote`]'s contract.
 fn open_source_writer(
@@ -1605,11 +1597,11 @@ fn open_source_writer(
     filesystem: Option<&Bound<'_, PyAny>>,
     format: &str,
 ) -> PyResult<SourceWriter> {
-    if let Some((writer, handle)) = try_open_writer_remote(py, path, filesystem, format)? {
-        return Ok((writer, Some(handle)));
+    if let Some(remote) = try_open_writer_remote(py, path, filesystem, format)? {
+        return Ok(remote);
     }
     let parsed = ParsedUri::parse(path);
-    Ok((create_writer_boxed(&parsed, format)?, None))
+    create_writer_boxed(&parsed, format)
 }
 
 // =========================================================================
@@ -1695,25 +1687,28 @@ fn open_multi_stream_with_roles(
             }
 
             let composite = CompositeDatasetReader::new(base_reader, overviews);
-            let reader = PyDatasetReader::new(Box::new(composite));
+            let reader = PyDatasetReader::new(DatasetReader::from(composite));
             Ok(reader.into_pyobject(py)?.into_any().unbind())
         }
         "w" => {
             // Build one writer per stream, then assemble a composite writer
             // that routes assets by overview role.
-            let mut writers: Vec<Option<Box<dyn DatasetWriter>>> =
+            let mut writers: Vec<Option<Box<dyn DatasetWriterImpl>>> =
                 Vec::with_capacity(streams.len());
+            let mut sinks = Vec::with_capacity(streams.len());
             for stream_obj in streams.into_iter() {
                 validate_writable_stream(py, &stream_obj)?;
-                let output = stream_to_boxed_output(stream_obj);
-                writers.push(Some(create_writer_boxed_from_output(output, format)?));
+                let (writer, sink) =
+                    create_writer_from_sink(caller_stream_sink(stream_obj), format)?;
+                writers.push(Some(writer));
+                sinks.push(sink);
             }
 
             let base_writer = writers[base_idx]
                 .take()
                 .expect("base writer should not have been taken");
 
-            let mut rset_writers: Vec<(u32, Box<dyn DatasetWriter>)> = Vec::new();
+            let mut rset_writers: Vec<(u32, Box<dyn DatasetWriterImpl>)> = Vec::new();
             for (level, src_idx) in overview_entries {
                 let w = writers[src_idx].take().ok_or_else(|| {
                     PyValueError::new_err(format!(
@@ -1727,12 +1722,12 @@ fn open_multi_stream_with_roles(
             // Single-source case: return the base writer directly so format-specific
             // writers (e.g. TIFFDatasetWriter) can handle overview assets natively.
             if rset_writers.is_empty() {
-                let writer = PyDatasetWriter::new(base_writer);
+                let writer = PyDatasetWriter::with_sinks(base_writer, sinks);
                 return Ok(writer.into_pyobject(py)?.into_any().unbind());
             }
 
             let composite = CompositeDatasetWriter::new(base_writer, rset_writers);
-            let writer = PyDatasetWriter::new(Box::new(composite));
+            let writer = PyDatasetWriter::with_sinks(Box::new(composite), sinks);
             Ok(writer.into_pyobject(py)?.into_any().unbind())
         }
         _ => Err(PyValueError::new_err(format!(
@@ -1778,7 +1773,7 @@ fn open_multi_path_with_roles(
             }
 
             let composite = CompositeDatasetReader::new(base_reader, overviews);
-            let reader = PyDatasetReader::new(Box::new(composite));
+            let reader = PyDatasetReader::new(DatasetReader::from(composite));
             Ok(reader.into_pyobject(py)?.into_any().unbind())
         }
         "w" => {
@@ -1795,30 +1790,30 @@ fn open_multi_path_with_roles(
             };
 
             // Each source opens through `open_source_writer`, so a remote entry
-            // (remote URL or shared `filesystem`) opens through fsspec and yields a
-            // handle the library commits on close, while a local entry stays a local
-            // `File` — decided per source, symmetric with the read arm above.
-            let (base_writer, base_handle) =
+            // (remote URL or shared `filesystem`) opens through fsspec, while a
+            // local entry stays a local `File` — decided per source, symmetric with
+            // the read arm above. Every sink commits on a successful close.
+            let (base_writer, base_sink) =
                 open_source_writer(py, &paths[base_idx], filesystem, &format_str)?;
-            let mut owned_handles: Vec<Py<PyAny>> = base_handle.into_iter().collect();
+            let mut sinks = vec![base_sink];
 
-            let mut rset_writers: Vec<(u32, Box<dyn DatasetWriter>)> = Vec::new();
+            let mut rset_writers: Vec<(u32, Box<dyn DatasetWriterImpl>)> = Vec::new();
             for (level, src_idx) in overview_entries {
-                let (writer, handle) =
+                let (writer, sink) =
                     open_source_writer(py, &paths[src_idx], filesystem, &format_str)?;
-                owned_handles.extend(handle);
+                sinks.push(sink);
                 rset_writers.push((level, writer));
             }
 
             // Single-path case: return the base writer directly so format-specific
             // writers (e.g. TIFFDatasetWriter) can handle overview assets natively.
             if rset_writers.is_empty() {
-                let writer = PyDatasetWriter::new_owning_many(base_writer, owned_handles);
+                let writer = PyDatasetWriter::with_sinks(base_writer, sinks);
                 return Ok(writer.into_pyobject(py)?.into_any().unbind());
             }
 
             let composite = CompositeDatasetWriter::new(base_writer, rset_writers);
-            let writer = PyDatasetWriter::new_owning_many(Box::new(composite), owned_handles);
+            let writer = PyDatasetWriter::with_sinks(Box::new(composite), sinks);
             Ok(writer.into_pyobject(py)?.into_any().unbind())
         }
         _ => Err(PyValueError::new_err(format!(
@@ -1923,6 +1918,7 @@ mod tests {
     fn test_paths_arg_extract_invalid_type() {
         // A Python int should produce an error
         Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
             let py_int = 42i64.into_pyobject(py).unwrap();
             let any_ref = py_int.as_any();
             let result = PathsArg::extract(any_ref.as_borrowed());
@@ -1946,6 +1942,7 @@ mod tests {
     #[test]
     fn test_try_open_writer_remote_local_returns_none() {
         Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
             let result = try_open_writer_remote(py, "/tmp/out.png", None, "png").unwrap();
             assert!(
                 result.is_none(),
@@ -1955,19 +1952,17 @@ mod tests {
     }
 
     /// A `memory://` URL takes the remote branch: it resolves through fsspec,
-    /// opens a writable handle, and returns both the writer and the retained
-    /// handle. The retained handle must be the live fsspec write handle (usable
-    /// for the commit-on-close step); the full write→read round-trip is covered
-    /// end-to-end by the Python tests.
+    /// opens a writable handle, and returns the writer with a library-owned
+    /// sink over it, whose `finish` is the commit-on-close step; the full
+    /// write→read round-trip is covered end-to-end by the Python tests.
     #[test]
     fn test_try_open_writer_remote_memory_url() {
         Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
             let opened =
                 try_open_writer_remote(py, "memory://writer-branch/out.png", None, "png").unwrap();
-            let (_writer, handle) = opened.expect("memory:// must take the remote branch");
-            // The retained handle is a writable file-like object we can close.
-            assert!(handle.bind(py).hasattr("write").unwrap());
-            handle.bind(py).call_method0("close").unwrap();
+            let (_writer, sink) = opened.expect("memory:// must take the remote branch");
+            assert_eq!(sink.finish().unwrap(), crate::SinkOutput::Writer);
         });
     }
 
@@ -1976,6 +1971,7 @@ mod tests {
     #[test]
     fn test_try_open_writer_remote_explicit_filesystem() {
         Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
             let fs = py
                 .import("fsspec")
                 .unwrap()
@@ -1995,48 +1991,57 @@ mod tests {
     // open_source_reader)
     // =========================================================================
 
-    /// A local path yields no retained handle: the caller owns nothing to close.
+    /// A local path opens a `File` sink, which commits as `SinkOutput::Path`.
     #[test]
-    fn test_open_source_writer_local_no_handle() {
+    fn test_open_source_writer_local_path_sink() {
         Python::attach(|py| {
-            let (_writer, handle) = open_source_writer(py, "/tmp/src-writer.png", None, "png")
+            crate::bindings::test_support::import_fsspec(py);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("src-writer.png");
+            let (_writer, sink) = open_source_writer(py, path.to_str().unwrap(), None, "png")
                 .expect("local path opens a File writer");
-            assert!(
-                handle.is_none(),
-                "a local path must yield no owned handle (nothing to close)"
-            );
+            assert_eq!(sink.finish().unwrap(), crate::SinkOutput::Path(path));
         });
     }
 
-    /// A `memory://` URL yields a retained handle the library must close on commit.
+    /// A `memory://` URL opens a library-owned fsspec sink: finishing it closes
+    /// the handle, and the object is present.
     #[test]
-    fn test_open_source_writer_remote_url_has_handle() {
+    fn test_open_source_writer_remote_url_sink() {
         Python::attach(|py| {
-            let (_writer, handle) =
+            crate::bindings::test_support::import_fsspec(py);
+            let (_writer, sink) =
                 open_source_writer(py, "memory://src-writer/out.png", None, "png")
                     .expect("memory:// opens a remote writer");
-            let handle = handle.expect("a remote URL must yield an owned handle");
-            assert!(handle.bind(py).hasattr("write").unwrap());
-            handle.bind(py).call_method0("close").unwrap();
-        });
-    }
-
-    /// An explicit `filesystem=` yields a retained handle even for a scheme-less key.
-    #[test]
-    fn test_open_source_writer_explicit_filesystem_has_handle() {
-        Python::attach(|py| {
+            assert_eq!(sink.finish().unwrap(), crate::SinkOutput::Writer);
             let fs = py
                 .import("fsspec")
                 .unwrap()
                 .call_method1("filesystem", ("memory",))
                 .unwrap();
-            let (_writer, handle) = open_source_writer(py, "src-writer-fs.png", Some(&fs), "png")
+            let exists: bool = fs
+                .call_method1("exists", ("/src-writer/out.png",))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(exists);
+        });
+    }
+
+    /// An explicit `filesystem=` opens a library-owned sink even for a
+    /// scheme-less key.
+    #[test]
+    fn test_open_source_writer_explicit_filesystem_sink() {
+        Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
+            let fs = py
+                .import("fsspec")
+                .unwrap()
+                .call_method1("filesystem", ("memory",))
+                .unwrap();
+            let (_writer, sink) = open_source_writer(py, "src-writer-fs.png", Some(&fs), "png")
                 .expect("explicit filesystem opens a remote writer");
-            assert!(
-                handle.is_some(),
-                "an explicit filesystem= must yield an owned handle"
-            );
-            handle.unwrap().bind(py).call_method0("close").unwrap();
+            assert_eq!(sink.finish().unwrap(), crate::SinkOutput::Writer);
         });
     }
 
@@ -2284,7 +2289,7 @@ mod tests {
             rset_file.to_str().unwrap().to_string(),
         ];
 
-        // Use create_multi_path_reader_boxed to get a Box<dyn DatasetReader>
+        // Use create_multi_path_reader_boxed to get a Box<dyn DatasetReaderImpl>
         let reader =
             Python::attach(|py| create_multi_path_reader_boxed(py, &paths, None, None).unwrap());
 
@@ -2302,12 +2307,12 @@ mod tests {
         // Verify image:0 has the larger dimensions (256x256)
         let base_asset = reader.get_asset("image:0").unwrap();
         assert_eq!(base_asset.asset_type(), AssetType::Image);
-        assert!(base_asset.roles().contains(&"data".to_string()));
+        assert!(base_asset.roles().contains(&crate::Role::DATA));
 
         // Verify image:0:overview:1 has the smaller dimensions (8x8)
         let ovr_asset = reader.get_asset("image:0:overview:1").unwrap();
         assert_eq!(ovr_asset.asset_type(), AssetType::Image);
-        assert!(ovr_asset.roles().contains(&"overview".to_string()));
+        assert!(ovr_asset.roles().contains(&crate::Role::OVERVIEW));
 
         // Verify has_asset works
         assert!(reader.has_asset("image:0"));

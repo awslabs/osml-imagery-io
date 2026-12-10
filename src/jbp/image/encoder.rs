@@ -267,9 +267,13 @@ pub use crate::assembly::TileAssembler;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
 
     mod block_encoder_trait {
         use super::*;
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         /// Test that BlockEncoder trait is object-safe by creating a trait object
         #[test]
@@ -293,6 +297,8 @@ mod tests {
 
     mod create_block_encoder_tests {
         use super::*;
+        #[allow(unused_imports)]
+        use crate::tensor::DlTensor;
 
         #[test]
         #[cfg(feature = "openjpeg")]
@@ -596,6 +602,8 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
 
     use crate::jbp::image::decoder::BlockDecoder;
     use crate::traits::ImageAssetProvider;
@@ -677,7 +685,7 @@ mod property_tests {
             );
 
             // Decode the block
-            let (decoded_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap().into_test_parts();
 
             // Verify shape matches - shape is [bands, rows, cols] (CHW format)
             prop_assert_eq!(shape, [nbands, nrows, ncols]);
@@ -748,11 +756,11 @@ mod property_tests {
         fn media_type(&self) -> &str {
             "application/octet-stream"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(self.image_data.clone())
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(self.image_data.clone().into())
         }
         fn metadata(&self) -> Arc<dyn crate::traits::MetadataProvider> {
             Arc::new(EmptyMetadataProvider)
@@ -778,7 +786,7 @@ mod property_tests {
             block_row: u32,
             block_col: u32,
             resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             if resolution_level != 0 {
                 return Ok(false);
             }
@@ -792,13 +800,14 @@ mod property_tests {
             block_col: u32,
             resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+        ) -> crate::Result<DlTensor> {
             if resolution_level != 0 {
                 return Err(CodecError::InvalidBlockCoordinates(
                     block_row,
                     block_col,
                     resolution_level,
-                ));
+                )
+                .into());
             }
 
             let (grid_rows, grid_cols) = self.block_grid_size();
@@ -807,7 +816,8 @@ mod property_tests {
                     block_row,
                     block_col,
                     resolution_level,
-                ));
+                )
+                .into());
             }
 
             // Calculate block bounds
@@ -835,7 +845,12 @@ mod property_tests {
                 }
             }
 
-            Ok((block_data, [self.nbands, actual_height, actual_width]))
+            DlTensor::block_from_bytes(
+                [self.nbands, actual_height, actual_width],
+                self.pixel_value_type(),
+                &block_data,
+            )
+            .map_err(Into::into)
         }
 
         fn num_resolution_levels(&self) -> u32 {
@@ -924,7 +939,7 @@ mod property_tests {
 
             for out_row in 0..grid_rows {
                 for out_col in 0..grid_cols {
-                    let (tile_data, shape) = assembler.get_output_tile(out_row, out_col).unwrap();
+                    let (tile_data, shape) = assembler.get_output_tile(out_row, out_col).unwrap().into_test_parts();
                     // Shape is [bands, rows, cols] (CHW format)
                     let tile_bands = shape[0];
                     let tile_height = shape[1];
@@ -978,7 +993,9 @@ mod round_trip_property_tests {
     use crate::jbp::types::NitfFormat;
     use crate::jbp::writer::JBPDatasetWriter;
     use crate::owned_buffer::OwnedBuffer;
-    use crate::traits::{AssetProvider, DatasetReader, DatasetWriter};
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
+    use crate::traits::{AssetProvider, DatasetReaderImpl, DatasetWriterImpl};
     use crate::types::AssetType;
     use proptest::prelude::*;
     use std::sync::Arc;
@@ -1030,7 +1047,7 @@ mod round_trip_property_tests {
             let original_data: Vec<u8> = (0..total_pixels).map(|i| (i % 256) as u8).collect();
 
             // Set the full image data
-            provider.set_full_image(&original_data).unwrap();
+            provider.set_full_image_bytes(&original_data).unwrap();
 
             // Write the NITF file
             let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
@@ -1075,7 +1092,7 @@ mod round_trip_property_tests {
 
             for block_row in 0..grid_rows {
                 for block_col in 0..grid_cols {
-                    let (block_data, shape) = image_provider.get_block(block_row, block_col, 0, None).unwrap();
+                    let (block_data, shape) = image_provider.get_block(block_row, block_col, 0, None).unwrap().into_test_parts();
                     // Shape is [bands, rows, cols] (CHW format)
                     let tile_bands = shape[0];
                     let tile_height = shape[1];
@@ -1181,7 +1198,7 @@ mod round_trip_property_tests {
             let original_data: Vec<u8> = (0..total_pixels).map(|i| (i % 256) as u8).collect();
 
             // Set the full image data
-            provider.set_full_image(&original_data).unwrap();
+            provider.set_full_image_bytes(&original_data).unwrap();
 
             // Write the NITF file
             let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
@@ -1214,7 +1231,7 @@ mod round_trip_property_tests {
                 let edge_col = expected_grid_cols - 1;
                 let expected_edge_width = ncols - (edge_col * block_width);
 
-                let (_block_data, shape) = image_provider.get_block(0, edge_col, 0, None).unwrap();
+                let (_block_data, shape) = image_provider.get_block(0, edge_col, 0, None).unwrap().into_test_parts();
                 prop_assert_eq!(
                     shape[2], expected_edge_width,
                     "Right edge block width should be {}, got {}",
@@ -1227,7 +1244,7 @@ mod round_trip_property_tests {
                 let edge_row = expected_grid_rows - 1;
                 let expected_edge_height = nrows - (edge_row * block_height);
 
-                let (_block_data, shape) = image_provider.get_block(edge_row, 0, 0, None).unwrap();
+                let (_block_data, shape) = image_provider.get_block(edge_row, 0, 0, None).unwrap().into_test_parts();
                 prop_assert_eq!(
                     shape[1], expected_edge_height,
                     "Bottom edge block height should be {}, got {}",
@@ -1241,7 +1258,7 @@ mod round_trip_property_tests {
 
             for block_row in 0..expected_grid_rows {
                 for block_col in 0..expected_grid_cols {
-                    let (block_data, shape) = image_provider.get_block(block_row, block_col, 0, None).unwrap();
+                    let (block_data, shape) = image_provider.get_block(block_row, block_col, 0, None).unwrap().into_test_parts();
                     // Shape is [bands, rows, cols] (CHW format)
                     let tile_bands = shape[0];
                     let tile_height = shape[1];
@@ -1305,7 +1322,7 @@ mod round_trip_property_tests {
             let original_data: Vec<u8> = (0..total_pixels).map(|i| (i % 256) as u8).collect();
 
             // Set the full image data
-            provider.set_full_image(&original_data).unwrap();
+            provider.set_full_image_bytes(&original_data).unwrap();
 
             // Create metadata with output block size hints
             let metadata = BufferedMetadataProvider::new();
@@ -1317,7 +1334,7 @@ mod round_trip_property_tests {
                     .with_bands(nbands)
                     .with_block_size(src_block_w, src_block_h)
             ).with_metadata(Arc::new(metadata));
-            provider_with_meta.set_full_image(&original_data).unwrap();
+            provider_with_meta.set_full_image_bytes(&original_data).unwrap();
 
             // Write the NITF file
             let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
@@ -1355,7 +1372,7 @@ mod round_trip_property_tests {
 
             for block_row in 0..grid_rows {
                 for block_col in 0..grid_cols {
-                    let (block_data, shape) = image_provider.get_block(block_row, block_col, 0, None).unwrap();
+                    let (block_data, shape) = image_provider.get_block(block_row, block_col, 0, None).unwrap().into_test_parts();
                     // Shape is [bands, rows, cols] (CHW format)
                     let tile_bands = shape[0];
                     let tile_height = shape[1];

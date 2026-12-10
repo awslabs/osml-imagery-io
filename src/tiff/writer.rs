@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::assembly::TileAssembler;
 use crate::error::CodecError;
+use crate::role::Role;
 use crate::tiff::ffi::TiffHandle;
 use crate::tiff::geotiff;
 use crate::tiff::tags;
-use crate::traits::{AssetProvider, DatasetWriter, ImageAssetProvider, MetadataProvider};
+use crate::traits::{AssetProvider, DatasetWriterImpl, ImageAssetProvider, MetadataProvider};
 use crate::types::{AssetType, PixelType};
 
 // =============================================================================
@@ -643,7 +644,7 @@ struct QueuedImageAsset {
     #[allow(dead_code)]
     description: String,
     #[allow(dead_code)]
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
 }
 
 // =============================================================================
@@ -712,6 +713,7 @@ impl TIFFDatasetWriter {
             PixelType::UInt8 | PixelType::UInt16 | PixelType::UInt32 => tags::SAMPLE_FORMAT_UINT,
             PixelType::Int8 | PixelType::Int16 | PixelType::Int32 => tags::SAMPLE_FORMAT_INT,
             PixelType::Float32 | PixelType::Float64 => tags::SAMPLE_FORMAT_FLOAT,
+            PixelType::Complex64 => tags::SAMPLE_FORMAT_COMPLEX_FLOAT,
         }
     }
 
@@ -757,7 +759,7 @@ impl TIFFDatasetWriter {
     /// A mask *of an overview* therefore yields `5` (bits 0+2); a mask of the
     /// full-resolution image yields `4`; a plain overview yields `1`; a
     /// full-resolution image yields `0`.
-    fn new_subfile_type_for_asset(roles: &[String], key: &str) -> u32 {
+    fn new_subfile_type_for_asset(roles: &[Role], key: &str) -> u32 {
         let mut nsft = 0;
         if roles.iter().any(|r| r == "overview") || key.contains(":overview:") {
             nsft |= 1;
@@ -901,7 +903,7 @@ impl TIFFDatasetWriter {
         image: &dyn ImageAssetProvider,
         hints: &TiffEncodingHints,
         metadata: Option<&dyn MetadataProvider>,
-        roles: &[String],
+        roles: &[Role],
         key: &str,
     ) -> Result<(), CodecError> {
         let num_cols = image.num_columns();
@@ -1126,15 +1128,17 @@ impl TIFFDatasetWriter {
         // Iterate over the output tile grid
         for block_row in 0..tiles_down {
             for block_col in 0..tiles_across {
-                let (block_data, shape) = assembler.get_output_tile(block_row, block_col)?;
+                let block = assembler.get_output_tile(block_row, block_col)?;
+                let block_data = block.as_bytes()?;
+                let shape = block.block_shape();
                 let [_bands, actual_rows, actual_cols] = shape;
 
                 let needs_padding = actual_rows < tile_height || actual_cols < tile_width;
 
                 // Pad edge tiles if needed
-                let padded = if needs_padding {
-                    pad_tile(
-                        &block_data,
+                let padded: std::borrow::Cow<'_, [u8]> = if needs_padding {
+                    std::borrow::Cow::Owned(pad_tile(
+                        block_data,
                         actual_rows,
                         actual_cols,
                         tile_height,
@@ -1142,9 +1146,9 @@ impl TIFFDatasetWriter {
                         num_bands,
                         bytes_per_sample,
                         Self::pad_byte(image.pad_pixel_value()),
-                    )
+                    ))
                 } else {
-                    block_data
+                    std::borrow::Cow::Borrowed(block_data)
                 };
 
                 if is_planar {
@@ -1209,14 +1213,14 @@ impl TIFFDatasetWriter {
 // DatasetWriter Implementation
 // =============================================================================
 
-impl DatasetWriter for TIFFDatasetWriter {
+impl DatasetWriterImpl for TIFFDatasetWriter {
     fn add_asset(
         &mut self,
         key: &str,
         provider: AssetProvider,
         title: &str,
         description: &str,
-        roles: &[String],
+        roles: &[Role],
     ) -> Result<(), CodecError> {
         if self.closed {
             return Err(CodecError::Io(std::io::Error::other(
@@ -1342,7 +1346,7 @@ mod tests {
             .with_pixel_type(PixelType::UInt8);
         let provider = BufferedImageAssetProvider::new(key, config);
         let data = vec![42u8; 256 * 256];
-        provider.set_block(0, 0, &data).unwrap();
+        provider.set_block_bytes(0, 0, &data).unwrap();
         Arc::new(provider)
     }
 
@@ -1382,7 +1386,7 @@ mod tests {
             AssetProvider::Image(provider),
             "Image 0",
             "Test image",
-            &["data".to_string()],
+            &[crate::Role::DATA],
         );
         assert!(result.is_ok());
         assert_eq!(writer.assets.len(), 1);
@@ -1764,6 +1768,12 @@ mod tests {
             TIFFDatasetWriter::sample_format(PixelType::Float64),
             tags::SAMPLE_FORMAT_FLOAT
         );
+
+        // Complex float → SAMPLE_FORMAT_COMPLEX_FLOAT (6)
+        assert_eq!(
+            TIFFDatasetWriter::sample_format(PixelType::Complex64),
+            tags::SAMPLE_FORMAT_COMPLEX_FLOAT
+        );
     }
 
     // =========================================================================
@@ -1859,7 +1869,7 @@ mod tests {
         let provider = BufferedImageAssetProvider::new(key, config)
             .with_metadata(Arc::new(BufferedMetadataProvider::from_provider(meta)));
         let data = vec![42u8; 256 * 256];
-        provider.set_block(0, 0, &data).unwrap();
+        provider.set_block_bytes(0, 0, &data).unwrap();
         Arc::new(provider)
     }
 
@@ -1885,7 +1895,7 @@ mod tests {
     #[test]
     fn writer_geotiff_roundtrip_geokeys_and_pixel_scale() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let meta = BufferedMetadataProvider::new();
         // Build raw GeoKey directory: header + 2 keys (ModelType=Projected, ProjectedCRS=32618)
@@ -1910,7 +1920,7 @@ mod tests {
     #[test]
     fn writer_geotiff_tags_from_provider_without_dataset_metadata() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // Reproduce the reported bug: GeoTIFF tags on the provider's metadata
         // should be written even when no dataset-level metadata is set.
@@ -1931,7 +1941,7 @@ mod tests {
                 AssetProvider::Image(provider),
                 "Image",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         // No writer.set_metadata() call — tags come from the provider
@@ -1958,7 +1968,7 @@ mod tests {
     #[test]
     fn writer_encoding_hints_from_provider_metadata() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // Encoding hints (compression) should be sourced from the provider's
         // metadata. Tile size comes from the provider's block dimensions.
@@ -1979,7 +1989,7 @@ mod tests {
                 AssetProvider::Image(provider),
                 "Image",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         writer.close().unwrap();
@@ -2010,7 +2020,7 @@ mod tests {
     #[test]
     fn writer_plain_tiff_no_geo_tags() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // No GeoTIFF numeric keys → plain TIFF
         let meta = BufferedMetadataProvider::new();
@@ -2193,7 +2203,7 @@ mod tests {
     #[test]
     fn writer_numeric_key_string_tag_roundtrip() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let meta = BufferedMetadataProvider::new();
         meta.set("42113", serde_json::json!("nan"));
@@ -2210,7 +2220,7 @@ mod tests {
     #[test]
     fn writer_numeric_key_integer_tag_roundtrip() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let meta = BufferedMetadataProvider::new();
         meta.set("65000", serde_json::json!(42));
@@ -2227,7 +2237,7 @@ mod tests {
     #[test]
     fn writer_non_numeric_key_is_skipped() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let meta = BufferedMetadataProvider::new();
         meta.set("ByteOrder", serde_json::json!("LittleEndian"));
@@ -2253,7 +2263,7 @@ mod tests {
     #[test]
     fn writer_explicit_type_annotation_roundtrip() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let meta = BufferedMetadataProvider::new();
         meta.set(
@@ -2279,7 +2289,7 @@ mod tests {
     #[test]
     fn writer_structural_tag_not_overwritten() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let meta = BufferedMetadataProvider::new();
         // Try to override ImageWidth (tag 256) — should be ignored
@@ -2302,7 +2312,7 @@ mod tests {
     #[test]
     fn writer_overview_asset_gets_new_subfile_type_1() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("overview_nsft.tif");
@@ -2314,7 +2324,7 @@ mod tests {
                 AssetProvider::Image(provider),
                 "Overview",
                 "desc",
-                &["overview".to_string()],
+                &[crate::Role::OVERVIEW],
             )
             .unwrap();
         writer.close().unwrap();
@@ -2332,7 +2342,7 @@ mod tests {
     #[test]
     fn writer_overview_ifd_has_no_geotiff_tags() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // Set GeoTIFF tags on the overview provider's metadata — they should
         // be suppressed because overview IFDs (nsft == 1) must not carry
@@ -2358,7 +2368,7 @@ mod tests {
                 AssetProvider::Image(provider),
                 "Overview",
                 "desc",
-                &["overview".to_string()],
+                &[crate::Role::OVERVIEW],
             )
             .unwrap();
         writer.close().unwrap();
@@ -2400,7 +2410,7 @@ mod tests {
     #[test]
     fn writer_data_asset_gets_new_subfile_type_0() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data_nsft.tif");
@@ -2412,7 +2422,7 @@ mod tests {
                 AssetProvider::Image(provider),
                 "Data",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         writer.close().unwrap();
@@ -2443,7 +2453,7 @@ mod tests {
             .with_pixel_type(PixelType::UInt8);
         let provider = BufferedImageAssetProvider::new(key, config);
         let data = vec![0u8; (num_columns * num_rows) as usize];
-        provider.set_block(0, 0, &data).unwrap();
+        provider.set_block_bytes(0, 0, &data).unwrap();
         Arc::new(provider)
     }
 
@@ -2459,7 +2469,7 @@ mod tests {
                 AssetProvider::Image(ovr),
                 "Overview",
                 "desc",
-                &["overview".to_string()],
+                &[crate::Role::OVERVIEW],
             )
             .unwrap();
 
@@ -2470,7 +2480,7 @@ mod tests {
                 AssetProvider::Image(full),
                 "Full",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
 
@@ -2494,7 +2504,7 @@ mod tests {
                 AssetProvider::Image(ovr_0_2),
                 "Ovr 0-2",
                 "desc",
-                &["overview".to_string()],
+                &[crate::Role::OVERVIEW],
             )
             .unwrap();
 
@@ -2505,7 +2515,7 @@ mod tests {
                 AssetProvider::Image(full_1),
                 "Full 1",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
 
@@ -2516,7 +2526,7 @@ mod tests {
                 AssetProvider::Image(ovr_1_1),
                 "Ovr 1-1",
                 "desc",
-                &["overview".to_string()],
+                &[crate::Role::OVERVIEW],
             )
             .unwrap();
 
@@ -2527,7 +2537,7 @@ mod tests {
                 AssetProvider::Image(full_0),
                 "Full 0",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
 
@@ -2538,7 +2548,7 @@ mod tests {
                 AssetProvider::Image(ovr_0_1),
                 "Ovr 0-1",
                 "desc",
-                &["overview".to_string()],
+                &[crate::Role::OVERVIEW],
             )
             .unwrap();
 
@@ -2580,7 +2590,7 @@ mod tests {
                 AssetProvider::Image(img_2),
                 "Image 2",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
 
@@ -2591,7 +2601,7 @@ mod tests {
                 AssetProvider::Image(img_0),
                 "Image 0",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
 
@@ -2602,7 +2612,7 @@ mod tests {
                 AssetProvider::Image(img_1),
                 "Image 1",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
 
@@ -2621,26 +2631,26 @@ mod tests {
     fn writer_new_subfile_type_bitfield_for_all_roles() {
         // Full-resolution image → 0
         assert_eq!(
-            TIFFDatasetWriter::new_subfile_type_for_asset(&["data".to_string()], "image:0"),
+            TIFFDatasetWriter::new_subfile_type_for_asset(&[crate::Role::DATA], "image:0"),
             0
         );
         // Overview → bit 0
         assert_eq!(
             TIFFDatasetWriter::new_subfile_type_for_asset(
-                &["overview".to_string()],
+                &[crate::Role::OVERVIEW],
                 "image:0:overview:1"
             ),
             1
         );
         // Full-res mask → bit 2
         assert_eq!(
-            TIFFDatasetWriter::new_subfile_type_for_asset(&["mask".to_string()], "image:0:mask"),
+            TIFFDatasetWriter::new_subfile_type_for_asset(&[crate::Role::MASK], "image:0:mask"),
             4
         );
         // Mask of an overview → bits 0+2
         assert_eq!(
             TIFFDatasetWriter::new_subfile_type_for_asset(
-                &["overview".to_string(), "mask".to_string()],
+                &[crate::Role::OVERVIEW, crate::Role::MASK],
                 "image:0:overview:1:mask"
             ),
             5
@@ -2672,14 +2682,14 @@ mod tests {
         let data: Vec<u8> = (0..(cols * rows))
             .map(|i| if i % 2 == 0 { 255 } else { 0 })
             .collect();
-        provider.set_block(0, 0, &data).unwrap();
+        provider.set_block_bytes(0, 0, &data).unwrap();
         Arc::new(provider)
     }
 
     #[test]
     fn writer_mask_emits_photometric_bps_spp_and_nst() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // Full-res image + its mask.
         let dir = tempfile::tempdir().unwrap();
@@ -2691,7 +2701,7 @@ mod tests {
                 AssetProvider::Image(make_image_provider("image:0")),
                 "Image",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         writer
@@ -2700,7 +2710,7 @@ mod tests {
                 AssetProvider::Image(make_mask_provider("image:0:mask", 256, 256)),
                 "Mask",
                 "desc",
-                &["mask".to_string()],
+                &[crate::Role::MASK],
             )
             .unwrap();
         writer.close().unwrap();
@@ -2727,7 +2737,7 @@ mod tests {
         // Mask decodes back to uint8 0/1 (nonzero → 1 coercion).
         let img = mask.as_image().unwrap();
         assert_eq!(img.pixel_value_type(), PixelType::UInt8);
-        let (data, _shape) = img.get_block(0, 0, 0, None).unwrap();
+        let (data, _shape) = img.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert!(
             data.iter().all(|&v| v == 0 || v == 1),
             "mask pixels must be coerced to 0/1"
@@ -2740,7 +2750,7 @@ mod tests {
     #[test]
     fn writer_mask_has_no_geotiff_tags() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // GeoTIFF tags on the mask provider must be suppressed (nsft != 0).
         let meta = BufferedMetadataProvider::new();
@@ -2755,7 +2765,7 @@ mod tests {
             .with_pixel_type(PixelType::UInt8);
         let mask = BufferedImageAssetProvider::new("image:0:mask", config)
             .with_metadata(Arc::new(BufferedMetadataProvider::from_provider(&meta)));
-        mask.set_block(0, 0, &vec![255u8; 256 * 256]).unwrap();
+        mask.set_block_bytes(0, 0, &vec![255u8; 256 * 256]).unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mask_no_geo.tif");
@@ -2766,7 +2776,7 @@ mod tests {
                 AssetProvider::Image(make_image_provider("image:0")),
                 "Image",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         writer
@@ -2775,7 +2785,7 @@ mod tests {
                 AssetProvider::Image(Arc::new(mask)),
                 "Mask",
                 "desc",
-                &["mask".to_string()],
+                &[crate::Role::MASK],
             )
             .unwrap();
         writer.close().unwrap();
@@ -2820,7 +2830,7 @@ mod tests {
                     AssetProvider::Image(provider),
                     "asset",
                     "desc",
-                    &roles.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    &roles.iter().map(|s| Role::new(*s)).collect::<Vec<_>>(),
                 )
                 .unwrap();
         }
@@ -2865,7 +2875,7 @@ mod tests {
     #[test]
     fn writer_mask_read_write_read_fidelity() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // --- Write #1: image + its mask from synthetic providers. ---
         let dir = tempfile::tempdir().unwrap();
@@ -2877,7 +2887,7 @@ mod tests {
                 AssetProvider::Image(make_image_provider("image:0")),
                 "Image",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         writer
@@ -2886,7 +2896,7 @@ mod tests {
                 AssetProvider::Image(make_mask_provider("image:0:mask", 256, 256)),
                 "Mask",
                 "desc",
-                &["mask".to_string()],
+                &[crate::Role::MASK],
             )
             .unwrap();
         writer.close().unwrap();
@@ -2903,7 +2913,12 @@ mod tests {
             Some(&serde_json::json!(tags::PHOTOMETRIC_MASK as i64))
         );
         assert_eq!(dict1.get("258"), Some(&serde_json::json!(1)));
-        let (pixels1, _shape) = mask1.as_image().unwrap().get_block(0, 0, 0, None).unwrap();
+        let (pixels1, _shape) = mask1
+            .as_image()
+            .unwrap()
+            .get_block(0, 0, 0, None)
+            .unwrap()
+            .into_test_parts();
 
         // --- Write #2: re-emit the assets read back from write #1. ---
         let path2 = dir.path().join("mask_fidelity_2.tif");
@@ -2914,7 +2929,7 @@ mod tests {
                 reader1.get_asset("image:0").unwrap(),
                 "Image",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         writer2
@@ -2923,7 +2938,7 @@ mod tests {
                 reader1.get_asset("image:0:mask").unwrap(),
                 "Mask",
                 "desc",
-                &["mask".to_string()],
+                &[crate::Role::MASK],
             )
             .unwrap();
         writer2.close().unwrap();
@@ -2949,7 +2964,12 @@ mod tests {
             Some(&serde_json::json!(1)),
             "BitsPerSample=1 preserved"
         );
-        let (pixels2, _shape) = mask2.as_image().unwrap().get_block(0, 0, 0, None).unwrap();
+        let (pixels2, _shape) = mask2
+            .as_image()
+            .unwrap()
+            .get_block(0, 0, 0, None)
+            .unwrap()
+            .into_test_parts();
         assert_eq!(pixels1, pixels2, "packed mask pixel values preserved");
     }
 
@@ -3030,7 +3050,7 @@ mod tests {
                 seed in 0u32..1000,
             ) {
                 use crate::tiff::TIFFDatasetReader;
-                use crate::traits::DatasetReader;
+                use crate::traits::DatasetReaderImpl;
 
                 // Use a unique tag number per field type to avoid libtiff
                 // global re-registration conflicts across proptest iterations.
@@ -3172,7 +3192,7 @@ mod tests {
     #[test]
     fn writer_bigtiff_roundtrip_via_close() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // Force BigTIFF by directly using from_write(true) and verifying
         // the reader can parse it. This exercises the same code path that
@@ -3183,7 +3203,7 @@ mod tests {
             .with_pixel_type(PixelType::UInt8);
         let provider = BufferedImageAssetProvider::new("image:0", config);
         let data = vec![128u8; 64 * 64 * 3];
-        provider.set_block(0, 0, &data).unwrap();
+        provider.set_block_bytes(0, 0, &data).unwrap();
         let provider = Arc::new(provider);
 
         let handle = TiffHandle::from_write(true).unwrap();
@@ -3211,7 +3231,7 @@ mod tests {
     #[test]
     fn writer_mismatched_grid_produces_valid_tiff() {
         use crate::tiff::TIFFDatasetReader;
-        use crate::traits::DatasetReader;
+        use crate::traits::DatasetReaderImpl;
 
         // Source: 64×64 image with 16×16 blocks (4×4 grid)
         // Output: 32×32 tiles (different from source block size)
@@ -3232,7 +3252,9 @@ mod tests {
                         data[row * 16 + col] = ((img_y * 64 + img_x) % 256) as u8;
                     }
                 }
-                provider.set_block(block_row, block_col, &data).unwrap();
+                provider
+                    .set_block_bytes(block_row, block_col, &data)
+                    .unwrap();
             }
         }
 
@@ -3254,7 +3276,7 @@ mod tests {
                 AssetProvider::Image(provider),
                 "Image",
                 "desc",
-                &["data".to_string()],
+                &[crate::Role::DATA],
             )
             .unwrap();
         writer.close().unwrap();
@@ -3273,7 +3295,10 @@ mod tests {
         let grid_cols = 64u32.div_ceil(image.num_pixels_per_block_horizontal());
         for block_row in 0..grid_rows {
             for block_col in 0..grid_cols {
-                let (data, shape) = image.get_block(block_row, block_col, 0, None).unwrap();
+                let (data, shape) = image
+                    .get_block(block_row, block_col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 let [_bands, h, w] = shape;
                 for row in 0..h as usize {
                     for col in 0..w as usize {

@@ -36,6 +36,25 @@ Generated files:
       Used by: parser tests (test_parser.py), format auto-detection,
                IO contract tests (test_io_contracts.py)
 
+  nitf21-8x8-2band-complex64-nc.ntf
+      NITF 2.1, 8x8, 2 bands, PVTYPE=C (NBPP=64), IMODE=P, no compression.
+      Each pixel is a big-endian f32 pair, real then imaginary
+      (MIL-STD-2500C Table A-3, PVTYPE). Values follow complex64_fixture_values().
+      Used by: complex64 decode tests (test_complex64_nitf.py)
+
+  nitf21-20x12-3band-16bit-nc-imode-s.ntf
+      NITF 2.1, 20x12 (cols x rows), 3-band uint16, 8x8 blocks (3x2 grid with
+      edge blocks), IMODE=S, no compression. Every block of band 0 precedes
+      every block of band 1 (MIL-STD-2500C Table A-3, IMODE), so each band of a
+      block is its own chunk in the tile index.
+      Used by: band-separated TileIndex tests (Rust codec tests, test_tile_index.py)
+
+  tiff-40x24-3band-8bit-planar-deflate.tif
+      Tiled TIFF, 40x24 (cols x rows), 3-band uint8, 16x16 tiles (3x2 grid with
+      edge tiles), PlanarConfiguration=2, Deflate with horizontal predictor.
+      Each plane of a tile is stored separately (TIFF 6.0 p. 38).
+      Used by: band-separated TileIndex tests (Rust codec tests, test_tile_index.py)
+
   tiff-256x256-1band-8bit-tiled-deflate.tif
       Tiled TIFF, 256x256, 1-band uint8, 128x128 tiles, Deflate.
       Used by: TIFF API tests, IFD tag enumeration (Rust ffi.rs)
@@ -400,6 +419,116 @@ def generate_nitf21_256x256(output_path: Path) -> None:
     writer.close()
 
 
+def complex64_fixture_values() -> np.ndarray:
+    """Expected pixels of nitf21-8x8-2band-complex64-nc.ntf, shape (2, 8, 8)."""
+    band = np.arange(2, dtype=np.float32).reshape(2, 1, 1)
+    pixel = np.arange(64, dtype=np.float32).reshape(1, 8, 8)
+    real = band * 100.0 + pixel
+    imag = -pixel - 0.5 + band
+    return (real + 1j * imag).astype(np.complex64)
+
+
+def generate_nitf21_complex64(output_path: Path) -> None:
+    """NITF 2.1, 8x8, 2-band complex (PVTYPE=C, NBPP=64), IMODE=P, no compression."""
+    print(f"  {output_path.name} ...")
+
+    file_meta = _nitf_file_metadata("8x8 2-band complex64 NITF 2.1")
+    img_meta = _nitf_image_metadata(ic="NC", imode="P", icat="SAR")
+
+    provider = BufferedImageAssetProvider.create(
+        key="image:0",
+        num_columns=8,
+        num_rows=8,
+        num_bands=2,
+        block_width=8,
+        block_height=8,
+        pixel_type=PixelType.Complex64,
+        metadata=img_meta,
+        title="8x8 complex64",
+        description="PVTYPE=C test image",
+    )
+    provider.set_full_image(complex64_fixture_values())
+
+    writer = IO.open([str(output_path)], "w", "nitf")
+    writer.metadata = file_meta
+    writer.add_asset("image:0", provider, "8x8 complex64",
+                     "PVTYPE=C test image", ["data"])
+    writer.close()
+
+
+def imode_s_fixture_values() -> np.ndarray:
+    """Expected pixels of nitf21-20x12-3band-16bit-nc-imode-s.ntf, shape (3, 12, 20)."""
+    band = np.arange(3, dtype=np.uint16).reshape(3, 1, 1)
+    pixel = np.arange(12 * 20, dtype=np.uint16).reshape(1, 12, 20)
+    return (band * 1000 + pixel).astype(np.uint16)
+
+
+def generate_nitf21_imode_s(output_path: Path) -> None:
+    """NITF 2.1, 20x12, 3-band uint16, 8x8 blocks, IMODE=S, no compression."""
+    print(f"  {output_path.name} ...")
+
+    file_meta = _nitf_file_metadata("20x12 3-band IMODE=S NITF 2.1")
+    img_meta = _nitf_image_metadata(ic="NC", imode="S", icat="MS")
+
+    provider = BufferedImageAssetProvider.create(
+        key="image:0",
+        num_columns=20,
+        num_rows=12,
+        num_bands=3,
+        block_width=8,
+        block_height=8,
+        pixel_type=PixelType.UInt16,
+        metadata=img_meta,
+        title="20x12 IMODE=S",
+        description="Band-sequential blocks",
+    )
+    provider.set_full_image(imode_s_fixture_values())
+
+    writer = IO.open([str(output_path)], "w", "nitf")
+    writer.metadata = file_meta
+    writer.add_asset("image:0", provider, "20x12 IMODE=S",
+                     "Band-sequential blocks", ["data"])
+    writer.close()
+
+
+def planar_tiff_fixture_values() -> np.ndarray:
+    """Expected pixels of tiff-40x24-3band-8bit-planar-deflate.tif, shape (3, 24, 40)."""
+    rng = np.random.RandomState(84)
+    return rng.randint(0, 256, (3, 24, 40)).astype(np.uint8)
+
+
+def generate_tiff_planar(output_path: Path) -> None:
+    """Tiled planar TIFF, 40x24, 3-band uint8, 16x16 tiles, Deflate + predictor."""
+    print(f"  {output_path.name} ...")
+
+    metadata = BufferedMetadataProvider()
+    metadata["322"] = 16    # TileWidth
+    metadata["323"] = 16    # TileLength
+    metadata["259"] = 8     # Compression = Deflate
+    metadata["317"] = 2     # Predictor = Horizontal
+    metadata["284"] = 2     # PlanarConfiguration = Planar
+
+    provider = BufferedImageAssetProvider.create(
+        key="image:0",
+        num_columns=40,
+        num_rows=24,
+        num_bands=3,
+        block_width=16,
+        block_height=16,
+        pixel_type=PixelType.UInt8,
+        metadata=metadata,
+        title="40x24 planar TIFF",
+        description="Planar Deflate 3-band uint8",
+    )
+    provider.set_full_image(planar_tiff_fixture_values())
+
+    writer = IO.open([str(output_path)], "w", "tiff")
+    writer.metadata = metadata
+    writer.add_asset("image:0", provider, "40x24 planar TIFF",
+                     "Planar Deflate 3-band uint8", ["data"])
+    writer.close()
+
+
 def generate_tiff_tiled(output_path: Path) -> None:
     """Tiled TIFF, 256x256, 1-band uint8, 128x128 tiles, Deflate."""
     print(f"  {output_path.name} ...")
@@ -698,7 +827,10 @@ FILES = [
     ("nitf21-64x64-3band-8bit-j2k.ntf", generate_nitf21_j2k),
     ("nitf21-64x64-3band-8bit-jpeg.ntf", generate_nitf21_jpeg),
     ("nitf21-256x256-3band-8bit-nc.ntf", generate_nitf21_256x256),
+    ("nitf21-8x8-2band-complex64-nc.ntf", generate_nitf21_complex64),
+    ("nitf21-20x12-3band-16bit-nc-imode-s.ntf", generate_nitf21_imode_s),
     ("tiff-256x256-1band-8bit-tiled-deflate.tif", generate_tiff_tiled),
+    ("tiff-40x24-3band-8bit-planar-deflate.tif", generate_tiff_planar),
     ("dted-16x16-1band-int16.dt1", generate_dted_small),
     ("j2k-128x128-1band-8bit-rpcl-interleaved.j2k", generate_j2k_rpcl_interleaved),
 ]

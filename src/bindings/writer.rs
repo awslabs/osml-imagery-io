@@ -16,7 +16,9 @@ use crate::bindings::{
     PyImageAssetProvider, PyMetadataProvider, PyTextAssetProvider,
 };
 use crate::error::CodecError;
-use crate::traits::{AssetProvider, DatasetWriter};
+use crate::sink::SinkCommit;
+use crate::traits::{AssetProvider, DatasetWriterImpl};
+use crate::writer::DatasetWriter;
 
 /// Provides write access to geospatial datasets.
 ///
@@ -44,59 +46,33 @@ use crate::traits::{AssetProvider, DatasetWriter};
 /// ```
 #[pyclass(name = "DatasetWriter")]
 pub struct PyDatasetWriter {
-    inner: Option<Box<dyn DatasetWriter>>,
-    /// Python file handles the *library* opened for remote destinations and is
-    /// therefore responsible for closing after `inner.close()` commits the bytes.
-    /// Object-store uploads finalize on a handle's `.close()`, not on `.flush()`,
-    /// so a library-opened remote destination is only committed once its handle is
-    /// closed. There is one entry per library-opened remote key: one for a
-    /// single-path write, N for a multi-path R-set pyramid. Empty for local files
-    /// and caller-supplied streams — the caller owns and closes those, and closing
-    /// another party's handle is not our concern.
-    owned_handles: Vec<Py<PyAny>>,
+    /// The format writer bound to its sinks ([`DatasetWriter`]), which commits
+    /// every sink on a successful close and aborts them on failure or drop.
+    /// `None` once closed: Python's `close()` does not consume, so the
+    /// consuming [`DatasetWriter::close`] runs on the value taken out.
+    inner: Option<DatasetWriter>,
 }
 
 impl PyDatasetWriter {
-    /// Creates a new PyDatasetWriter wrapping the given trait object.
+    /// Creates a PyDatasetWriter over a format writer and the commit halves of
+    /// the sinks it writes to, in open order.
     ///
-    /// The writer owns no Python handle, so `close()` finalizes only the format
-    /// writer — the behavior for local files and caller-supplied streams.
-    pub fn new(inner: Box<dyn DatasetWriter>) -> Self {
-        Self {
-            inner: Some(inner),
-            owned_handles: Vec::new(),
-        }
+    /// For a library-opened remote destination the sink owns the fsspec handle:
+    /// `close()` closes it (committing the upload) after the format writer
+    /// finalizes, and a failed write — or dropping the writer unclosed —
+    /// discards it instead. A caller-supplied stream's sink leaves the stream
+    /// open either way; a local path's sink is a file.
+    pub(crate) fn with_sinks(inner: Box<dyn DatasetWriterImpl>, sinks: Vec<SinkCommit>) -> Self {
+        Self::new(DatasetWriter::with_sinks(inner, sinks))
     }
 
-    /// Creates a new PyDatasetWriter that also owns a single Python file handle.
-    ///
-    /// Use this when the *library* opened one destination handle (a remote
-    /// `s3://`/`memory://` URL or an explicit `filesystem=` + path). `close()`
-    /// finalizes `inner` first, then closes `handle` so the object-store upload
-    /// commits. See [`PyDatasetWriter::close`] for the ordering rationale.
-    pub fn new_owning(inner: Box<dyn DatasetWriter>, handle: Py<PyAny>) -> Self {
-        Self {
-            inner: Some(inner),
-            owned_handles: vec![handle],
-        }
-    }
-
-    /// Creates a new PyDatasetWriter that owns a set of Python file handles.
-    ///
-    /// Use this for a multi-path remote R-set write: the library opened one handle
-    /// per remote key (base + each overview). `close()` finalizes `inner` first
-    /// (the composite writer flushes every sub-writer's bytes into its handle),
-    /// then closes each handle so every object-store upload commits. See
-    /// [`PyDatasetWriter::close`] for the ordering and error-handling rationale.
-    pub fn new_owning_many(inner: Box<dyn DatasetWriter>, handles: Vec<Py<PyAny>>) -> Self {
-        Self {
-            inner: Some(inner),
-            owned_handles: handles,
-        }
+    /// Creates a PyDatasetWriter over `inner`.
+    pub(crate) fn new(inner: DatasetWriter) -> Self {
+        Self { inner: Some(inner) }
     }
 
     /// Returns a mutable reference to the inner DatasetWriter, if available.
-    fn get_inner_mut(&mut self) -> PyResult<&mut Box<dyn DatasetWriter>> {
+    fn get_inner_mut(&mut self) -> PyResult<&mut DatasetWriter> {
         self.inner.as_mut().ok_or_else(|| {
             CodecError::Io(std::io::Error::other("DatasetWriter has been closed")).into()
         })
@@ -177,7 +153,7 @@ impl PyDatasetWriter {
             ));
         };
 
-        inner.add_asset(key, enum_provider, title, description, &roles)?;
+        inner.add_asset(key, enum_provider, title, description, roles)?;
         Ok(())
     }
 
@@ -204,42 +180,27 @@ impl PyDatasetWriter {
     /// the context manager (``with`` statement), ``close`` is called
     /// automatically on exit.
     ///
-    /// For a library-opened remote destination this also closes the retained
-    /// Python file handle(s), committing the object-store upload(s). The format
-    /// writer is finalized **first** (each final ``flush`` must land before the
-    /// corresponding handle closes and the upload commits), then every handle is
-    /// closed and any error surfaced as a ``PyErr`` — an upload-commit failure is a
-    /// real write failure, which is why this lives in the explicit
-    /// ``close``/``__exit__`` path rather than a ``Drop`` impl that could not report
-    /// it. There may be one handle (single-path write) or several (a multi-path
-    /// R-set pyramid, one per remote key). All steps run even if an earlier one
-    /// fails, so no partial handle is left dangling; the first error wins.
-    /// Idempotent: a second ``close`` is a no-op (the taken ``inner`` and drained
-    /// handles leave nothing to do).
+    /// For a library-opened remote destination this also closes the Python file
+    /// handle(s) the library opened, committing the object-store upload(s). The
+    /// format writer is finalized **first**, then each handle is closed (one for
+    /// a single-path write, one per remote key for a multi-path R-set pyramid).
+    /// Every handle is attempted even if an earlier one fails to close; the first
+    /// error wins. A commit failure is a real write failure and raises here.
     ///
-    /// :raises IOError: If flushing data to storage fails.
-    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
-        let finalize = self
-            .inner
-            .take()
-            .map(|mut inner| inner.close())
-            .transpose()
-            .map(|_| ());
-
-        // Close every library-owned handle regardless of whether finalize or an
-        // earlier handle close failed, so no partial upload is left dangling;
-        // report the first error encountered (finalize wins over handle close).
-        let mut first_error: PyResult<()> = Ok(());
-        for handle in std::mem::take(&mut self.owned_handles) {
-            if let Err(e) = handle.bind(py).call_method0("close") {
-                if first_error.is_ok() {
-                    first_error = Err(e);
-                }
-            }
+    /// If finalizing fails (an encode error, a failed write), no handle is
+    /// closed: each is discarded instead, so a failed remote write does not
+    /// commit a partial object. A writer garbage-collected without ``close``
+    /// discards its handles the same way. Caller-supplied streams are never
+    /// closed or discarded; the caller owns them.
+    ///
+    /// Idempotent: a second ``close`` is a no-op.
+    ///
+    /// :raises IOError: If flushing data to storage, or committing it, fails.
+    fn close(&mut self) -> PyResult<()> {
+        if let Some(inner) = self.inner.take() {
+            inner.close()?;
         }
-
-        finalize?;
-        first_error
+        Ok(())
     }
 
     /// Context manager entry point.
@@ -276,12 +237,11 @@ impl PyDatasetWriter {
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
         &mut self,
-        py: Python<'_>,
         _exc_type: Option<Py<PyAny>>,
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<bool> {
-        self.close(py)?;
+        self.close()?;
         Ok(false)
     }
 }
@@ -289,28 +249,29 @@ impl PyDatasetWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::role::Role;
     use std::io::Write;
 
     use crate::bindings::stream::PyWriteStream;
+    use crate::sink::{open_sink, ByteSink};
 
     /// A minimal [`DatasetWriter`] stub that mimics the real format writers'
-    /// finalize behavior: it buffers nothing and, on [`close`](DatasetWriter::close),
-    /// performs one `write_all` + `flush` through the held `Box<dyn Write + Send>`
-    /// sink — exactly the shape `PyDatasetWriter::close` orders before the handle
-    /// close. Constructed over a `PyWriteStream` in tests so the writes/flush cross
-    /// into a recording Python handle.
+    /// finalize behavior: on [`close`](DatasetWriter::close) it performs one
+    /// `write_all` + `flush` through the held sink output — or, when
+    /// `fail_close` is set, fails before writing, as an encode error does.
     struct StubWriter {
         output: std::sync::Mutex<Option<Box<dyn Write + Send>>>,
+        fail_close: bool,
     }
 
-    impl DatasetWriter for StubWriter {
+    impl DatasetWriterImpl for StubWriter {
         fn add_asset(
             &mut self,
             _key: &str,
             _provider: AssetProvider,
             _title: &str,
             _description: &str,
-            _roles: &[String],
+            _roles: &[Role],
         ) -> Result<(), CodecError> {
             Ok(())
         }
@@ -323,6 +284,9 @@ mod tests {
         }
 
         fn close(&mut self) -> Result<(), CodecError> {
+            if self.fail_close {
+                return Err(CodecError::Encode("injected encode failure".into()));
+            }
             if let Some(mut output) = self.output.lock().unwrap().take() {
                 output.write_all(b"payload").map_err(CodecError::Io)?;
                 output.flush().map_err(CodecError::Io)?;
@@ -331,9 +295,21 @@ mod tests {
         }
     }
 
-    /// Builds a Python object that records the order of `write`/`flush`/`close`
-    /// calls into a `calls` list attribute, extending the recording-stub style in
-    /// `stream.rs` tests.
+    /// Opens `stream` as a sink and builds a `StubWriter` over it.
+    fn stub_over(
+        stream: PyWriteStream,
+        fail_close: bool,
+    ) -> (Box<dyn DatasetWriterImpl>, SinkCommit) {
+        let (output, commit) = open_sink(ByteSink::writer(stream)).unwrap();
+        let writer = Box::new(StubWriter {
+            output: std::sync::Mutex::new(Some(output)),
+            fail_close,
+        });
+        (writer, commit)
+    }
+
+    /// Builds a Python object that records the order of
+    /// `write`/`flush`/`close`/`discard` calls into a `calls` list attribute.
     fn recording_handle(py: Python<'_>) -> Py<PyAny> {
         let code = "\
 class RecordingHandle:
@@ -348,6 +324,8 @@ class RecordingHandle:
     def close(self):
         self.calls.append('close')
         self.closed = True
+    def discard(self):
+        self.calls.append('discard')
 ";
         let globals = pyo3::types::PyDict::new(py);
         py.run(&std::ffi::CString::new(code).unwrap(), Some(&globals), None)
@@ -361,6 +339,10 @@ class RecordingHandle:
             .unbind()
     }
 
+    fn calls(py: Python<'_>, handle: &Py<PyAny>) -> Vec<String> {
+        handle.bind(py).getattr("calls").unwrap().extract().unwrap()
+    }
+
     /// An owned-handle writer finalizes the format writer (write + flush) before
     /// closing the Python handle: the recorded call order is
     /// `write`, `flush`, `close`, and the handle ends up closed.
@@ -368,24 +350,90 @@ class RecordingHandle:
     fn owned_handle_closed_after_finalize() {
         Python::attach(|py| {
             let handle = recording_handle(py);
-            let sink: Box<dyn Write + Send> = Box::new(PyWriteStream::new(handle.clone_ref(py)));
-            let inner: Box<dyn DatasetWriter> = Box::new(StubWriter {
-                output: std::sync::Mutex::new(Some(sink)),
-            });
+            let (inner, sink) = stub_over(PyWriteStream::new_owning(handle.clone_ref(py)), false);
+            let mut writer = PyDatasetWriter::with_sinks(inner, vec![sink]);
+            writer.close().unwrap();
 
-            let mut writer = PyDatasetWriter::new_owning(inner, handle.clone_ref(py));
-            writer.close(py).unwrap();
-
-            let bound = handle.bind(py);
-            let calls: Vec<String> = bound.getattr("calls").unwrap().extract().unwrap();
-            assert_eq!(calls, vec!["write", "flush", "close"]);
-            let closed: bool = bound.getattr("closed").unwrap().extract().unwrap();
+            assert_eq!(calls(py, &handle), vec!["write", "flush", "close"]);
+            let closed: bool = handle
+                .bind(py)
+                .getattr("closed")
+                .unwrap()
+                .extract()
+                .unwrap();
             assert!(closed, "owned handle should be closed after finalize");
 
             // Idempotent: a second close is a no-op (nothing left to close).
-            writer.close(py).unwrap();
-            let calls: Vec<String> = bound.getattr("calls").unwrap().extract().unwrap();
-            assert_eq!(calls, vec!["write", "flush", "close"]);
+            writer.close().unwrap();
+            assert_eq!(calls(py, &handle), vec!["write", "flush", "close"]);
+        });
+    }
+
+    /// A failed finalize discards the owned handle instead of closing
+    /// (committing) it.
+    #[test]
+    fn owned_handle_discarded_on_failure() {
+        Python::attach(|py| {
+            let handle = recording_handle(py);
+            let (inner, sink) = stub_over(PyWriteStream::new_owning(handle.clone_ref(py)), true);
+            let mut writer = PyDatasetWriter::with_sinks(inner, vec![sink]);
+            assert!(writer.close().is_err());
+            assert_eq!(calls(py, &handle), vec!["discard"]);
+        });
+    }
+
+    /// Dropping the writer without `close` discards the owned handle.
+    #[test]
+    fn owned_handle_discarded_on_drop() {
+        Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
+            let handle = recording_handle(py);
+            let (inner, sink) = stub_over(PyWriteStream::new_owning(handle.clone_ref(py)), false);
+            drop(PyDatasetWriter::with_sinks(inner, vec![sink]));
+            assert_eq!(calls(py, &handle), vec!["discard"]);
+        });
+    }
+
+    /// Abort marks an fsspec `AbstractBufferedFile` closed, so its `__del__`
+    /// does not `close()` — and commit — the partial object.
+    #[test]
+    fn owned_buffered_file_not_committed_at_gc() {
+        Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
+            let code = "\
+import fsspec.spec
+committed = []
+class Fs(fsspec.spec.AbstractFileSystem):
+    pass
+class F(fsspec.spec.AbstractBufferedFile):
+    def _initiate_upload(self):
+        pass
+    def _upload_chunk(self, final=False):
+        if final:
+            committed.append(self.buffer.getvalue())
+        return True
+handle = F(Fs(), 'x', mode='wb')
+";
+            let globals = pyo3::types::PyDict::new(py);
+            py.run(&std::ffi::CString::new(code).unwrap(), Some(&globals), None)
+                .unwrap();
+            let handle: Py<PyAny> = globals.get_item("handle").unwrap().unwrap().unbind();
+            let (inner, sink) = stub_over(PyWriteStream::new_owning(handle.clone_ref(py)), true);
+            let mut writer = PyDatasetWriter::with_sinks(inner, vec![sink]);
+            assert!(writer.close().is_err());
+
+            let closed: bool = handle
+                .bind(py)
+                .getattr("closed")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(closed, "aborted buffered file is marked closed");
+            drop(handle);
+            globals.del_item("handle").unwrap();
+            py.import("gc").unwrap().call_method0("collect").unwrap();
+            let committed = globals.get_item("committed").unwrap().unwrap();
+            assert_eq!(committed.len().unwrap(), 0, "nothing committed at GC");
         });
     }
 
@@ -418,6 +466,17 @@ class RaisingCloseHandle:
             .unbind()
     }
 
+    /// Two owned sinks where only the first is written by the format writer
+    /// (mirrors the composite finalizing each sub-writer's own sink).
+    fn two_sink_writer(py: Python<'_>, h0: &Py<PyAny>, h1: &Py<PyAny>) -> PyDatasetWriter {
+        let (inner, s0) = stub_over(PyWriteStream::new_owning(h0.clone_ref(py)), false);
+        let (_out1, s1) = open_sink(ByteSink::writer(PyWriteStream::new_owning(
+            h1.clone_ref(py),
+        )))
+        .unwrap();
+        PyDatasetWriter::with_sinks(inner, vec![s0, s1])
+    }
+
     /// A multi-handle writer (multi-path remote R-set) closes **every** owned
     /// handle after finalize, in order, and each ends up closed.
     #[test]
@@ -425,17 +484,8 @@ class RaisingCloseHandle:
         Python::attach(|py| {
             let h0 = recording_handle(py);
             let h1 = recording_handle(py);
-            // The format writer's sink is the base handle; the overview handle is
-            // owned for commit but not written by this stub (mirrors the composite
-            // finalizing each sub-writer's own sink in the real path).
-            let sink: Box<dyn Write + Send> = Box::new(PyWriteStream::new(h0.clone_ref(py)));
-            let inner: Box<dyn DatasetWriter> = Box::new(StubWriter {
-                output: std::sync::Mutex::new(Some(sink)),
-            });
-
-            let mut writer =
-                PyDatasetWriter::new_owning_many(inner, vec![h0.clone_ref(py), h1.clone_ref(py)]);
-            writer.close(py).unwrap();
+            let mut writer = two_sink_writer(py, &h0, &h1);
+            writer.close().unwrap();
 
             for h in [&h0, &h1] {
                 let closed: bool = h.bind(py).getattr("closed").unwrap().extract().unwrap();
@@ -452,14 +502,8 @@ class RaisingCloseHandle:
             let log: Py<PyAny> = pyo3::types::PyList::empty(py).into_any().unbind();
             let h0 = raising_close_handle(py, "h0", &log);
             let h1 = raising_close_handle(py, "h1", &log);
-            let sink: Box<dyn Write + Send> = Box::new(PyWriteStream::new(h0.clone_ref(py)));
-            let inner: Box<dyn DatasetWriter> = Box::new(StubWriter {
-                output: std::sync::Mutex::new(Some(sink)),
-            });
-
-            let mut writer =
-                PyDatasetWriter::new_owning_many(inner, vec![h0.clone_ref(py), h1.clone_ref(py)]);
-            let err = writer.close(py).unwrap_err();
+            let mut writer = two_sink_writer(py, &h0, &h1);
+            let err = writer.close().unwrap_err();
 
             // Both handles were attempted despite the first raising.
             let attempts: Vec<String> = log.bind(py).extract().unwrap();
@@ -472,26 +516,22 @@ class RaisingCloseHandle:
         });
     }
 
-    /// A `None`-handle writer (local file / caller-supplied stream) finalizes the
-    /// format writer but never triggers a handle `close`.
+    /// A caller-supplied stream is finalized through but never closed — nor
+    /// discarded on failure; the caller owns it.
     #[test]
-    fn none_handle_is_not_closed() {
+    fn caller_stream_is_not_closed_or_discarded() {
         Python::attach(|py| {
             let handle = recording_handle(py);
-            let sink: Box<dyn Write + Send> = Box::new(PyWriteStream::new(handle.clone_ref(py)));
-            let inner: Box<dyn DatasetWriter> = Box::new(StubWriter {
-                output: std::sync::Mutex::new(Some(sink)),
-            });
+            let (inner, sink) = stub_over(PyWriteStream::new(handle.clone_ref(py)), false);
+            let mut writer = PyDatasetWriter::with_sinks(inner, vec![sink]);
+            writer.close().unwrap();
+            assert_eq!(calls(py, &handle), vec!["write", "flush"]);
 
-            // `new` (not `new_owning`) — the writer owns no handle.
-            let mut writer = PyDatasetWriter::new(inner);
-            writer.close(py).unwrap();
-
-            let bound = handle.bind(py);
-            let calls: Vec<String> = bound.getattr("calls").unwrap().extract().unwrap();
-            assert_eq!(calls, vec!["write", "flush"]);
-            let closed: bool = bound.getattr("closed").unwrap().extract().unwrap();
-            assert!(!closed, "a None-handle writer must not close the stream");
+            let failing = recording_handle(py);
+            let (inner, sink) = stub_over(PyWriteStream::new(failing.clone_ref(py)), true);
+            let mut writer = PyDatasetWriter::with_sinks(inner, vec![sink]);
+            assert!(writer.close().is_err());
+            assert!(calls(py, &failing).is_empty());
         });
     }
 }

@@ -15,13 +15,15 @@ use std::sync::{Arc, Mutex};
 use serde_json;
 
 use crate::error::CodecError;
+use crate::format::tiff_byte_order;
 use crate::owned_buffer::OwnedBuffer;
+use crate::role::Role;
 use crate::tiff::ffi::TiffHandle;
 use crate::tiff::image::TIFFImageAssetProvider;
 use crate::tiff::metadata::TIFFMetadataProvider;
 use crate::tiff::tags;
 use crate::traits::metadata::MetadataProvider;
-use crate::traits::reader::DatasetReader;
+use crate::traits::reader::DatasetReaderImpl;
 use crate::traits::{AssetMetadata, AssetProvider};
 use crate::types::AssetType;
 
@@ -81,16 +83,12 @@ impl TIFFDatasetReader {
             ));
         }
         let magic = buffer.read_range(0, 4)?;
-        let byte_order = match magic.as_slice() {
-            [0x49, 0x49, 0x2A, 0x00] | [0x49, 0x49, 0x2B, 0x00] => "LittleEndian",
-            [0x4D, 0x4D, 0x00, 0x2A] | [0x4D, 0x4D, 0x00, 0x2B] => "BigEndian",
-            _ => {
-                return Err(CodecError::InvalidFormat(
-                    "Invalid TIFF magic bytes: expected II*\\0 (little-endian) or MM\\0* (big-endian)"
-                        .to_string(),
-                ));
-            }
-        };
+        let byte_order = tiff_byte_order(&magic).ok_or_else(|| {
+            CodecError::InvalidFormat(
+                "Invalid TIFF magic bytes: expected II*\\0 (little-endian) or MM\\0* (big-endian)"
+                    .to_string(),
+            )
+        })?;
 
         let handle = TiffHandle::from_buffer(buffer.clone())?;
         let handle = Arc::new(Mutex::new(handle));
@@ -173,7 +171,7 @@ impl TIFFDatasetReader {
                 segment_index += 1;
                 overview_index = 1;
                 mask_overview_index = 1;
-                (key, vec!["data".to_string()])
+                (key, vec![Role::DATA])
             } else if is_mask && is_reduced_res {
                 // Mask of an overview (bits 0+2). Associates with the image
                 // overview of the same ordinal.
@@ -183,29 +181,29 @@ impl TIFFDatasetReader {
                         current_parent_index, mask_overview_index
                     );
                     mask_overview_index += 1;
-                    (key, vec!["overview".to_string(), "mask".to_string()])
+                    (key, vec![Role::OVERVIEW, Role::MASK])
                 } else {
                     // Fallback: no parent seen — standalone mask.
                     let key = format!("image:{}:mask", segment_index);
                     segment_index += 1;
-                    (key, vec!["overview".to_string(), "mask".to_string()])
+                    (key, vec![Role::OVERVIEW, Role::MASK])
                 }
             } else if is_mask {
                 // Mask of the full-resolution image (bit 2 only).
                 if let Some(parent) = &last_full_res_key {
                     let key = format!("{}:mask", parent);
-                    (key, vec!["mask".to_string()])
+                    (key, vec![Role::MASK])
                 } else {
                     // Fallback: no parent seen — standalone mask.
                     let key = format!("image:{}:mask", segment_index);
                     segment_index += 1;
-                    (key, vec!["mask".to_string()])
+                    (key, vec![Role::MASK])
                 }
             } else if is_reduced_res {
                 // Overview IFD (bit 0 only).
                 let key = format!("image:{}:overview:{}", current_parent_index, overview_index);
                 overview_index += 1;
-                (key, vec!["overview".to_string()])
+                (key, vec![Role::OVERVIEW])
             } else {
                 // Full-resolution IFD (NewSubfileType 0).
                 let key = format!("image:{}", segment_index);
@@ -214,7 +212,7 @@ impl TIFFDatasetReader {
                 segment_index += 1;
                 overview_index = 1;
                 mask_overview_index = 1;
-                (key, vec!["data".to_string()])
+                (key, vec![Role::DATA])
             };
 
             // Build metadata and create the provider
@@ -272,7 +270,7 @@ impl TIFFDatasetReader {
     }
 }
 
-impl DatasetReader for TIFFDatasetReader {
+impl DatasetReaderImpl for TIFFDatasetReader {
     fn get_asset(&self, key: &str) -> Result<AssetProvider, CodecError> {
         for (i, k) in self.asset_keys.iter().enumerate() {
             if k == key {
@@ -282,11 +280,7 @@ impl DatasetReader for TIFFDatasetReader {
         Err(CodecError::AssetNotFound(key.to_string()))
     }
 
-    fn get_asset_keys(
-        &self,
-        asset_type: Option<AssetType>,
-        roles: Option<&[String]>,
-    ) -> Vec<String> {
+    fn get_asset_keys(&self, asset_type: Option<AssetType>, roles: Option<&[Role]>) -> Vec<String> {
         self.asset_keys
             .iter()
             .enumerate()
@@ -742,14 +736,14 @@ mod tests {
 
         // Filter by "overview" role → only overview keys
         let overview_keys =
-            reader.get_asset_keys(Some(AssetType::Image), Some(&["overview".to_string()]));
+            reader.get_asset_keys(Some(AssetType::Image), Some(&[crate::Role::OVERVIEW]));
         assert_eq!(
             overview_keys,
             vec!["image:0:overview:1", "image:0:overview:2"]
         );
 
         // Filter by "data" role → only full-res key
-        let data_keys = reader.get_asset_keys(Some(AssetType::Image), Some(&["data".to_string()]));
+        let data_keys = reader.get_asset_keys(Some(AssetType::Image), Some(&[crate::Role::DATA]));
         assert_eq!(data_keys, vec!["image:0"]);
 
         // No role filter → all keys
@@ -816,7 +810,7 @@ mod tests {
         let data = make_multi_ifd_tiff(&[0, 4, 1, 1, 5, 5]);
         let reader = TIFFDatasetReader::from_buffer(OwnedBuffer::from_vec(data)).unwrap();
 
-        let mask_keys = reader.get_asset_keys(Some(AssetType::Image), Some(&["mask".to_string()]));
+        let mask_keys = reader.get_asset_keys(Some(AssetType::Image), Some(&[crate::Role::MASK]));
         assert_eq!(
             mask_keys,
             vec![
@@ -827,7 +821,7 @@ mod tests {
         );
 
         let overview_keys =
-            reader.get_asset_keys(Some(AssetType::Image), Some(&["overview".to_string()]));
+            reader.get_asset_keys(Some(AssetType::Image), Some(&[crate::Role::OVERVIEW]));
         assert_eq!(
             overview_keys,
             vec![
@@ -840,7 +834,7 @@ mod tests {
 
         // `data` role still selects only the primary image (regression guard
         // for `_resolve_asset`, which prefers roles=["data"]).
-        let data_keys = reader.get_asset_keys(Some(AssetType::Image), Some(&["data".to_string()]));
+        let data_keys = reader.get_asset_keys(Some(AssetType::Image), Some(&[crate::Role::DATA]));
         assert_eq!(data_keys, vec!["image:0"]);
     }
 

@@ -176,7 +176,7 @@ impl PyBufferedTextAssetProvider {
     /// Semantic roles for this asset.
     #[getter]
     fn roles(&self) -> Vec<String> {
-        self.inner.roles().to_vec()
+        self.inner.roles().iter().map(ToString::to_string).collect()
     }
 
     /// Asset category.

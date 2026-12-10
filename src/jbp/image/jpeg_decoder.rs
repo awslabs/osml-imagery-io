@@ -21,11 +21,14 @@
 //! - 1.5: Decode YCbCr601 24-bit JPEG blocks with color space conversion
 //! - 1.6: Decode multiband JPEG (IMODE=B or S)
 
+use crate::codec::{CodecConfig, JpegColor, JpegParams, Params, TileIndex};
 use crate::error::CodecError;
 use crate::jbp::image::decoder::BlockDecoder;
 use crate::jbp::image::facade::ImageSubheaderFacade;
 use crate::jbp::image::types::{ImageRepresentation, InterleaveMode};
 use crate::owned_buffer::OwnedBuffer;
+use crate::tensor::{resolve_bands, DlTensor};
+use crate::types::PixelType;
 
 use crate::jpeg::JpegCodec;
 
@@ -383,6 +386,8 @@ pub struct JpegNitfBlockDecoder {
     nbands: u32,
     /// Bits per pixel
     nbpp: u8,
+    /// Pixel type of decoded blocks, as `JBPImageAssetProvider` reports it
+    pixel_type: PixelType,
     /// Interleave mode
     imode: InterleaveMode,
     /// Compression type (C3, M3, or I1)
@@ -436,6 +441,7 @@ impl JpegNitfBlockDecoder {
         let nppbv = subheader.effective_nppbv()?;
         let nbands = subheader.band_count()? as u32;
         let nbpp = subheader.nbpp()?;
+        let pixel_type = subheader.pvtype()?.to_pixel_type(nbpp);
         let imode = subheader.imode()?;
         let irep = subheader.irep()?;
 
@@ -471,6 +477,7 @@ impl JpegNitfBlockDecoder {
             nppbv,
             nbands,
             nbpp,
+            pixel_type,
             imode,
             ic,
             block_offsets: std::sync::OnceLock::new(),
@@ -586,45 +593,43 @@ impl JpegNitfBlockDecoder {
             .get_or_init(|| self.compute_block_offsets())
     }
 
-    /// Apply band selection to decoded data.
-    fn apply_band_selection(
+    /// Builds the block tensor from a decoded full-size block (`nbands × nppbv ×
+    /// nppbh`, BSQ): edge blocks were encoded at full block dimensions (zero-padded per
+    /// JBP-2021.2-063/064), so this crops back to `actual_rows × actual_cols` and
+    /// selects `bands` (`None` or empty: all), writing straight into the tensor.
+    fn crop_and_select(
         &self,
-        data: &[u8],
+        decoded: &[u8],
         actual_rows: u32,
         actual_cols: u32,
-        bands: &[u32],
-    ) -> Result<Vec<u8>, CodecError> {
+        bands: Option<&[u32]>,
+    ) -> Result<DlTensor, CodecError> {
         let bpp = self.bytes_per_pixel();
-        let pixels_per_band = (actual_rows as usize) * (actual_cols as usize);
-        let band_size = pixels_per_band * bpp;
-
-        let mut output = Vec::with_capacity(bands.len() * band_size);
-
-        for &band_idx in bands {
-            if band_idx >= self.nbands {
-                return Err(CodecError::Decode(format!(
-                    "Band index {} out of range (image has {} bands)",
-                    band_idx, self.nbands
-                )));
-            }
-
-            let band_offset = (band_idx as usize) * band_size;
-            let band_end = band_offset + band_size;
-
-            if band_end > data.len() {
-                return Err(CodecError::Decode(format!(
-                    "Band data out of bounds: band {} offset {} + {} > {}",
-                    band_idx,
-                    band_offset,
-                    band_size,
-                    data.len()
-                )));
-            }
-
-            output.extend_from_slice(&data[band_offset..band_end]);
+        let full_w = self.nppbh as usize;
+        let full_band_size = (self.nppbv as usize) * full_w * bpp;
+        if decoded.len() < full_band_size * self.nbands as usize {
+            return Err(CodecError::Decode(format!(
+                "Decoded JPEG block has {} bytes, expected {}",
+                decoded.len(),
+                full_band_size * self.nbands as usize
+            )));
         }
-
-        Ok(output)
+        let selected = resolve_bands(bands.filter(|b| !b.is_empty()), self.nbands)?;
+        let mut tensor = DlTensor::for_block(
+            [selected.len() as u32, actual_rows, actual_cols],
+            self.pixel_type,
+        )?;
+        let row_bytes = actual_cols as usize * bpp;
+        let out_band_size = actual_rows as usize * row_bytes;
+        let dst = tensor.as_mut_bytes()?;
+        for (out, &band) in dst.chunks_exact_mut(out_band_size).zip(&selected) {
+            let src_band = band as usize * full_band_size;
+            for (row, out_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+                let src = src_band + row * full_w * bpp;
+                out_row.copy_from_slice(&decoded[src..src + row_bytes]);
+            }
+        }
+        Ok(tensor)
     }
 }
 
@@ -636,7 +641,7 @@ impl BlockDecoder for JpegNitfBlockDecoder {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         // JPEG only supports resolution level 0
         if resolution_level != 0 {
             return Err(CodecError::InvalidBlockCoordinates(
@@ -689,41 +694,7 @@ impl BlockDecoder for JpegNitfBlockDecoder {
             self.jpeg_decoder.decode_multiband_block(block_jpeg_data)?
         };
 
-        // For edge blocks, the JPEG was encoded at full block dimensions
-        // (zero-padded per JBP-2021.2-063/064). Crop back to actual dimensions.
-        let cropped = if actual_rows < self.nppbv || actual_cols < self.nppbh {
-            let full_w = self.nppbh as usize;
-            let act_h = actual_rows as usize;
-            let act_w = actual_cols as usize;
-            let nbands = self.nbands as usize;
-            let bpp = if self.nbpp == 12 { 2 } else { 1 };
-            let full_band_size = (self.nppbv as usize) * full_w * bpp;
-            let act_band_size = act_h * act_w * bpp;
-
-            let mut out = Vec::with_capacity(nbands * act_band_size);
-            for band in 0..nbands {
-                let src_offset = band * full_band_size;
-                for row in 0..act_h {
-                    let src_start = src_offset + row * full_w * bpp;
-                    out.extend_from_slice(&decoded[src_start..src_start + act_w * bpp]);
-                }
-            }
-            out
-        } else {
-            decoded
-        };
-
-        // Apply band selection if specified
-        let num_bands = bands.map(|b| b.len() as u32).unwrap_or(self.nbands);
-        let final_data = match bands {
-            Some(band_indices) if !band_indices.is_empty() => {
-                self.apply_band_selection(&cropped, actual_rows, actual_cols, band_indices)?
-            }
-            _ => cropped,
-        };
-
-        // Return shape as [bands, rows, cols] (CHW format)
-        Ok((final_data, [num_bands, actual_rows, actual_cols]))
+        self.crop_and_select(&decoded, actual_rows, actual_cols, bands)
     }
 
     fn has_block(&self, block_row: u32, block_col: u32) -> bool {
@@ -746,7 +717,7 @@ impl BlockDecoder for JpegNitfBlockDecoder {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         // JPEG only supports resolution level 0
         if resolution_level != 0 {
             return Err(CodecError::InvalidBlockCoordinates(
@@ -791,71 +762,35 @@ impl BlockDecoder for JpegNitfBlockDecoder {
             self.jpeg_decoder.decode_multiband_block(block_jpeg)?
         };
 
-        // For edge blocks, the JPEG was encoded at full block dimensions
-        // (zero-padded per JBP-2021.2-063/064). Crop back to actual dimensions.
-        let cropped = if actual_rows < self.nppbv || actual_cols < self.nppbh {
-            let full_w = self.nppbh as usize;
-            let act_h = actual_rows as usize;
-            let act_w = actual_cols as usize;
-            let nbands = self.nbands as usize;
-            let bpp = if self.nbpp == 12 { 2 } else { 1 };
-            let full_band_size = (self.nppbv as usize) * full_w * bpp;
-            let act_band_size = act_h * act_w * bpp;
-
-            let mut out = Vec::with_capacity(nbands * act_band_size);
-            for band in 0..nbands {
-                let src_offset = band * full_band_size;
-                for row in 0..act_h {
-                    let src_start = src_offset + row * full_w * bpp;
-                    out.extend_from_slice(&decoded[src_start..src_start + act_w * bpp]);
-                }
-            }
-            out
-        } else {
-            decoded
-        };
-
-        // Apply band selection if specified
-        let num_bands = bands.map(|b| b.len() as u32).unwrap_or(self.nbands);
-        let final_data = match bands {
-            Some(band_indices) if !band_indices.is_empty() => {
-                self.apply_band_selection(&cropped, actual_rows, actual_cols, band_indices)?
-            }
-            _ => cropped,
-        };
-
-        // Return shape as [bands, rows, cols] (CHW format)
-        Ok((final_data, [num_bands, actual_rows, actual_cols]))
+        self.crop_and_select(&decoded, actual_rows, actual_cols, bands)
     }
 
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+    fn tile_index(&self) -> Option<TileIndex> {
+        // One JPEG stream (or, for multiband B/S, one length-prefixed run of
+        // per-band streams) per block: every chunk holds all bands.
         let offsets = self.get_block_offsets();
-        let mut ranges = std::collections::HashMap::new();
+        let mut index = TileIndex::new(false);
         for (idx, &(start, end)) in offsets.iter().enumerate() {
             let row = idx as u32 / self.nbpr;
             let col = idx as u32 % self.nbpr;
-            ranges.insert((row, col), vec![(start as u64, (end - start) as u64)]);
+            index.insert(row, col, None, &[(start as u64, (end - start) as u64)]);
         }
-        Some(ranges)
+        index.non_empty()
     }
 
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
-        let mut config = std::collections::HashMap::new();
-        config.insert("bits_per_pixel".to_string(), vec![self.nbpp]);
-        config.insert("num_bands".to_string(), self.nbands.to_le_bytes().to_vec());
-        config.insert("block_width".to_string(), self.nppbh.to_le_bytes().to_vec());
-        config.insert(
-            "block_height".to_string(),
-            self.nppbv.to_le_bytes().to_vec(),
-        );
-        config.insert("imode".to_string(), vec![self.imode.to_char() as u8]);
-        let cs_byte = match self.jpeg_decoder.color_space() {
-            JpegColorSpace::Grayscale => 0u8,
-            JpegColorSpace::Rgb => 1u8,
-            JpegColorSpace::YCbCr601 => 2u8,
-        };
-        config.insert("color_space".to_string(), vec![cs_byte]);
-        Some(config)
+    fn codec_config(&self) -> Option<CodecConfig> {
+        Some(CodecConfig::new(Params::Jpeg(JpegParams {
+            bits_per_pixel: self.nbpp,
+            num_bands: self.nbands,
+            block_width: self.nppbh,
+            block_height: self.nppbv,
+            imode: self.imode,
+            color_space: match self.jpeg_decoder.color_space() {
+                JpegColorSpace::Grayscale => JpegColor::Grayscale,
+                JpegColorSpace::Rgb => JpegColor::Rgb,
+                JpegColorSpace::YCbCr601 => JpegColor::YCbCr601,
+            },
+        })))
     }
 }
 
@@ -867,6 +802,49 @@ impl BlockDecoder for JpegNitfBlockDecoder {
 unsafe impl Send for JpegNitfBlockDecoder {}
 #[cfg(feature = "libjpeg-turbo")]
 unsafe impl Sync for JpegNitfBlockDecoder {}
+
+/// Decodes one IC=C3 chunk (see [`crate::codec::decode_tile`]): a block's JPEG
+/// stream, or for multiband IMODE B/S its length-prefixed per-band streams. Edge
+/// blocks are encoded at the nominal block size (JBP-2021.2-063/064) and decode at it.
+#[cfg(feature = "libjpeg-turbo")]
+pub(crate) fn decode_jpeg_chunk(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    let color_space = match p.color_space {
+        JpegColor::Grayscale => JpegColorSpace::Grayscale,
+        JpegColor::Rgb => JpegColorSpace::Rgb,
+        JpegColor::YCbCr601 => JpegColorSpace::YCbCr601,
+    };
+    let decoder = JpegBlockDecoder::new(
+        p.bits_per_pixel,
+        p.num_bands as usize,
+        p.block_width as usize,
+        p.block_height as usize,
+        p.imode,
+        color_space,
+    )
+    .map_err(|e| CodecError::InvalidInput(e.to_string()))?;
+    // The same single-stream rule as `JpegNitfBlockDecoder::decode_block`.
+    let decoded = if p.num_bands == 1 || (p.num_bands == 3 && p.imode == InterleaveMode::P) {
+        decoder.decode_block(bytes)?
+    } else {
+        decoder.decode_multiband_block(bytes)?
+    };
+    let ty = if p.bits_per_pixel <= 8 {
+        PixelType::UInt8
+    } else {
+        PixelType::UInt16
+    };
+    let shape = [p.num_bands, p.block_height, p.block_width];
+    let expected =
+        shape.iter().map(|&d| d as u128).product::<u128>() * ty.bytes_per_pixel() as u128;
+    if decoded.len() as u128 != expected {
+        return Err(CodecError::Decode(format!(
+            "Decoded JPEG block has {} bytes, expected {}",
+            decoded.len(),
+            expected
+        )));
+    }
+    DlTensor::block_from_bytes(shape, ty, &decoded)
+}
 
 /// Find the end of a JPEG stream by looking for the EOI marker (0xFFD9).
 ///
@@ -1488,7 +1466,7 @@ mod tests {
         #[test]
         fn test_remote_image_data_decodes_like_resident() {
             use crate::jpeg::ffi::compress_8bit;
-            use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+            use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
             let registry = StructureRegistry::new();
             let subheader_data = create_c3_image_subheader();
@@ -1514,12 +1492,18 @@ mod tests {
             let reader = FakeReader::new(jpeg.clone());
             let log = reader.log_handle();
             let fetcher =
-                StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+                RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
             let remote_decoder =
                 JpegNitfBlockDecoder::new(&facade, OwnedBuffer::from_remote(fetcher)).unwrap();
 
-            let (r_data, r_shape) = resident_decoder.decode_block(0, 0, 0, None).unwrap();
-            let (m_data, m_shape) = remote_decoder.decode_block(0, 0, 0, None).unwrap();
+            let (r_data, r_shape) = resident_decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
+            let (m_data, m_shape) = remote_decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(r_shape, m_shape);
             assert_eq!(r_data, m_data);
 

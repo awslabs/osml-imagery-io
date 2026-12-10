@@ -15,14 +15,15 @@ use crate::error::CodecError;
 use crate::owned_buffer::OwnedBuffer;
 use crate::png::image::PNGImageAssetProvider;
 use crate::png::metadata::PNGMetadataProvider;
+use crate::role::Role;
 use crate::traits::asset::AssetMetadata;
 use crate::traits::asset::AssetProvider;
 use crate::traits::metadata::MetadataProvider;
-use crate::traits::reader::DatasetReader;
+use crate::traits::reader::DatasetReaderImpl;
 use crate::types::{AssetType, PixelType};
 
 /// The 8-byte PNG file signature.
-const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// PNG dataset reader implementing the `DatasetReader` trait.
 ///
@@ -141,7 +142,7 @@ impl PNGDatasetReader {
             pixel_type,
             bit_depth_val,
             bsq_pixels,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata.clone(),
         );
 
@@ -347,7 +348,7 @@ impl PNGDatasetReader {
 // DatasetReader Implementation
 // =============================================================================
 
-impl DatasetReader for PNGDatasetReader {
+impl DatasetReaderImpl for PNGDatasetReader {
     fn get_asset(&self, key: &str) -> Result<AssetProvider, CodecError> {
         match &self.image_asset {
             Some(asset) if asset.key() == key => Ok(AssetProvider::Image(
@@ -357,11 +358,7 @@ impl DatasetReader for PNGDatasetReader {
         }
     }
 
-    fn get_asset_keys(
-        &self,
-        asset_type: Option<AssetType>,
-        roles: Option<&[String]>,
-    ) -> Vec<String> {
+    fn get_asset_keys(&self, asset_type: Option<AssetType>, roles: Option<&[Role]>) -> Vec<String> {
         match asset_type {
             None | Some(AssetType::Image) => match &self.image_asset {
                 Some(asset) => {
@@ -603,7 +600,7 @@ mod tests {
         assert_eq!(image.num_bands(), 1);
         assert_eq!(image.pixel_value_type(), PixelType::UInt8);
 
-        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 2]);
         assert_eq!(pixels, vec![10, 20, 30, 40]);
     }
@@ -631,7 +628,7 @@ mod tests {
         assert_eq!(image.num_bands(), 3);
         assert_eq!(image.pixel_value_type(), PixelType::UInt8);
 
-        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 2, 2]);
         // BSQ: band0=[1,4,7,10], band1=[2,5,8,11], band2=[3,6,9,12]
         assert_eq!(pixels, vec![1, 4, 7, 10, 2, 5, 8, 11, 3, 6, 9, 12]);
@@ -656,7 +653,7 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         assert_eq!(image.num_bands(), 4);
-        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [4, 1, 2]);
         // BSQ: R=[10,50], G=[20,60], B=[30,70], A=[40,80]
         assert_eq!(pixels, vec![10, 50, 20, 60, 30, 70, 40, 80]);
@@ -681,7 +678,7 @@ mod tests {
         assert_eq!(image.num_bands(), 1);
         assert_eq!(image.pixel_value_type(), PixelType::UInt16);
 
-        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 1, 2]);
         // Should be native-endian u16 values 256 and 512
         let val0 = u16::from_ne_bytes([pixels[0], pixels[1]]);
@@ -713,7 +710,7 @@ mod tests {
         assert_eq!(image.num_bands(), 3);
         assert_eq!(image.pixel_value_type(), PixelType::UInt16);
 
-        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 2, 1]);
 
         // BSQ: R=[100,400], G=[200,500], B=[300,600] in native endian
@@ -779,7 +776,7 @@ mod tests {
         assert_eq!(image.num_bands(), 1);
         assert_eq!(image.pixel_value_type(), PixelType::UInt8);
 
-        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (pixels, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 2, 2]);
         // Raw palette indices, not expanded RGB
         assert_eq!(pixels, vec![0, 1, 2, 0]);
@@ -794,12 +791,12 @@ mod tests {
     // Remote-backing tests
     // =========================================================================
 
-    use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+    use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
     fn remote_buffer(data: &[u8]) -> OwnedBuffer {
         let reader = FakeReader::new(data.to_vec());
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         OwnedBuffer::from_remote(fetcher)
     }
 
@@ -825,7 +822,8 @@ mod tests {
             .as_image()
             .unwrap()
             .get_block(0, 0, 0, None)
-            .unwrap();
+            .unwrap()
+            .into_test_parts();
 
         let resident = PNGDatasetReader::from_buffer(OwnedBuffer::from_vec(data)).unwrap();
         let (res_px, res_shape) = resident
@@ -834,7 +832,8 @@ mod tests {
             .as_image()
             .unwrap()
             .get_block(0, 0, 0, None)
-            .unwrap();
+            .unwrap()
+            .into_test_parts();
 
         assert_eq!(remote_shape, res_shape);
         assert_eq!(remote_px, res_px);

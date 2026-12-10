@@ -11,6 +11,7 @@ Mirrors the fixture patterns in ``test_remote_range_read.py`` (the
 round-trip helpers in ``test_stream_io.py``.
 """
 
+import gc
 import io
 from pathlib import Path
 
@@ -223,6 +224,111 @@ class TestCallerOwnedHandleNotClosed:
         # caller's handle.
         assert stream.getvalue()[:4] == b"\x89PNG"
         assert not stream.closed, "library must not close a caller-supplied handle"
+
+
+# ---------------------------------------------------------------------------
+# A failed remote write aborts instead of committing
+# ---------------------------------------------------------------------------
+
+
+def _commit_on_close_fs():
+    """Build an fsspec filesystem whose files commit only on ``close()``, as an
+    S3 multipart upload does (``memory://`` commits at open, so it cannot show
+    the difference). ``discard()`` drops the pending upload and is recorded."""
+    fsspec = pytest.importorskip("fsspec")
+    from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
+
+    class CommitOnCloseFile(AbstractBufferedFile):
+        def _initiate_upload(self):
+            pass
+
+        def _upload_chunk(self, final=False):
+            self.fs.pending.setdefault(self.path, bytearray()).extend(self.buffer.getvalue())
+            if final:
+                self.fs.store[self.path] = bytes(self.fs.pending.pop(self.path))
+            return True
+
+        def discard(self):
+            self.fs.pending.pop(self.path, None)
+            self.fs.discarded.append(self.path)
+
+    class CommitOnCloseFS(AbstractFileSystem):
+        protocol = "commitonclose"
+        cachable = False
+
+        def __init__(self):
+            super().__init__()
+            self.store = {}
+            self.pending = {}
+            self.discarded = []
+
+        def _open(self, path, mode="rb", block_size=None, autocommit=True, **kwargs):
+            return CommitOnCloseFile(self, path, mode, block_size=block_size or 5 * 2**20)
+
+    assert fsspec is not None
+    return CommitOnCloseFS()
+
+
+class _FailingProvider:
+    """A duck-typed image provider whose pixels cannot be read, so encoding fails
+    when the writer closes."""
+
+    key = "image:0"
+    title = "Failing"
+    description = "get_block raises"
+    num_rows = 8
+    num_columns = 8
+    num_bands = 1
+    num_bits_per_pixel = 8
+    actual_bits_per_pixel = 8
+    pixel_value_type = PixelType.UInt8
+    num_pixels_per_block_horizontal = 8
+    num_pixels_per_block_vertical = 8
+    num_resolution_levels = 1
+    pad_pixel_value = 0.0
+
+    def get_block(self, block_row, block_col, resolution_level, bands=None):
+        raise RuntimeError("pixel source failed")
+
+
+class TestFailedRemoteWriteAborts:
+    """A failed remote write discards the library-opened handle rather than
+    closing it, so no partial object is committed."""
+
+    def test_success_commits_on_close(self):
+        """Control: the same filesystem commits a successful write on close."""
+        fs = _commit_on_close_fs()
+        data = _make_test_image()
+
+        with IO.open("ok.png", "w", "png", filesystem=fs) as writer:
+            _write_image_asset(writer, data)
+
+        assert fs.store["ok.png"] == _local_png_bytes(data)
+        assert fs.discarded == []
+
+    def test_failed_write_does_not_commit(self):
+        fs = _commit_on_close_fs()
+
+        with pytest.raises(Exception):
+            with IO.open("failed.png", "w", "png", filesystem=fs) as writer:
+                writer.add_asset("image:0", _FailingProvider(), "Failing", "fails", ["data"])
+
+        assert "failed.png" not in fs.store, "a failed write must not commit"
+        assert fs.discarded == ["failed.png"]
+        # The discarded handle is not committed later by garbage collection.
+        gc.collect()
+        assert "failed.png" not in fs.store
+
+    def test_unclosed_writer_does_not_commit(self):
+        """A writer dropped without ``close`` discards its handle."""
+        fs = _commit_on_close_fs()
+        writer = IO.open("unclosed.png", "w", "png", filesystem=fs)
+        _write_image_asset(writer, _make_test_image())
+        del writer
+        gc.collect()
+
+        assert "unclosed.png" not in fs.store
+        assert fs.discarded == ["unclosed.png"]
 
 
 # ---------------------------------------------------------------------------

@@ -1,35 +1,54 @@
-//! Python write-stream adapter for `std::io::Write`.
+//! Python stream adapters: `PyReadStream` (a [`RangeReader`]) and
+//! `PyWriteStream` (a [`StreamWriter`]).
 //!
-//! This module provides `PyWriteStream`, a Rust struct that wraps a Python
-//! writable file-like object (one implementing `.write()` and `.flush()`) and
-//! implements `std::io::Write`. It is the bridge between Rust's I/O traits and
-//! Python's file-like protocol, allowing format writers to target Python
-//! streams (e.g., `io.BytesIO`, fsspec handles) without knowing about Python.
+//! `PyWriteStream` wraps a Python writable file-like object (one implementing
+//! `.write()` and `.flush()`) and implements `std::io::Write` plus the
+//! [`StreamWriter`] commit/abort hooks. It is the bridge between Rust's I/O
+//! traits and Python's file-like protocol, allowing format writers to target
+//! Python streams (e.g., `io.BytesIO`, fsspec handles) without knowing about
+//! Python.
 //!
 //! Each `write()` and `flush()` call acquires the GIL and dispatches to the
-//! corresponding Python method. Because every call crosses the GIL boundary,
-//! callers should wrap `PyWriteStream` in `std::io::BufWriter` to batch small
-//! writes and reduce the number of GIL crossings.
+//! corresponding Python method. The sink layer (`ByteSink::writer`) wraps every
+//! `StreamWriter` in a `BufWriter`, batching small writes to reduce GIL
+//! crossings.
 //!
 //! This struct is NOT exposed as a `#[pyclass]` — it is a crate-internal
 //! implementation detail used only by the IO dispatch layer in
 //! `crate::bindings::io`.
 
+use std::ops::Range;
+
+use bytes::Bytes;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
-use crate::error::CodecError;
+use crate::error::Error;
 use crate::remote::RangeReader;
+use crate::sink::StreamWriter;
+
+/// A transport error from the Python stream, built with [`Error::transport`].
+fn transport(msg: String) -> Error {
+    Error::transport(msg)
+}
+
+/// Take ownership of a Python `bytes` object as [`Bytes`] without copying: the
+/// `Bytes` keeps the Python object alive and views its buffer.
+fn bytes_from_py(b: Bound<'_, PyBytes>) -> Bytes {
+    Bytes::from_owner(PyBackedBytes::from(b))
+}
 
 /// Adapts a Python **seekable** file-like object to the [`RangeReader`] seam so
-/// a [`crate::remote::StreamFetcher`] (and, above it, a `Remote`
+/// a [`crate::remote::RangeFetcher`] (and, above it, a `Remote`
 /// [`OwnedBuffer`](crate::owned_buffer::OwnedBuffer)) can pull arbitrary byte
 /// ranges on demand instead of downloading the whole file.
 ///
-/// Each [`read_at`](RangeReader::read_at) acquires the GIL, seeks the Python
-/// stream to the absolute offset, and reads exactly `len` bytes. The total size
+/// Each [`get_bytes`](RangeReader::get_bytes) acquires the GIL, seeks the Python
+/// stream to the absolute offset, and reads exactly the range. The total size
 /// is probed once by the IO dispatch layer and passed to the constructor, then
-/// cached here, so [`total_size`](RangeReader::total_size) never crosses the GIL.
+/// cached here, so [`len`](RangeReader::len) never crosses the GIL. Returned
+/// Python `bytes` objects are wrapped as [`Bytes`] without copying.
 ///
 /// The IO dispatch layer is responsible for verifying the wrapped object is
 /// seekable and has a known size before constructing this adapter (see
@@ -38,32 +57,32 @@ use crate::remote::RangeReader;
 /// When the wrapped object is an fsspec file handle, the IO dispatch layer also
 /// recovers its `(filesystem, path)` back-references (via [`probe_fsspec_refs`])
 /// and passes them to the constructor. With those present,
-/// [`read_many`](RangeReader::read_many) fans the requested ranges out in one
+/// [`get_byte_ranges`](RangeReader::get_byte_ranges) fans the requested ranges out in one
 /// concurrent `cat_ranges` call on the filesystem — the stateless, cursor-free
 /// path that is parallelized across threads. Without them (an
-/// `io.BytesIO` or plain-file handle), `read_many` falls back to the serial
-/// `read_at` loop.
+/// `io.BytesIO` or plain-file handle), `get_byte_ranges` falls back to the serial
+/// `get_bytes` loop.
 pub(crate) struct PyReadStream {
     /// Reference to the wrapped Python readable+seekable object.
     py_obj: Py<PyAny>,
     /// Total size in bytes, probed once at construction.
     total_size: u64,
     /// `Some((fs, path))` for fsspec handles (enables concurrent `cat_ranges`);
-    /// `None` for `io.BytesIO` / plain files (serial `read_at` fallback).
+    /// `None` for `io.BytesIO` / plain files (serial `get_bytes` fallback).
     fsspec: Option<(Py<PyAny>, String)>,
     /// Debug-only re-entry guard for the stateful `seek`+`read` cursor path.
     ///
-    /// Enforces the **containment invariant**: [`read_at`](RangeReader::read_at)
+    /// Enforces the **containment invariant**: [`get_bytes`](RangeReader::get_bytes)
     /// mutates the wrapped handle's single cursor (`seek` then `read`), so it is
     /// unsafe to enter concurrently. Concurrent fetches are supposed to flow
-    /// through the cursor-free [`read_many`](RangeReader::read_many)→`cat_ranges`
+    /// through the cursor-free [`get_byte_ranges`](RangeReader::get_byte_ranges)→`cat_ranges`
     /// path instead; this flag makes a violation fail loudly in debug/test builds
     /// rather than silently corrupt the cursor. Compiled out of release builds.
     #[cfg(debug_assertions)]
     in_cursor_read: std::sync::atomic::AtomicBool,
 }
 
-/// RAII guard that clears [`PyReadStream::in_cursor_read`] when a `read_at`
+/// RAII guard that clears [`PyReadStream::in_cursor_read`] when a `get_bytes`
 /// returns, so an early `?` exit does not leave the flag stuck.
 #[cfg(debug_assertions)]
 struct CursorGuard<'a>(&'a std::sync::atomic::AtomicBool);
@@ -81,7 +100,7 @@ impl PyReadStream {
     ///
     /// `fsspec` carries the recovered `(filesystem, path)` back-references when
     /// `py_obj` is an fsspec handle (see [`probe_fsspec_refs`]), or `None` for a
-    /// non-fsspec handle. It selects the [`read_many`](RangeReader::read_many)
+    /// non-fsspec handle. It selects the [`get_byte_ranges`](RangeReader::get_byte_ranges)
     /// strategy: concurrent `cat_ranges` when present, serial otherwise.
     pub(crate) fn new(
         py_obj: Py<PyAny>,
@@ -120,22 +139,28 @@ pub(crate) fn probe_fsspec_refs(
 }
 
 impl RangeReader for PyReadStream {
-    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CodecError> {
+    fn len(&self) -> u64 {
+        self.total_size
+    }
+
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, Error> {
+        let offset = range.start;
+        let len = range.end.saturating_sub(range.start) as usize;
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(Bytes::new());
         }
         // Containment invariant: the seek+read cursor path must never be entered
         // by more than one thread at a time. Concurrent fetches are routed through
-        // read_many→cat_ranges (cursor-free); a debug re-entry assertion catches
-        // any regression that lets two threads race this cursor.
+        // get_byte_ranges→cat_ranges (cursor-free); a debug re-entry assertion
+        // catches any regression that lets two threads race this cursor.
         #[cfg(debug_assertions)]
         let _guard = {
             use std::sync::atomic::Ordering;
             let already_in = self.in_cursor_read.swap(true, Ordering::SeqCst);
             debug_assert!(
                 !already_in,
-                "PyReadStream::read_at (seek+read cursor) entered concurrently; \
-                 concurrent reads must flow through read_many/cat_ranges"
+                "PyReadStream::get_bytes (seek+read cursor) entered concurrently; \
+                 concurrent reads must flow through get_byte_ranges/cat_ranges"
             );
             // Reset the flag when this read returns, even on early exit.
             CursorGuard(&self.in_cursor_read)
@@ -143,30 +168,28 @@ impl RangeReader for PyReadStream {
         Python::attach(|py| {
             let bound = self.py_obj.bind(py);
             // Seek to the absolute offset (whence=0, SEEK_SET is the default).
-            bound.call_method1("seek", (offset,)).map_err(|e| {
-                CodecError::Remote(format!("stream seek to {} failed: {}", offset, e))
-            })?;
+            bound
+                .call_method1("seek", (offset,))
+                .map_err(|e| transport(format!("stream seek to {} failed: {}", offset, e)))?;
             let result = bound.call_method1("read", (len,)).map_err(|e| {
-                CodecError::Remote(format!(
+                transport(format!(
                     "stream read of {} bytes at {} failed: {}",
                     len, offset, e
                 ))
             })?;
-            let py_bytes = result.cast::<PyBytes>().map_err(|_| {
-                CodecError::Remote(".read() must return bytes for range reads".to_string())
-            })?;
-            let data = py_bytes.as_bytes();
+            let py_bytes = result
+                .cast_into::<PyBytes>()
+                .map_err(|_| transport(".read() must return bytes for range reads".to_string()))?;
             // A range source must return exactly `len` bytes; a short read means
             // the range could not be satisfied.
-            if data.len() != len {
-                return Err(CodecError::Remote(format!(
+            let got = py_bytes.as_bytes().len();
+            if got != len {
+                return Err(transport(format!(
                     "short read: requested {} bytes at offset {}, got {}",
-                    len,
-                    offset,
-                    data.len()
+                    len, offset, got
                 )));
             }
-            Ok(data.to_vec())
+            Ok(bytes_from_py(py_bytes))
         })
     }
 
@@ -176,23 +199,23 @@ impl RangeReader for PyReadStream {
     /// `fs.cat_ranges(paths, starts, ends)` call, which fans one concurrent GET
     /// out per range on fsspec's background event loop and blocks the caller on a
     /// `threading.Event` (releasing the GIL while blocked). For a non-fsspec
-    /// handle it falls back to the serial `read_at` loop (today's behavior).
+    /// handle it falls back to the serial `get_bytes` loop.
     ///
     /// `cat_ranges` returns `list[bytes]` in input order; each element must be
-    /// exactly its requested `len`. Its `on_error` stays at the default `"raise"`,
-    /// so any failed range surfaces as a Python exception — all-or-nothing,
-    /// matching [`read_at`](RangeReader::read_at).
-    fn read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, CodecError> {
+    /// exactly its requested length. Its `on_error` stays at the default
+    /// `"raise"`, so any failed range surfaces as a Python exception —
+    /// all-or-nothing, matching [`get_bytes`](RangeReader::get_bytes).
+    fn get_byte_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
         let Some((fs, path)) = &self.fsspec else {
-            // Non-fsspec handle: serial fallback (today's behavior).
-            return ranges.iter().map(|&(o, l)| self.read_at(o, l)).collect();
+            // Non-fsspec handle: serial fallback.
+            return ranges.iter().map(|r| self.get_bytes(r.clone())).collect();
         };
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
         Python::attach(|py| {
-            let starts: Vec<u64> = ranges.iter().map(|&(o, _)| o).collect();
-            let ends: Vec<u64> = ranges.iter().map(|&(o, l)| o + l as u64).collect();
+            let starts: Vec<u64> = ranges.iter().map(|r| r.start).collect();
+            let ends: Vec<u64> = ranges.iter().map(|r| r.end).collect();
             let paths = vec![path.as_str(); ranges.len()];
 
             // Blocks on fsspec's background event loop; concurrent GETs; the GIL
@@ -201,38 +224,35 @@ impl RangeReader for PyReadStream {
             let result = fs
                 .bind(py)
                 .call_method1("cat_ranges", (paths, starts, ends))
-                .map_err(|e| CodecError::Remote(format!("cat_ranges failed: {}", e)))?;
+                .map_err(|e| transport(format!("cat_ranges failed: {}", e)))?;
 
             // result is list[bytes] in input order. Validate per-range length so a
-            // short range is a hard error, matching read_at's contract.
-            let items = result.try_iter().map_err(|e| {
-                CodecError::Remote(format!("cat_ranges did not return an iterable: {}", e))
-            })?;
-            let mut out: Vec<Vec<u8>> = Vec::with_capacity(ranges.len());
+            // short range is a hard error, matching get_bytes's contract.
+            let items = result
+                .try_iter()
+                .map_err(|e| transport(format!("cat_ranges did not return an iterable: {}", e)))?;
+            let mut out: Vec<Bytes> = Vec::with_capacity(ranges.len());
             for (i, item) in items.enumerate() {
-                let item = item.map_err(|e| {
-                    CodecError::Remote(format!("cat_ranges iteration failed: {}", e))
+                let item =
+                    item.map_err(|e| transport(format!("cat_ranges iteration failed: {}", e)))?;
+                let py_bytes = item.cast_into::<PyBytes>().map_err(|_| {
+                    transport("cat_ranges must return bytes for each range".to_string())
                 })?;
-                let py_bytes = item.cast::<PyBytes>().map_err(|_| {
-                    CodecError::Remote("cat_ranges must return bytes for each range".to_string())
-                })?;
-                let data = py_bytes.as_bytes();
-                let expected = ranges.get(i).map(|&(_, l)| l).ok_or_else(|| {
-                    CodecError::Remote("cat_ranges returned too many ranges".to_string())
-                })?;
-                if data.len() != expected {
-                    let (offset, _) = ranges[i];
-                    return Err(CodecError::Remote(format!(
+                let range = ranges
+                    .get(i)
+                    .ok_or_else(|| transport("cat_ranges returned too many ranges".to_string()))?;
+                let expected = (range.end - range.start) as usize;
+                let got = py_bytes.as_bytes().len();
+                if got != expected {
+                    return Err(transport(format!(
                         "short range: requested {} bytes at offset {}, got {}",
-                        expected,
-                        offset,
-                        data.len()
+                        expected, range.start, got
                     )));
                 }
-                out.push(data.to_vec());
+                out.push(bytes_from_py(py_bytes));
             }
             if out.len() != ranges.len() {
-                return Err(CodecError::Remote(format!(
+                return Err(transport(format!(
                     "cat_ranges returned {} ranges, expected {}",
                     out.len(),
                     ranges.len()
@@ -240,10 +260,6 @@ impl RangeReader for PyReadStream {
             }
             Ok(out)
         })
-    }
-
-    fn total_size(&self) -> u64 {
-        self.total_size
     }
 }
 
@@ -273,15 +289,82 @@ unsafe impl Send for PyReadStream {}
 pub(crate) struct PyWriteStream {
     /// Reference to the wrapped Python writable object.
     py_obj: Py<PyAny>,
+    /// Whether the library opened this handle (a remote destination) and so
+    /// ends it: [`StreamWriter::finish`] closes it (committing an object-store
+    /// upload) and [`StreamWriter::abort`] discards it. A caller-supplied stream
+    /// is not owned; the caller closes it, and both hooks leave it alone.
+    owned: bool,
 }
 
 impl PyWriteStream {
-    /// Create a new `PyWriteStream` wrapping the given Python object.
+    /// Create a new `PyWriteStream` wrapping a caller-owned Python object.
     ///
     /// The caller must verify that `py_obj` has `.write()` and `.flush()`
     /// methods before constructing this adapter.
     pub(crate) fn new(py_obj: Py<PyAny>) -> Self {
-        Self { py_obj }
+        Self {
+            py_obj,
+            owned: false,
+        }
+    }
+
+    /// Create a new `PyWriteStream` over a handle the library opened, which it
+    /// therefore commits (`close()`) on finish and discards on abort.
+    pub(crate) fn new_owning(py_obj: Py<PyAny>) -> Self {
+        Self {
+            py_obj,
+            owned: true,
+        }
+    }
+}
+
+/// Ends the handle per the sink contract. Object-store uploads commit on the
+/// handle's `.close()`, not `.flush()`, so the commit step is `close()`.
+///
+/// Abort never closes an owned handle, because closing commits. It calls the
+/// handle's `discard()` when present (fsspec: s3fs aborts the multipart upload,
+/// a non-autocommit local file removes its temporary), then marks an fsspec
+/// `AbstractBufferedFile` closed so its `__del__` does not `close()` — and so
+/// commit — the partial object at garbage collection. Handles that commit at
+/// open or write in place (fsspec `memory://`, autocommitting local files) keep
+/// whatever bytes already reached them, as a local path does.
+impl StreamWriter for PyWriteStream {
+    fn finish(self: Box<Self>) -> std::io::Result<()> {
+        if !self.owned {
+            return Ok(());
+        }
+        Python::attach(|py| {
+            self.py_obj
+                .call_method0(py, "close")
+                .map(drop)
+                .map_err(|e| std::io::Error::other(format!("Python close error: {}", e)))
+        })
+    }
+
+    fn abort(self: Box<Self>) {
+        if !self.owned {
+            return;
+        }
+        Python::attach(|py| {
+            let handle = self.py_obj.bind(py);
+            if handle.hasattr("discard").unwrap_or(false) {
+                // Abort is infallible: a failed discard leaves nothing to undo.
+                let _ = handle.call_method0("discard");
+            }
+            // Look the class up in `sys.modules` rather than importing: a handle
+            // can only be an `AbstractBufferedFile` if fsspec is already loaded,
+            // and abort (which runs from `Drop`) should not trigger an import.
+            let is_buffered_file = py
+                .import("sys")
+                .and_then(|sys| sys.getattr("modules"))
+                .and_then(|m| m.get_item("fsspec.spec"))
+                .and_then(|m| m.getattr("AbstractBufferedFile"))
+                .and_then(|cls| handle.is_instance(&cls))
+                .unwrap_or(false);
+            if is_buffered_file {
+                let _ = handle.setattr("closed", true);
+            }
+        });
     }
 }
 
@@ -323,12 +406,13 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Drive `read_many` through a real fsspec `LocalFileSystem` handle: probe
+    /// Drive `get_byte_ranges` through a real fsspec `LocalFileSystem` handle: probe
     /// its `.fs`/`.path`, then fan several ranges out via `cat_ranges` and assert
     /// each range is byte-correct and exactly its requested length.
     #[test]
-    fn pyreadstream_read_many_over_fsspec_localfilesystem() {
+    fn pyreadstream_get_byte_ranges_over_fsspec_localfilesystem() {
         Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
             // Write a known 256-byte payload to a temp file, then open it through
             // fsspec's LocalFileSystem so the handle carries `.fs`/`.path`.
             let code = "\
@@ -353,28 +437,27 @@ handle = fs.open(p, 'rb')
             );
 
             let stream = PyReadStream::new(handle, 256, fsspec);
-            let ranges = [(100u64, 10usize), (0, 4), (250, 6)];
-            let result = stream.read_many(&ranges).unwrap();
+            let ranges = [100u64..110, 0..4, 250..256];
+            let result = stream.get_byte_ranges(&ranges).unwrap();
 
             assert_eq!(result.len(), 3);
             let expected: Vec<u8> = (0..=255).collect();
             assert_eq!(result[0], &expected[100..110]);
             assert_eq!(result[1], &expected[0..4]);
             assert_eq!(result[2], &expected[250..256]);
-            for (buf, &(_, len)) in result.iter().zip(ranges.iter()) {
-                assert_eq!(buf.len(), len);
-            }
 
             // Empty input short-circuits to an empty result without touching the fs.
-            assert!(stream.read_many(&[]).unwrap().is_empty());
+            assert!(stream.get_byte_ranges(&[]).unwrap().is_empty());
         });
     }
 
-    /// A non-fsspec handle (`io.BytesIO`) has no `.fs`/`.path`, so `read_many`
-    /// falls back to the serial `read_at` loop and still returns correct bytes.
+    /// A non-fsspec handle (`io.BytesIO`) has no `.fs`/`.path`, so
+    /// `get_byte_ranges` falls back to the serial `get_bytes` loop and still
+    /// returns correct bytes.
     #[test]
-    fn pyreadstream_read_many_serial_fallback_for_bytesio() {
+    fn pyreadstream_get_byte_ranges_serial_fallback_for_bytesio() {
         Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
             let io_module = py.import("io").unwrap();
             let payload: Vec<u8> = (0..=255).collect();
             let py_bytes = PyBytes::new(py, &payload);
@@ -386,8 +469,8 @@ handle = fs.open(p, 'rb')
             assert!(fsspec.is_none());
 
             let stream = PyReadStream::new(handle, 256, fsspec);
-            let ranges = [(100u64, 10usize), (0, 4), (250, 6)];
-            let result = stream.read_many(&ranges).unwrap();
+            let ranges = [100u64..110, 0..4, 250..256];
+            let result = stream.get_byte_ranges(&ranges).unwrap();
 
             assert_eq!(result.len(), 3);
             assert_eq!(result[0], &payload[100..110]);
@@ -396,12 +479,13 @@ handle = fs.open(p, 'rb')
         });
     }
 
-    /// A short range from the fsspec path is a hard `CodecError::Remote`, not a
-    /// silent short read — matching `read_at`'s all-or-nothing contract. A range
+    /// A short range from the fsspec path is a hard transport error, not a
+    /// silent short read — matching `get_bytes`'s all-or-nothing contract. A range
     /// running past EOF makes `cat_ranges` return fewer than `len` bytes.
     #[test]
-    fn pyreadstream_read_many_short_range_errors() {
+    fn pyreadstream_get_byte_ranges_short_range_errors() {
         Python::attach(|py| {
+            crate::bindings::test_support::import_fsspec(py);
             let code = "\
 import fsspec, tempfile, os
 d = tempfile.mkdtemp()
@@ -419,12 +503,11 @@ handle = fs.open(p, 'rb')
             let fsspec = probe_fsspec_refs(py, &handle);
             let stream = PyReadStream::new(handle, 16, fsspec);
             // Request 10 bytes starting at 12 — only 4 are available.
-            let err = stream.read_many(&[(12, 10)]).unwrap_err();
-            assert!(
-                matches!(err, CodecError::Remote(_)),
-                "unexpected error: {:?}",
-                err
-            );
+            let err = stream
+                .get_byte_ranges(std::slice::from_ref(&(12..22)))
+                .unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::Transport, "{err:?}");
+            assert!(err.to_string().contains("short range"), "{err}");
         });
     }
 

@@ -21,10 +21,11 @@ use crate::j2k::image::J2KImageAssetProvider;
 use crate::j2k::markers::{main_header_extent, parse_main_header, MainHeaderExtent};
 use crate::j2k::metadata::J2KMetadataProvider;
 use crate::owned_buffer::OwnedBuffer;
+use crate::role::Role;
 use crate::traits::asset::AssetMetadata;
 use crate::traits::asset::AssetProvider;
 use crate::traits::metadata::MetadataProvider;
-use crate::traits::reader::DatasetReader;
+use crate::traits::reader::DatasetReaderImpl;
 use crate::types::{AssetType, PixelType};
 
 #[cfg(feature = "openjpeg")]
@@ -32,14 +33,14 @@ use crate::j2k::openjpeg::get_j2k_codec;
 
 /// JP2 file signature box (first 12 bytes of a JP2 file).
 /// Box length (4) + box type "jP  " (4) + signature (4).
-const JP2_SIGNATURE: [u8; 12] = [
+pub(crate) const JP2_SIGNATURE: [u8; 12] = [
     0x00, 0x00, 0x00, 0x0C, // Box length = 12
     0x6A, 0x50, 0x20, 0x20, // Box type = "jP  "
     0x0D, 0x0A, 0x87, 0x0A, // JP2 signature
 ];
 
 /// J2K SOC (Start of Codestream) marker.
-const J2K_SOC: [u8; 2] = [0xFF, 0x4F];
+pub(crate) const J2K_SOC: [u8; 2] = [0xFF, 0x4F];
 
 /// Initial number of codestream bytes to materialize when scanning a J2K main
 /// header (SOC/SIZ/COD/TLM) from a `Remote` buffer. Most main headers are far
@@ -218,7 +219,7 @@ impl J2KDatasetReader {
             num_tiles_y,
             source_data,
             codestream_file_offset,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata.clone(),
             num_resolution_levels,
             codec,
@@ -385,7 +386,7 @@ struct SizMarkerInfo {
 // DatasetReader Implementation
 // =============================================================================
 
-impl DatasetReader for J2KDatasetReader {
+impl DatasetReaderImpl for J2KDatasetReader {
     fn get_asset(&self, key: &str) -> Result<AssetProvider, CodecError> {
         match &self.image_asset {
             Some(asset) if asset.key() == key => Ok(AssetProvider::Image(
@@ -395,11 +396,7 @@ impl DatasetReader for J2KDatasetReader {
         }
     }
 
-    fn get_asset_keys(
-        &self,
-        asset_type: Option<AssetType>,
-        roles: Option<&[String]>,
-    ) -> Vec<String> {
+    fn get_asset_keys(&self, asset_type: Option<AssetType>, roles: Option<&[Role]>) -> Vec<String> {
         match asset_type {
             None | Some(AssetType::Image) => match &self.image_asset {
                 Some(asset) => {
@@ -701,7 +698,7 @@ mod tests {
             BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
         };
         use crate::j2k::writer::J2KDatasetWriter;
-        use crate::traits::{AssetProvider, DatasetWriter};
+        use crate::traits::{AssetProvider, DatasetWriterImpl};
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -712,7 +709,7 @@ mod tests {
             .with_block_size(width, height)
             .with_pixel_type(PixelType::UInt8);
         let provider = BufferedImageAssetProvider::new("image:0", config);
-        provider.set_block(0, 0, bsq_pixels).unwrap();
+        provider.set_block_bytes(0, 0, bsq_pixels).unwrap();
 
         let metadata = BufferedMetadataProvider::new();
         metadata.set("J2K_TILE_WIDTH", json!(tile_width));
@@ -742,11 +739,11 @@ mod tests {
     /// a handle to the reader's `(offset, len)` fetch log.
     #[cfg(feature = "openjpeg")]
     fn remote_buffer(data: &[u8]) -> (OwnedBuffer, FetchLog) {
-        use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+        use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
         let reader = FakeReader::new(data.to_vec());
         let log = reader.log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         (OwnedBuffer::from_remote(fetcher), log)
     }
 
@@ -791,13 +788,13 @@ mod tests {
     #[test]
     fn test_materialize_header_region_grows_for_large_main_header() {
         use crate::j2k::markers::{main_header_extent, MainHeaderExtent};
-        use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+        use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
         // COM body larger than the initial HEADER_SCAN_PREFIX forces ≥1 growth.
         let cs = codestream_with_large_main_header(HEADER_SCAN_PREFIX + 4096);
         let reader = FakeReader::new(cs.clone());
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         let buffer = OwnedBuffer::from_remote(fetcher);
 
         let region = J2KDatasetReader::materialize_header_region(&buffer, 0..cs.len()).unwrap();
@@ -862,8 +859,14 @@ mod tests {
 
         for row in 0..4u32 {
             for col in 0..4u32 {
-                let (r_data, r_shape) = resident_img.get_block(row, col, 0, None).unwrap();
-                let (m_data, m_shape) = remote_img.get_block(row, col, 0, None).unwrap();
+                let (r_data, r_shape) = resident_img
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                let (m_data, m_shape) = remote_img
+                    .get_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(r_shape, m_shape, "shape mismatch at tile ({row},{col})");
                 assert_eq!(m_data, r_data, "pixels mismatch at tile ({row},{col})");
             }
@@ -954,7 +957,7 @@ mod tests {
         assert_eq!(image.num_bands(), 1);
         assert_eq!(image.pixel_value_type(), PixelType::UInt8);
 
-        let (data, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(data, pixels);
     }
@@ -977,7 +980,7 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         assert_eq!(image.num_bands(), 3);
-        let (data, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 64, 64]);
         assert_eq!(data, pixels);
     }
@@ -1022,10 +1025,16 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         let err = image.get_block(1, 0, 0, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidBlockCoordinates(1, 0, 0)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidBlockCoordinates(1, 0, 0)
+        ));
 
         let err = image.get_block(0, 1, 0, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidBlockCoordinates(0, 1, 0)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidBlockCoordinates(0, 1, 0)
+        ));
     }
 
     #[cfg(feature = "openjpeg")]
@@ -1038,7 +1047,10 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         let err = image.get_block(0, 0, 99, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidResolutionLevel(99)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidResolutionLevel(99)
+        ));
     }
 
     #[cfg(feature = "openjpeg")]
@@ -1058,12 +1070,18 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         // Request only band 0
-        let (data, shape) = image.get_block(0, 0, 0, Some(&[0])).unwrap();
+        let (data, shape) = image
+            .get_block(0, 0, 0, Some(&[0]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(data, &pixels[..npix]);
 
         // Request bands in reverse order
-        let (data, shape) = image.get_block(0, 0, 0, Some(&[2, 0])).unwrap();
+        let (data, shape) = image
+            .get_block(0, 0, 0, Some(&[2, 0]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [2, 64, 64]);
         assert_eq!(&data[..npix], &pixels[npix * 2..npix * 3]);
         assert_eq!(&data[npix..], &pixels[..npix]);
@@ -1109,7 +1127,7 @@ mod tests {
         assert_eq!(image.pixel_value_type(), PixelType::UInt16);
         assert_eq!(image.num_bits_per_pixel(), 16);
 
-        let (data, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(data, pixels);
     }

@@ -4,23 +4,23 @@
 //! key and roles to present it as an overview asset (e.g., `image:0:overview:1`
 //! with role `"overview"`). All other methods delegate to the inner provider.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::error::CodecError;
+use crate::codec::{CodecConfig, TileIndex};
+use crate::tensor::DlTensor;
 use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
 use crate::types::PixelType;
 
 /// Wraps an `ImageAssetProvider` with a new key and overview role.
 ///
 /// This wrapper is used when merging R-set files into a composite reader.
-/// The inner provider retains its original `tile_byte_ranges()` pointing
+/// The inner provider retains its original `tile_index()` pointing
 /// to its own source file. Only the key and roles are changed.
 pub struct OverviewAssetWrapper {
     /// The new asset key (e.g., `"image:0:overview:1"`)
     key: String,
     /// The overview roles
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// The wrapped provider
     inner: Arc<dyn ImageAssetProvider>,
 }
@@ -34,7 +34,7 @@ impl OverviewAssetWrapper {
     pub fn new(key: String, inner: Arc<dyn ImageAssetProvider>) -> Self {
         Self {
             key,
-            roles: vec!["overview".to_string()],
+            roles: vec![crate::Role::OVERVIEW],
             inner,
         }
     }
@@ -57,11 +57,11 @@ impl AssetMetadata for OverviewAssetWrapper {
         self.inner.media_type()
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         self.inner.raw_asset()
     }
 
@@ -76,7 +76,7 @@ impl ImageAssetProvider for OverviewAssetWrapper {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         self.inner.has_block(block_row, block_col, resolution_level)
     }
 
@@ -86,7 +86,7 @@ impl ImageAssetProvider for OverviewAssetWrapper {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         self.inner
             .get_block(block_row, block_col, resolution_level, bands)
     }
@@ -131,11 +131,11 @@ impl ImageAssetProvider for OverviewAssetWrapper {
         self.inner.pad_pixel_value()
     }
 
-    fn tile_byte_ranges(&self) -> Option<HashMap<(u32, u32), Vec<(u64, u64)>>> {
-        self.inner.tile_byte_ranges()
+    fn tile_index(&self) -> Option<TileIndex> {
+        self.inner.tile_index()
     }
 
-    fn codec_configuration(&self) -> Option<HashMap<String, Vec<u8>>> {
-        self.inner.codec_configuration()
+    fn codec_config(&self) -> Option<CodecConfig> {
+        self.inner.codec_config()
     }
 }

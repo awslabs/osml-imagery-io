@@ -18,16 +18,19 @@
 //!
 //! let codec = Arc::new(OpenJpegCodec::new());
 //! let decoder = Jpeg2000BlockDecoder::new(&subheader, codestream, codec)?;
-//! let (data, shape) = decoder.decode_block(0, 0, 0, None)?;
+//! let block = decoder.decode_block(0, 0, 0, None)?; // DlTensor [bands, rows, cols]
 //! ```
 
 use std::sync::{Arc, OnceLock};
 
+use crate::codec::{CodecConfig, J2kParams, Params, TileIndex};
 use crate::error::CodecError;
+use crate::j2k::image::tile_index_from_parts;
 use crate::jbp::image::decoder::BlockDecoder;
 use crate::jbp::image::facade::ImageSubheaderFacade;
 use crate::jbp::image::types::{InterleaveMode, PixelValueType};
 use crate::owned_buffer::OwnedBuffer;
+use crate::tensor::{select_bands, DlTensor};
 
 use crate::j2k::markers::{
     build_minimal_codestream_from_parts, main_header_extent, parse_main_header, scan_sot_markers,
@@ -385,56 +388,6 @@ impl Jpeg2000BlockDecoder {
         let _ = self.tile_part_table.set(table);
         Ok(self.tile_part_table.get().unwrap())
     }
-
-    /// Select specific bands from decoded data.
-    ///
-    /// # Arguments
-    /// * `data` - Full decoded data in band-sequential format
-    /// * `band_indices` - Indices of bands to select
-    /// * `pixels_per_band` - Number of pixels per band
-    /// * `bytes_per_pixel` - Bytes per pixel value
-    ///
-    /// # Returns
-    /// Data containing only the selected bands.
-    ///
-    /// # Errors
-    /// Returns `CodecError::InvalidFormat` if any band index is out of range.
-    fn select_bands(
-        &self,
-        data: &[u8],
-        band_indices: &[u32],
-        pixels_per_band: usize,
-        bytes_per_pixel: usize,
-    ) -> Result<Vec<u8>, CodecError> {
-        let band_size = pixels_per_band * bytes_per_pixel;
-        let mut selected = Vec::with_capacity(band_indices.len() * band_size);
-
-        for &band_idx in band_indices {
-            if band_idx >= self.nbands {
-                return Err(CodecError::InvalidFormat(format!(
-                    "Band index {} out of range (image has {} bands)",
-                    band_idx, self.nbands
-                )));
-            }
-
-            let start = (band_idx as usize) * band_size;
-            let end = start + band_size;
-
-            if end > data.len() {
-                return Err(CodecError::Decode(format!(
-                    "Band {} data out of range: need bytes {}..{}, have {} bytes",
-                    band_idx,
-                    start,
-                    end,
-                    data.len()
-                )));
-            }
-
-            selected.extend_from_slice(&data[start..end]);
-        }
-
-        Ok(selected)
-    }
 }
 
 impl BlockDecoder for Jpeg2000BlockDecoder {
@@ -470,7 +423,7 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         // Get tile grid info
         let (tile_width, tile_height, num_tiles_x, num_tiles_y) = self.tile_grid_info()?;
 
@@ -578,26 +531,15 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
             )));
         }
 
-        // Calculate bytes per pixel
-        let bytes_per_pixel = (self.nbpp as usize).div_ceil(8);
-        let pixels_per_band = (result.width * result.height) as usize;
-
-        // Apply band selection if specified
-        let (data, num_bands) = match bands {
-            Some(band_indices) if !band_indices.is_empty() => {
-                let selected = self.select_bands(
-                    &result.data,
-                    band_indices,
-                    pixels_per_band,
-                    bytes_per_pixel,
-                )?;
-                (selected, band_indices.len() as u32)
-            }
-            _ => (result.data, result.num_components),
-        };
-
-        // Return shape as [bands, rows, cols] (CHW format)
-        Ok((data, [num_bands, result.height, result.width]))
+        // Apply band selection (an empty list means all bands), copying into the
+        // aligned tensor.
+        let band_arg = bands.filter(|b| !b.is_empty());
+        select_bands(
+            &result.data,
+            [result.num_components, result.height, result.width],
+            self.pvtype.to_pixel_type(self.nbpp),
+            band_arg,
+        )
     }
 
     /// Check if a block exists at the given coordinates.
@@ -671,7 +613,7 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         // Validate resolution level
         let num_levels = self.resolution_levels()?;
         if resolution_level >= num_levels {
@@ -768,53 +710,32 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
             )));
         }
 
-        // Calculate bytes per pixel
-        let bytes_per_pixel = (self.nbpp as usize).div_ceil(8);
-        let pixels_per_band = (result.width * result.height) as usize;
-
-        // Apply band selection if specified
-        let (data, num_bands) = match bands {
-            Some(band_indices) if !band_indices.is_empty() => {
-                let selected = self.select_bands(
-                    &result.data,
-                    band_indices,
-                    pixels_per_band,
-                    bytes_per_pixel,
-                )?;
-                (selected, band_indices.len() as u32)
-            }
-            _ => (result.data, result.num_components),
-        };
-
-        // Return shape as [bands, rows, cols] (CHW format)
-        Ok((data, [num_bands, result.height, result.width]))
+        // Apply band selection (an empty list means all bands), copying into the
+        // aligned tensor.
+        let band_arg = bands.filter(|b| !b.is_empty());
+        select_bands(
+            &result.data,
+            [result.num_components, result.height, result.width],
+            self.pvtype.to_pixel_type(self.nbpp),
+            band_arg,
+        )
     }
 
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+    fn tile_index(&self) -> Option<TileIndex> {
         if self.is_masked {
             return None; // Delegate to JBPImageAssetProvider's mask-aware logic
         }
         let table = self.ensure_tile_part_table().ok()?;
         let (_, _, num_tiles_x, _) = self.tile_grid_info().ok()?;
-
-        let mut ranges: std::collections::HashMap<(u32, u32), Vec<(u64, u64)>> =
-            std::collections::HashMap::new();
-        for entry in table {
-            let row = entry.tile_index as u32 / num_tiles_x;
-            let col = entry.tile_index as u32 % num_tiles_x;
-            ranges
-                .entry((row, col))
-                .or_default()
-                .push((entry.offset, entry.length));
-        }
-        Some(ranges)
+        tile_index_from_parts(table, num_tiles_x, 0)
     }
 
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
-        let decode_header = self.decode_header.as_ref()?;
-        let mut config = std::collections::HashMap::new();
-        config.insert("main_header".to_string(), decode_header.clone());
-        Some(config)
+    fn codec_config(&self) -> Option<CodecConfig> {
+        Some(CodecConfig::new(Params::J2k(J2kParams {
+            main_header: Some(self.decode_header.clone()?),
+            resolution_level: 0,
+            pixel_type: Some(self.pvtype.to_pixel_type(self.nbpp)),
+        })))
     }
 }
 
@@ -1023,119 +944,6 @@ mod tests {
     // Band Selection Tests
     // =========================================================================
 
-    #[test]
-    fn test_select_bands_single() {
-        let codec = Arc::new(MockJ2KCodec::new().with_decode_result(4, 4, 3, 8));
-
-        // Create mock decoder state for testing select_bands
-        let decoder = Jpeg2000BlockDecoder {
-            codestream: create_mock_codestream(),
-            nrows: 4,
-            ncols: 4,
-            nppbh: 4,
-            nppbv: 4,
-            nbands: 3,
-            nbpp: 8,
-            pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
-            is_masked: false,
-            comrat: None,
-            codec,
-            num_resolution_levels: OnceLock::new(),
-            tile_info: OnceLock::new(),
-            decode_header: None,
-            first_sot_offset: None,
-            tile_part_table: OnceLock::new(),
-        };
-
-        // Create test data: 3 bands, 16 pixels each, 1 byte per pixel
-        let mut data = Vec::new();
-        for band in 0..3u8 {
-            for pixel in 0..16u8 {
-                data.push(band * 100 + pixel);
-            }
-        }
-
-        // Select band 1
-        let selected = decoder.select_bands(&data, &[1], 16, 1).unwrap();
-        assert_eq!(selected.len(), 16);
-        assert_eq!(selected[0], 100); // First pixel of band 1
-        assert_eq!(selected[15], 115); // Last pixel of band 1
-    }
-
-    #[test]
-    fn test_select_bands_multiple() {
-        let codec = Arc::new(MockJ2KCodec::new().with_decode_result(4, 4, 3, 8));
-
-        let decoder = Jpeg2000BlockDecoder {
-            codestream: create_mock_codestream(),
-            nrows: 4,
-            ncols: 4,
-            nppbh: 4,
-            nppbv: 4,
-            nbands: 3,
-            nbpp: 8,
-            pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
-            is_masked: false,
-            comrat: None,
-            codec,
-            num_resolution_levels: OnceLock::new(),
-            tile_info: OnceLock::new(),
-            decode_header: None,
-            first_sot_offset: None,
-            tile_part_table: OnceLock::new(),
-        };
-
-        // Create test data: 3 bands, 16 pixels each
-        let mut data = Vec::new();
-        for band in 0..3u8 {
-            for pixel in 0..16u8 {
-                data.push(band * 100 + pixel);
-            }
-        }
-
-        // Select bands 0 and 2
-        let selected = decoder.select_bands(&data, &[0, 2], 16, 1).unwrap();
-        assert_eq!(selected.len(), 32); // 2 bands * 16 pixels
-        assert_eq!(selected[0], 0); // First pixel of band 0
-        assert_eq!(selected[16], 200); // First pixel of band 2
-    }
-
-    #[test]
-    fn test_select_bands_out_of_range() {
-        let codec = Arc::new(MockJ2KCodec::new().with_decode_result(4, 4, 3, 8));
-
-        let decoder = Jpeg2000BlockDecoder {
-            codestream: create_mock_codestream(),
-            nrows: 4,
-            ncols: 4,
-            nppbh: 4,
-            nppbv: 4,
-            nbands: 3,
-            nbpp: 8,
-            pvtype: PixelValueType::UnsignedInt,
-            ic: "C8".to_string(),
-            is_masked: false,
-            comrat: None,
-            codec,
-            num_resolution_levels: OnceLock::new(),
-            tile_info: OnceLock::new(),
-            decode_header: None,
-            first_sot_offset: None,
-            tile_part_table: OnceLock::new(),
-        };
-
-        let data = vec![0u8; 48]; // 3 bands * 16 pixels
-
-        // Try to select band 5 (out of range)
-        let result = decoder.select_bands(&data, &[5], 16, 1);
-        assert!(result.is_err());
-        if let Err(CodecError::InvalidFormat(msg)) = result {
-            assert!(msg.contains("out of range"));
-        }
-    }
-
     // =========================================================================
     // BlockDecoder Trait Tests
     // =========================================================================
@@ -1336,14 +1144,14 @@ mod tests {
     /// `new`. The fetch stays bounded and decode matches the resident path.
     #[test]
     fn test_remote_materialized_codestream_decodes() {
-        use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+        use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
         // Same bytes as create_mock_codestream(), served from a Remote source.
         let bytes = vec![0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x00, 0x00, 0x00];
         let reader = FakeReader::new(bytes.clone());
         let log = reader.log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         // Keep the codestream `Remote` — the masked decode path must fetch it on
         // demand (previously `new` pre-materialized it; it no longer does).
         let codestream = OwnedBuffer::from_remote(fetcher);
@@ -1370,7 +1178,10 @@ mod tests {
         };
 
         // Masked path calls codestream.as_bytes(); must not panic on the guard.
-        let (data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+        let (data, shape) = decoder
+            .decode_block(0, 0, 0, None)
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [3, 64, 64]);
         assert_eq!(data.len(), 64 * 64 * 3);
         // The isolated codestream was fetched once, not the "whole file" (there is
@@ -1386,7 +1197,7 @@ mod tests {
     #[test]
     fn test_remote_decode_block_fetches_only_target_tile_parts() {
         use crate::j2k::markers::TilePartEntry;
-        use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+        use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
         // A synthetic codestream large enough that "whole file" is unambiguous.
         // Layout (offsets are what we record in the tile-part table):
@@ -1435,7 +1246,7 @@ mod tests {
         let reader = FakeReader::new(cs.clone());
         let log = reader.log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         let codestream = OwnedBuffer::from_remote(fetcher);
 
         // 2x1 tile grid; MockCodec ignores the codestream bytes and returns a tile.
@@ -1519,7 +1330,7 @@ mod tests {
         let result = decoder.decode_block(0, 0, 0, None);
         assert!(result.is_ok());
 
-        let (data, shape) = result.unwrap();
+        let (data, shape) = result.unwrap().into_test_parts();
         // Shape is [bands, rows, cols] (CHW format)
         assert_eq!(shape, [3, 64, 64]);
         assert_eq!(data.len(), 64 * 64 * 3); // 3 bands, 1 byte per pixel
@@ -1559,7 +1370,7 @@ mod tests {
             for col in 0..2 {
                 let result = decoder.decode_block(row, col, 0, None);
                 assert!(result.is_ok(), "Failed to decode tile ({}, {})", row, col);
-                let (data, shape) = result.unwrap();
+                let (data, shape) = result.unwrap().into_test_parts();
                 // Shape is [bands, rows, cols] (CHW format)
                 assert_eq!(shape, [3, 64, 64]);
                 assert_eq!(data.len(), 64 * 64 * 3);
@@ -1602,7 +1413,7 @@ mod tests {
         let result = decoder.decode_block(0, 0, 0, Some(&[1]));
         assert!(result.is_ok());
 
-        let (data, shape) = result.unwrap();
+        let (data, shape) = result.unwrap().into_test_parts();
         // Shape is [bands, rows, cols] (CHW format)
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(data.len(), (64 * 64));
@@ -1636,7 +1447,7 @@ mod tests {
         let result = decoder.decode_block_at_offset(0, 0, 0, 0, None);
         assert!(result.is_ok());
 
-        let (data, shape) = result.unwrap();
+        let (data, shape) = result.unwrap().into_test_parts();
         assert_eq!(shape, [3, 64, 64]);
         assert_eq!(data.len(), 64 * 64 * 3);
     }
@@ -1698,7 +1509,7 @@ mod tests {
         let result = decoder.decode_block_at_offset(0, 0, 0, 0, Some(&[1]));
         assert!(result.is_ok());
 
-        let (data, shape) = result.unwrap();
+        let (data, shape) = result.unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(data.len(), (64 * 64));
     }

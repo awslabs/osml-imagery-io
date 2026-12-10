@@ -5,8 +5,7 @@
 //! converts it to band-sequential format, performing endian swaps and interleave
 //! conversions as needed.
 
-use std::sync::Mutex;
-
+use crate::codec::{CodecConfig, JbpRawParams, Params, TileIndex};
 use crate::error::CodecError;
 use crate::jbp::image::facade::ImageSubheaderFacade;
 use crate::jbp::image::interleave::{
@@ -14,8 +13,10 @@ use crate::jbp::image::interleave::{
 };
 use crate::jbp::image::types::{InterleaveMode, PixelJustification, PixelValueType};
 use crate::owned_buffer::OwnedBuffer;
+use crate::tensor::{resolve_bands, DlTensor};
+use crate::types::PixelType;
 
-use super::decoder::{swap_be_to_ne, BlockDecoder};
+use super::decoder::{swap_be_to_ne_into, swap_complex_halves, swap_width, BlockDecoder};
 
 /// Raw block bytes read from the image data, held so their `&[u8]` view outlives
 /// the read.
@@ -83,8 +84,6 @@ pub struct UncompressedBlockDecoder {
     imode: InterleaveMode,
     /// Compression type (NC or NM)
     ic: String,
-    /// Reusable scratch buffer for decode output, protected by Mutex for thread safety.
-    scratch: Mutex<Vec<u8>>,
 }
 
 impl UncompressedBlockDecoder {
@@ -130,7 +129,6 @@ impl UncompressedBlockDecoder {
             pjust,
             imode,
             ic,
-            scratch: Mutex::new(Vec::new()),
         })
     }
 
@@ -172,7 +170,6 @@ impl UncompressedBlockDecoder {
             pjust,
             imode,
             ic,
-            scratch: Mutex::new(Vec::new()),
         }
     }
 
@@ -254,27 +251,94 @@ impl UncompressedBlockDecoder {
         output
     }
 
-    /// Lock the scratch buffer and ensure it has at least `required` bytes of capacity.
-    ///
-    /// Returns a `MutexGuard` over the scratch `Vec<u8>`, resized to exactly `required`
-    /// bytes (zero-filled). Returns `CodecError::Decode` if the mutex is poisoned or
-    /// if memory allocation fails.
-    fn lock_scratch(
+    /// The `PixelType` decoded blocks carry, as `JBPImageAssetProvider` reports it.
+    fn pixel_type(&self) -> PixelType {
+        self.pvtype.to_pixel_type(self.nbpp)
+    }
+
+    /// Turns one block's on-disk bytes (big-endian, in this image's IMODE layout,
+    /// `actual_rows × actual_cols × nbands`) into a native-endian BSQ tensor, selecting
+    /// `bands` (`None` or empty: all bands). The final layout step writes straight
+    /// into the tensor's buffer.
+    fn decode_raw_block(
         &self,
-        required: usize,
-    ) -> Result<std::sync::MutexGuard<'_, Vec<u8>>, CodecError> {
-        let mut buf = self
-            .scratch
-            .lock()
-            .map_err(|_| CodecError::Decode("Failed to acquire scratch buffer lock".into()))?;
-        if buf.len() < required {
-            let additional = required - buf.len();
-            buf.try_reserve(additional).map_err(|e| {
-                CodecError::Decode(format!("Scratch buffer allocation failed: {e}"))
-            })?;
-            buf.resize(required, 0);
+        raw: &[u8],
+        actual_rows: u32,
+        actual_cols: u32,
+        bands: Option<&[u32]>,
+    ) -> Result<DlTensor, CodecError> {
+        let bpp = self.bytes_per_pixel();
+        let swap = swap_width(self.pvtype, bpp);
+        let ty = self.pixel_type();
+        let band_arg = match bands {
+            Some(b) if !b.is_empty() => Some(b),
+            _ => None,
+        };
+        let selected = resolve_bands(band_arg, self.nbands)?;
+        let mut tensor =
+            DlTensor::for_block([selected.len() as u32, actual_rows, actual_cols], ty)?;
+        let dst = tensor.as_mut_bytes()?;
+
+        match self.imode {
+            // ── IMODE=P: fused BIP→BSQ + endian swap (+ optional band selection) ──
+            InterleaveMode::P => {
+                let fused = if raw.len() >= PARALLEL_THRESHOLD {
+                    fused_bip_to_bsq_swap_parallel
+                } else {
+                    fused_bip_to_bsq_swap
+                };
+                fused(
+                    raw,
+                    dst,
+                    actual_rows as usize,
+                    actual_cols as usize,
+                    self.nbands as usize,
+                    bpp,
+                    band_arg,
+                    DEFAULT_TILE_ROWS,
+                )?;
+                if swap != bpp {
+                    // The fused kernel swapped whole 8-byte complex pixels.
+                    swap_complex_halves(dst);
+                }
+            }
+
+            // ── IMODE=S/B: already BSQ; IMODE=R: convert to BSQ first ──
+            InterleaveMode::S | InterleaveMode::B | InterleaveMode::R => {
+                let bsq_owned;
+                let bsq: &[u8] = if self.imode == InterleaveMode::R {
+                    bsq_owned = to_band_sequential(
+                        raw,
+                        self.imode,
+                        actual_rows,
+                        actual_cols,
+                        self.nbands,
+                        bpp,
+                    )?;
+                    &bsq_owned
+                } else {
+                    raw
+                };
+                let band_bytes = (actual_rows as usize) * (actual_cols as usize) * bpp;
+                let needed = band_bytes * self.nbands as usize;
+                if bsq.len() < needed {
+                    return Err(CodecError::Decode(format!(
+                        "Block data has {} bytes, {} bands of {}x{} need {}",
+                        bsq.len(),
+                        self.nbands,
+                        actual_rows,
+                        actual_cols,
+                        needed
+                    )));
+                }
+                // Swap big-endian → native-endian, band by band, into the tensor.
+                for (out, &band) in dst.chunks_exact_mut(band_bytes).zip(&selected) {
+                    let start = band as usize * band_bytes;
+                    swap_be_to_ne_into(&bsq[start..start + band_bytes], out, swap);
+                }
+            }
         }
-        Ok(buf)
+        Ok(tensor)
     }
 
     /// Calculate the byte offset for a block based on IMODE.
@@ -554,56 +618,6 @@ impl UncompressedBlockDecoder {
 
         Ok(BlockBytes::Owned(output))
     }
-
-    /// Apply band selection to block data.
-    ///
-    /// # Arguments
-    /// * `data` - The full block data in band-sequential format
-    /// * `actual_rows` - Number of rows in the block
-    /// * `actual_cols` - Number of columns in the block
-    /// * `bands` - The band indices to select
-    ///
-    /// # Returns
-    /// The filtered block data containing only the selected bands.
-    fn apply_band_selection(
-        &self,
-        data: &[u8],
-        actual_rows: u32,
-        actual_cols: u32,
-        bands: &[u32],
-    ) -> Result<Vec<u8>, CodecError> {
-        let bpp = self.bytes_per_pixel();
-        let pixels_per_band = (actual_rows as usize) * (actual_cols as usize);
-        let band_size = pixels_per_band * bpp;
-
-        let mut output = Vec::with_capacity(bands.len() * band_size);
-
-        for &band_idx in bands {
-            if band_idx >= self.nbands {
-                return Err(CodecError::Decode(format!(
-                    "Band index {} out of range (image has {} bands)",
-                    band_idx, self.nbands
-                )));
-            }
-
-            let band_offset = (band_idx as usize) * band_size;
-            let band_end = band_offset + band_size;
-
-            if band_end > data.len() {
-                return Err(CodecError::Decode(format!(
-                    "Band data out of bounds: band {} offset {} + {} > {}",
-                    band_idx,
-                    band_offset,
-                    band_size,
-                    data.len()
-                )));
-            }
-
-            output.extend_from_slice(&data[band_offset..band_end]);
-        }
-
-        Ok(output)
-    }
 }
 
 impl BlockDecoder for UncompressedBlockDecoder {
@@ -613,7 +627,7 @@ impl BlockDecoder for UncompressedBlockDecoder {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         // Uncompressed images only support resolution level 0
         if resolution_level != 0 {
             return Err(CodecError::InvalidBlockCoordinates(
@@ -630,117 +644,16 @@ impl BlockDecoder for UncompressedBlockDecoder {
 
         // Calculate actual block dimensions (handle edge blocks)
         let (actual_rows, actual_cols) = self.actual_block_dimensions(block_row, block_col);
-        let bpp = self.bytes_per_pixel();
-        let pixels_per_band = (actual_rows as usize) * (actual_cols as usize);
-
-        match self.imode {
-            // ── IMODE=P: fused BIP→BSQ + endian swap (+ optional band selection) ──
-            InterleaveMode::P => {
-                let raw_data =
-                    self.read_block_mode_bpr(block_row, block_col, actual_rows, actual_cols)?;
-                let raw_data = raw_data.as_slice();
-
-                let out_bands = match bands {
-                    Some(b) if !b.is_empty() => b.len(),
-                    _ => self.nbands as usize,
-                };
-                let output_size = pixels_per_band * out_bands * bpp;
-                let data_size = raw_data.len();
-
-                let mut scratch = self.lock_scratch(output_size)?;
-
-                let band_arg = match bands {
-                    Some(b) if !b.is_empty() => Some(b),
-                    _ => None,
-                };
-
-                if data_size >= PARALLEL_THRESHOLD {
-                    fused_bip_to_bsq_swap_parallel(
-                        raw_data,
-                        &mut scratch[..output_size],
-                        actual_rows as usize,
-                        actual_cols as usize,
-                        self.nbands as usize,
-                        bpp,
-                        band_arg,
-                        DEFAULT_TILE_ROWS,
-                    )?;
-                } else {
-                    fused_bip_to_bsq_swap(
-                        raw_data,
-                        &mut scratch[..output_size],
-                        actual_rows as usize,
-                        actual_cols as usize,
-                        self.nbands as usize,
-                        bpp,
-                        band_arg,
-                        DEFAULT_TILE_ROWS,
-                    )?;
-                }
-
-                let result = scratch[..output_size].to_vec();
-                drop(scratch);
-                Ok((result, [out_bands as u32, actual_rows, actual_cols]))
-            }
-
-            // ── IMODE=S/B: already BSQ → swap into scratch, then band-select ──
-            InterleaveMode::S | InterleaveMode::B => {
-                let raw_data: BlockBytes = match self.imode {
-                    InterleaveMode::S => BlockBytes::Owned(self.read_block_mode_s(
-                        block_row,
-                        block_col,
-                        actual_rows,
-                        actual_cols,
-                    )?),
-                    _ => {
-                        self.read_block_mode_bpr(block_row, block_col, actual_rows, actual_cols)?
-                    }
-                };
-
-                // Swap big-endian → native-endian into scratch
-                let swapped = swap_be_to_ne(raw_data.as_slice(), bpp);
-
-                // Apply band selection if specified
-                let num_bands = bands.map(|b| b.len() as u32).unwrap_or(self.nbands);
-                let final_data = match bands {
-                    Some(band_indices) if !band_indices.is_empty() => {
-                        self.apply_band_selection(&swapped, actual_rows, actual_cols, band_indices)?
-                    }
-                    _ => swapped,
-                };
-
-                Ok((final_data, [num_bands, actual_rows, actual_cols]))
-            }
-
-            // ── IMODE=R: existing path (not on hot path) ──
-            InterleaveMode::R => {
-                let raw_data =
-                    self.read_block_mode_bpr(block_row, block_col, actual_rows, actual_cols)?;
-
-                let bsq_data = to_band_sequential(
-                    raw_data.as_slice(),
-                    self.imode,
-                    actual_rows,
-                    actual_cols,
-                    self.nbands,
-                    bpp,
-                )?;
-
-                let num_bands = bands.map(|b| b.len() as u32).unwrap_or(self.nbands);
-                let selected_data = match bands {
-                    Some(band_indices) if !band_indices.is_empty() => self.apply_band_selection(
-                        &bsq_data,
-                        actual_rows,
-                        actual_cols,
-                        band_indices,
-                    )?,
-                    _ => bsq_data,
-                };
-
-                let final_data = swap_be_to_ne(&selected_data, bpp);
-                Ok((final_data, [num_bands, actual_rows, actual_cols]))
-            }
-        }
+        let raw_data: BlockBytes = match self.imode {
+            InterleaveMode::S => BlockBytes::Owned(self.read_block_mode_s(
+                block_row,
+                block_col,
+                actual_rows,
+                actual_cols,
+            )?),
+            _ => self.read_block_mode_bpr(block_row, block_col, actual_rows, actual_cols)?,
+        };
+        self.decode_raw_block(raw_data.as_slice(), actual_rows, actual_cols, bands)
     }
 
     fn has_block(&self, block_row: u32, block_col: u32) -> bool {
@@ -763,7 +676,7 @@ impl BlockDecoder for UncompressedBlockDecoder {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> Result<DlTensor, CodecError> {
         // Uncompressed images only support resolution level 0
         if resolution_level != 0 {
             return Err(CodecError::InvalidBlockCoordinates(
@@ -804,122 +717,102 @@ impl BlockDecoder for UncompressedBlockDecoder {
             .image_data
             .try_slice(offset_usize..offset_usize + block_size)?;
         let raw_data: &[u8] = raw_buffer.as_bytes();
-        let pixels_per_band = (actual_rows as usize) * (actual_cols as usize);
-
-        match self.imode {
-            // ── IMODE=P: fused BIP→BSQ + endian swap (+ optional band selection) ──
-            InterleaveMode::P => {
-                let out_bands = match bands {
-                    Some(b) if !b.is_empty() => b.len(),
-                    _ => self.nbands as usize,
-                };
-                let output_size = pixels_per_band * out_bands * bpp;
-                let data_size = raw_data.len();
-
-                let mut scratch = self.lock_scratch(output_size)?;
-
-                let band_arg = match bands {
-                    Some(b) if !b.is_empty() => Some(b),
-                    _ => None,
-                };
-
-                if data_size >= PARALLEL_THRESHOLD {
-                    fused_bip_to_bsq_swap_parallel(
-                        raw_data,
-                        &mut scratch[..output_size],
-                        actual_rows as usize,
-                        actual_cols as usize,
-                        self.nbands as usize,
-                        bpp,
-                        band_arg,
-                        DEFAULT_TILE_ROWS,
-                    )?;
-                } else {
-                    fused_bip_to_bsq_swap(
-                        raw_data,
-                        &mut scratch[..output_size],
-                        actual_rows as usize,
-                        actual_cols as usize,
-                        self.nbands as usize,
-                        bpp,
-                        band_arg,
-                        DEFAULT_TILE_ROWS,
-                    )?;
-                }
-
-                let result = scratch[..output_size].to_vec();
-                drop(scratch);
-                Ok((result, [out_bands as u32, actual_rows, actual_cols]))
-            }
-
-            // ── IMODE=S/B: already BSQ → swap, then band-select ──
-            InterleaveMode::S | InterleaveMode::B => {
-                let swapped = swap_be_to_ne(raw_data, bpp);
-
-                let num_bands = bands.map(|b| b.len() as u32).unwrap_or(self.nbands);
-                let final_data = match bands {
-                    Some(band_indices) if !band_indices.is_empty() => {
-                        self.apply_band_selection(&swapped, actual_rows, actual_cols, band_indices)?
-                    }
-                    _ => swapped,
-                };
-
-                Ok((final_data, [num_bands, actual_rows, actual_cols]))
-            }
-
-            // ── IMODE=R: existing path (not on hot path) ──
-            InterleaveMode::R => {
-                let bsq_data = to_band_sequential(
-                    raw_data,
-                    self.imode,
-                    actual_rows,
-                    actual_cols,
-                    self.nbands,
-                    bpp,
-                )?;
-
-                let num_bands = bands.map(|b| b.len() as u32).unwrap_or(self.nbands);
-                let selected_data = match bands {
-                    Some(band_indices) if !band_indices.is_empty() => self.apply_band_selection(
-                        &bsq_data,
-                        actual_rows,
-                        actual_cols,
-                        band_indices,
-                    )?,
-                    _ => bsq_data,
-                };
-
-                let final_data = swap_be_to_ne(&selected_data, bpp);
-                Ok((final_data, [num_bands, actual_rows, actual_cols]))
-            }
-        }
+        self.decode_raw_block(raw_data, actual_rows, actual_cols, bands)
     }
 
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
-        let mut ranges = std::collections::HashMap::new();
-        let block_size = self.block_size_bytes() as u64;
+    fn tile_index(&self) -> Option<TileIndex> {
+        // IMODE=S stores every block of band 0, then every block of band 1, …
+        // (MIL-STD-2500C Table A-3, IMODE), so each band of a block is its own
+        // chunk. B/P/R keep all of a block's bands together.
+        let separated = self.imode == InterleaveMode::S;
+        let mut index = TileIndex::new(separated);
+        let band_size = self.packed_band_size_bytes() as u64;
+        let blocks_per_band = self.nbpr as u64 * self.nbpc as u64;
         for row in 0..self.nbpc {
             for col in 0..self.nbpr {
-                let offset = self.block_offset(row, col);
-                ranges.insert((row, col), vec![(offset, block_size)]);
+                if separated {
+                    let block_index = row as u64 * self.nbpr as u64 + col as u64;
+                    for band in 0..self.nbands {
+                        let offset = (band as u64 * blocks_per_band + block_index) * band_size;
+                        index.insert(row, col, Some(band), &[(offset, band_size)]);
+                    }
+                } else {
+                    let offset = self.block_offset(row, col);
+                    index.insert(row, col, None, &[(offset, self.block_size_bytes() as u64)]);
+                }
             }
         }
-        Some(ranges)
+        index.non_empty()
     }
 
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
-        let mut config = std::collections::HashMap::new();
-        config.insert("nbpp".to_string(), vec![self.nbpp]);
-        config.insert("abpp".to_string(), vec![self.abpp]);
-        config.insert(
-            "pvtype".to_string(),
-            self.pvtype.to_str().trim().as_bytes().to_vec(),
-        );
-        config.insert("imode".to_string(), vec![self.imode.to_char() as u8]);
-        config.insert("nbands".to_string(), self.nbands.to_le_bytes().to_vec());
-        config.insert("pjust".to_string(), vec![self.pjust.to_char() as u8]);
-        Some(config)
+    fn codec_config(&self) -> Option<CodecConfig> {
+        Some(CodecConfig::new(Params::JbpRaw(JbpRawParams {
+            nbpp: self.nbpp,
+            abpp: self.abpp,
+            pvtype: self.pvtype,
+            imode: self.imode,
+            nbands: self.nbands,
+            pjust: self.pjust,
+            block_width: self.nppbh,
+            block_height: self.nppbv,
+            band_separated: self.imode == InterleaveMode::S,
+        })))
     }
+}
+
+/// Decodes one IC=NC chunk (see [`crate::codec::decode_tile`]): a whole block in its
+/// on-disk layout, or one band of a block when `band_separated`. Edge blocks are
+/// stored padded to the nominal size and decode at it.
+pub(crate) fn decode_raw_chunk(p: &JbpRawParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    let ty = p.pvtype.to_pixel_type(p.nbpp);
+    // The decoder sizes pixels as ceil(NBPP / 8) bytes; it must agree with the dtype.
+    let type_ok = (1..=64).contains(&p.nbpp)
+        && (p.nbpp as usize).div_ceil(8) == ty.bytes_per_pixel()
+        && match p.pvtype {
+            PixelValueType::Real => matches!(p.nbpp, 32 | 64),
+            PixelValueType::Complex => p.nbpp == 64,
+            PixelValueType::BiLevel => p.nbpp == 1,
+            PixelValueType::UnsignedInt | PixelValueType::SignedInt => true,
+        };
+    if !type_ok {
+        return Err(CodecError::InvalidInput(format!(
+            "Unsupported nbpp={} for pvtype='{}'",
+            p.nbpp,
+            p.pvtype.to_str().trim()
+        )));
+    }
+    let nbands = if p.band_separated { 1 } else { p.nbands };
+    let expected = (p.block_width as u128 * p.block_height as u128 * p.nbpp as u128).div_ceil(8)
+        * nbands as u128;
+    if nbands == 0 || p.block_width == 0 || p.block_height == 0 || expected != bytes.len() as u128 {
+        return Err(CodecError::InvalidInput(format!(
+            "Data size mismatch: expected {} bytes, got {}",
+            expected,
+            bytes.len()
+        )));
+    }
+    let decoder = UncompressedBlockDecoder {
+        image_data: OwnedBuffer::from_vec(bytes.to_vec()),
+        nrows: p.block_height,
+        ncols: p.block_width,
+        nbpr: 1,
+        nbpc: 1,
+        nppbh: p.block_width,
+        nppbv: p.block_height,
+        nbands,
+        nbpp: p.nbpp,
+        abpp: p.abpp,
+        pvtype: p.pvtype,
+        pjust: p.pjust,
+        // A one-band chunk is one band's block: IMODE B and S lay that out alike.
+        imode: if p.band_separated {
+            InterleaveMode::B
+        } else {
+            p.imode
+        },
+        ic: "NC".to_string(),
+    };
+    decoder.decode_block(0, 0, 0, None)
 }
 
 // Expose internal types for testing
@@ -957,7 +850,6 @@ mod tests {
             pjust: PixelJustification::Right,
             imode,
             ic: "NC".to_string(),
-            scratch: Mutex::new(Vec::new()),
         }
     }
 
@@ -1052,7 +944,10 @@ mod tests {
                 data.clone(),
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             // Shape is [bands, rows, cols] (CHW format)
             assert_eq!(shape, [1, 4, 4]);
             assert_eq!(block_data, data);
@@ -1083,13 +978,19 @@ mod tests {
             let decoder = create_test_decoder(4, 4, 1, 1, 4, 4, 3, 8, InterleaveMode::B, data);
 
             // Select only band 1
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, Some(&[1])).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, Some(&[1]))
+                .unwrap()
+                .into_test_parts();
             // Shape is [bands, rows, cols] (CHW format)
             assert_eq!(shape, [1, 4, 4]);
             assert_eq!(block_data.len(), 16); // 4x4x1 band
 
             // Select bands 0 and 2
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, Some(&[0, 2])).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, Some(&[0, 2]))
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 4, 4]);
             assert_eq!(block_data.len(), 32); // 4x4x2 bands
         }
@@ -1160,23 +1061,35 @@ mod tests {
             );
 
             // Top-left block: full 4x4
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             // Shape is [bands, rows, cols] (CHW format)
             assert_eq!(shape, [1, 4, 4]);
             assert_eq!(block_data.len(), 16);
 
             // Top-right block: 4 rows x 2 cols (edge)
-            let (block_data, shape) = decoder.decode_block(0, 1, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 1, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 4, 2]);
             assert_eq!(block_data.len(), 8);
 
             // Bottom-left block: 2 rows x 4 cols (edge)
-            let (block_data, shape) = decoder.decode_block(1, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(1, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 4]);
             assert_eq!(block_data.len(), 8);
 
             // Bottom-right block: 2 rows x 2 cols (corner)
-            let (block_data, shape) = decoder.decode_block(1, 1, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(1, 1, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 2]);
             assert_eq!(block_data.len(), 4);
         }
@@ -1209,7 +1122,10 @@ mod tests {
                 data,
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 4, 8]);
             assert_eq!(block_data.len(), 32);
 
@@ -1244,7 +1160,10 @@ mod tests {
                 data,
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 2, 4]);
             assert_eq!(block_data.len(), 16);
 
@@ -1275,7 +1194,10 @@ mod tests {
                 data,
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 4]);
             assert_eq!(block_data.len(), 8);
             assert_eq!(&block_data[0..4], &[0, 1, 2, 3]);
@@ -1303,7 +1225,10 @@ mod tests {
                 data,
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 2]);
             assert_eq!(block_data.len(), 4);
             assert_eq!(&block_data[..], &[0x0A, 0x0B, 0x0C, 0x0D]);
@@ -1350,7 +1275,10 @@ mod tests {
                 data,
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 2, 4]);
             assert_eq!(block_data.len(), 16);
             // Band 0: [1,1,0,0, 1,1,0,0]
@@ -1390,7 +1318,10 @@ mod tests {
                 data,
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 2]);
             // Output: 4 pixels * 2 bytes each (native-endian u16)
             assert_eq!(block_data.len(), 8);
@@ -1429,7 +1360,10 @@ mod tests {
                 data,
             );
 
-            let (block_data, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 1, 2]);
             // 2 bands * 2 pixels * 2 bytes = 8 bytes
             assert_eq!(block_data.len(), 8);
@@ -1484,7 +1418,10 @@ mod tests {
             );
 
             // Decode at offset 0
-            let (block_data, shape) = decoder.decode_block_at_offset(0, 0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block_at_offset(0, 0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 4, 4]);
             assert_eq!(block_data, data);
         }
@@ -1497,7 +1434,10 @@ mod tests {
                 create_test_decoder(4, 4, 1, 1, 4, 4, 3, 8, InterleaveMode::B, data.clone());
 
             // Decode at offset 0
-            let (block_data, shape) = decoder.decode_block_at_offset(0, 0, 0, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block_at_offset(0, 0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [3, 4, 4]);
             assert_eq!(block_data.len(), 48); // 4x4x3 bands
         }
@@ -1511,7 +1451,8 @@ mod tests {
             // Select only band 1
             let (block_data, shape) = decoder
                 .decode_block_at_offset(0, 0, 0, 0, Some(&[1]))
-                .unwrap();
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 4, 4]);
             assert_eq!(block_data.len(), 16);
         }
@@ -1560,7 +1501,10 @@ mod tests {
             );
 
             // Decode second block at offset 16
-            let (block_data, shape) = decoder.decode_block_at_offset(16, 0, 1, 0, None).unwrap();
+            let (block_data, shape) = decoder
+                .decode_block_at_offset(16, 0, 1, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 4, 4]);
             assert_eq!(block_data.len(), 16);
             // All pixels should be 1
@@ -1570,7 +1514,7 @@ mod tests {
 
     mod remote_tests {
         use super::*;
-        use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+        use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
         use std::sync::Arc;
 
         /// `(offset, len)` fetch log produced by the fake reader.
@@ -1594,7 +1538,7 @@ mod tests {
             let reader = FakeReader::new(data);
             let log = reader.log_handle();
             let fetcher =
-                StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+                RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
             let decoder = UncompressedBlockDecoder {
                 image_data: OwnedBuffer::from_remote(fetcher),
                 nrows,
@@ -1610,7 +1554,6 @@ mod tests {
                 pjust: PixelJustification::Right,
                 imode,
                 ic: "NC".to_string(),
-                scratch: Mutex::new(Vec::new()),
             };
             (decoder, log)
         }
@@ -1631,8 +1574,14 @@ mod tests {
 
             for row in 0..2 {
                 for col in 0..2 {
-                    let (r_data, r_shape) = resident.decode_block(row, col, 0, None).unwrap();
-                    let (m_data, m_shape) = remote.decode_block(row, col, 0, None).unwrap();
+                    let (r_data, r_shape) = resident
+                        .decode_block(row, col, 0, None)
+                        .unwrap()
+                        .into_test_parts();
+                    let (m_data, m_shape) = remote
+                        .decode_block(row, col, 0, None)
+                        .unwrap()
+                        .into_test_parts();
                     assert_eq!(r_shape, m_shape);
                     assert_eq!(r_data, m_data, "block ({row},{col}) differs");
                 }
@@ -1673,8 +1622,14 @@ mod tests {
                 create_remote_decoder(nrows, ncols, 2, 2, 4, 4, 3, 8, InterleaveMode::P, data);
 
             for (row, col) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)] {
-                let (r, rs) = resident.decode_block(row, col, 0, Some(&[0, 2])).unwrap();
-                let (m, ms) = remote.decode_block(row, col, 0, Some(&[0, 2])).unwrap();
+                let (r, rs) = resident
+                    .decode_block(row, col, 0, Some(&[0, 2]))
+                    .unwrap()
+                    .into_test_parts();
+                let (m, ms) = remote
+                    .decode_block(row, col, 0, Some(&[0, 2]))
+                    .unwrap()
+                    .into_test_parts();
                 assert_eq!(rs, ms);
                 assert_eq!(r, m, "edge block ({row},{col}) differs");
             }
@@ -1690,8 +1645,14 @@ mod tests {
             let (remote, _log) =
                 create_remote_decoder(4, 8, 2, 1, 4, 4, 1, 8, InterleaveMode::B, data);
 
-            let (r, rs) = resident.decode_block_at_offset(16, 0, 1, 0, None).unwrap();
-            let (m, ms) = remote.decode_block_at_offset(16, 0, 1, 0, None).unwrap();
+            let (r, rs) = resident
+                .decode_block_at_offset(16, 0, 1, 0, None)
+                .unwrap()
+                .into_test_parts();
+            let (m, ms) = remote
+                .decode_block_at_offset(16, 0, 1, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(rs, ms);
             assert_eq!(r, m);
             assert!(m.iter().all(|&b| b == 1));
@@ -1988,7 +1949,6 @@ mod property_tests {
             pjust: PixelJustification::Right,
             imode,
             ic: "NC".to_string(),
-            scratch: Mutex::new(Vec::new()),
         };
 
         (decoder, expected)
@@ -2025,7 +1985,7 @@ mod property_tests {
             let result = decoder.decode_block(block_row, block_col, 0, None);
             prop_assert!(result.is_ok(), "decode_block should succeed for valid coordinates");
 
-            let (block_data, shape) = result.unwrap();
+            let (block_data, shape) = result.unwrap().into_test_parts();
             let bpp = (nbpp as usize).div_ceil(8);
 
             // Verify shape is correct - shape is [bands, rows, cols] (CHW format)
@@ -2127,7 +2087,7 @@ mod property_tests {
                     let result = decoder.decode_block(block_row, block_col, 0, None);
                     prop_assert!(result.is_ok(), "decode_block should succeed");
 
-                    let (block_data, shape) = result.unwrap();
+                    let (block_data, shape) = result.unwrap().into_test_parts();
 
                     // Verify shape - shape is [bands, rows, cols] (CHW format)
                     prop_assert_eq!(shape[0], nbands, "Band count should match");

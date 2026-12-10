@@ -13,6 +13,7 @@ use crate::error::CodecError;
 use crate::jpeg::ffi::TjDecompressor;
 use crate::jpeg::metadata::JPEGMetadataProvider;
 use crate::owned_buffer::OwnedBuffer;
+use crate::tensor::{resolve_bands, DlTensor};
 use crate::traits::asset::AssetMetadata;
 use crate::traits::image::ImageAssetProvider;
 use crate::traits::metadata::MetadataProvider;
@@ -34,7 +35,7 @@ pub struct JPEGImageAssetProvider {
     /// Raw JPEG file bytes, retained for on-demand decode
     source_data: OwnedBuffer,
     /// STAC-aligned roles (e.g., "data")
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Per-image metadata
     metadata: Arc<JPEGMetadataProvider>,
 }
@@ -47,7 +48,7 @@ impl JPEGImageAssetProvider {
         height: u32,
         num_bands: u32,
         source_data: OwnedBuffer,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         metadata: Arc<JPEGMetadataProvider>,
     ) -> Self {
         Self {
@@ -66,26 +67,31 @@ impl JPEGImageAssetProvider {
     /// For grayscale (1 band), this is a no-op identity copy.
     /// For RGB (3 bands), rearranges from [R0,G0,B0,R1,G1,B1,...] to
     /// [R0,R1,...,G0,G1,...,B0,B1,...].
-    fn interleaved_to_bsq(
+    fn interleaved_to_bsq_into(
         interleaved: &[u8],
-        width: usize,
-        height: usize,
+        dst: &mut [u8],
         num_bands: usize,
-    ) -> Vec<u8> {
-        if num_bands == 1 {
-            return interleaved.to_vec();
+        bands: &[u32],
+    ) -> Result<(), CodecError> {
+        let num_pixels = interleaved.len() / num_bands;
+        if num_pixels * bands.len() != dst.len() {
+            return Err(CodecError::Decode(format!(
+                "JPEG decoded {} bytes; expected {} pixels x {} bands",
+                interleaved.len(),
+                dst.len() / bands.len(),
+                num_bands
+            )));
         }
-
-        let num_pixels = width * height;
-        let mut bsq = vec![0u8; num_pixels * num_bands];
-
-        for pixel in 0..num_pixels {
-            for band in 0..num_bands {
-                bsq[band * num_pixels + pixel] = interleaved[pixel * num_bands + band];
+        if num_bands == 1 {
+            dst.copy_from_slice(interleaved);
+            return Ok(());
+        }
+        for (out, &band) in dst.chunks_exact_mut(num_pixels).zip(bands) {
+            for (pixel, v) in out.iter_mut().enumerate() {
+                *v = interleaved[pixel * num_bands + band as usize];
             }
         }
-
-        bsq
+        Ok(())
     }
 }
 
@@ -110,14 +116,15 @@ impl AssetMetadata for JPEGImageAssetProvider {
         "image/jpeg"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         Err(CodecError::Unsupported(
             "raw_asset() not supported for JPEG; use get_block()".to_string(),
-        ))
+        )
+        .into())
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -135,7 +142,7 @@ impl ImageAssetProvider for JPEGImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         Ok(resolution_level == 0 && block_row == 0 && block_col == 0)
     }
 
@@ -145,10 +152,10 @@ impl ImageAssetProvider for JPEGImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         // Validate resolution level (only level 0 supported)
         if resolution_level != 0 {
-            return Err(CodecError::InvalidResolutionLevel(resolution_level));
+            return Err(CodecError::InvalidResolutionLevel(resolution_level).into());
         }
 
         // Validate block coordinates (only 0,0 valid for 1×1 grid)
@@ -157,7 +164,8 @@ impl ImageAssetProvider for JPEGImageAssetProvider {
                 block_row,
                 block_col,
                 resolution_level,
-            ));
+            )
+            .into());
         }
 
         // Decompress the JPEG data via libjpeg-turbo. JPEG is a single frame, so
@@ -169,41 +177,19 @@ impl ImageAssetProvider for JPEGImageAssetProvider {
         let interleaved =
             decompressor.decompress(codestream.as_bytes(), self.num_bands as usize)?;
 
-        // Convert pixel-interleaved to BSQ
-        let bsq = Self::interleaved_to_bsq(
+        // Convert pixel-interleaved to BSQ, selecting bands, straight into the tensor.
+        let requested_bands = resolve_bands(bands, self.num_bands)?;
+        let mut tensor = DlTensor::for_block(
+            [requested_bands.len() as u32, self.height, self.width],
+            PixelType::UInt8,
+        )?;
+        Self::interleaved_to_bsq_into(
             &interleaved,
-            self.width as usize,
-            self.height as usize,
+            tensor.as_mut_bytes()?,
             self.num_bands as usize,
-        );
-
-        // Handle band subsetting
-        let requested_bands = match bands {
-            Some(b) => b.to_vec(),
-            None => (0..self.num_bands).collect(),
-        };
-        let num_out_bands = requested_bands.len() as u32;
-
-        // If all bands requested in order, return the full buffer
-        if requested_bands.len() == self.num_bands as usize
-            && requested_bands
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| b == i as u32)
-        {
-            return Ok((bsq, [num_out_bands, self.height, self.width]));
-        }
-
-        // Band subsetting: extract only requested bands
-        let band_size = (self.width * self.height) as usize;
-        let mut output = Vec::with_capacity(requested_bands.len() * band_size);
-        for &band in &requested_bands {
-            let start = band as usize * band_size;
-            let end = start + band_size;
-            output.extend_from_slice(&bsq[start..end]);
-        }
-
-        Ok((output, [num_out_bands, self.height, self.width]))
+            &requested_bands,
+        )?;
+        Ok(tensor)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -255,7 +241,7 @@ impl ImageAssetProvider for JPEGImageAssetProvider {
 mod tests {
     use super::*;
     use crate::jpeg::ffi::compress_8bit;
-    use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+    use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
     fn make_jpeg(width: usize, height: usize, num_bands: usize) -> Vec<u8> {
         let mut src = vec![0u8; width * height * num_bands];
@@ -268,7 +254,7 @@ mod tests {
     fn remote_buffer(data: &[u8]) -> OwnedBuffer {
         let reader = FakeReader::new(data.to_vec());
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         OwnedBuffer::from_remote(fetcher)
     }
 
@@ -285,7 +271,7 @@ mod tests {
             height,
             num_bands,
             source,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata,
         )
     }
@@ -299,10 +285,10 @@ mod tests {
         let jpeg = make_jpeg(16, 16, 1);
 
         let resident = provider(OwnedBuffer::from_vec(jpeg.clone()), 16, 16, 1);
-        let (r_data, r_shape) = resident.get_block(0, 0, 0, None).unwrap();
+        let (r_data, r_shape) = resident.get_block(0, 0, 0, None).unwrap().into_test_parts();
 
         let remote = provider(remote_buffer(&jpeg), 16, 16, 1);
-        let (m_data, m_shape) = remote.get_block(0, 0, 0, None).unwrap();
+        let (m_data, m_shape) = remote.get_block(0, 0, 0, None).unwrap().into_test_parts();
 
         assert_eq!(r_shape, m_shape);
         assert_eq!(r_data, m_data);
@@ -313,7 +299,7 @@ mod tests {
     fn test_jpeg_get_block_remote_rgb() {
         let jpeg = make_jpeg(16, 16, 3);
         let remote = provider(remote_buffer(&jpeg), 16, 16, 3);
-        let (data, shape) = remote.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = remote.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 16, 16]);
         assert_eq!(data.len(), 3 * 16 * 16);
     }

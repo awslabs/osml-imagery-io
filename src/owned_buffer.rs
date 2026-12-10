@@ -2,15 +2,20 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use memmap2::Mmap;
 
 use crate::error::CodecError;
-use crate::remote::StreamFetcher;
+use crate::remote::RangeFetcher;
 
 #[derive(Clone)]
 enum BackingStore {
     Mapped(Arc<Mmap>),
     Heap(Arc<Vec<u8>>),
+    /// Reference-counted shared bytes: in-memory sources handed over as
+    /// [`Bytes`], and the resident slices a `Remote` backing serves (a zero-copy
+    /// view of the `Bytes` the transport returned).
+    Shared(Bytes),
     /// A remote byte source: bytes are fetched (and cached) on demand by
     /// `try_slice`, never held whole-file resident. See
     /// [`crate::remote`] and the remote range-read design.
@@ -19,16 +24,27 @@ enum BackingStore {
 
 /// The shared state behind a `Remote` [`OwnedBuffer`].
 ///
-/// Holds the [`StreamFetcher`] **lock-free**: the fetcher's `&self` methods are
+/// Holds the [`RangeFetcher`] **lock-free**: the fetcher's `&self` methods are
 /// internally synchronized (a lock-free `&self` reader plus a short-held cache
-/// mutex, released across the network fetch — see [`StreamFetcher`]), so N
+/// mutex, released across the network fetch — see [`RangeFetcher`]), so N
 /// threads can fetch through one backing concurrently. This is what lets
 /// overlapping `get_block` callers across blocks issue their `cat_ranges` in
-/// parallel. `try_slice` pulls the requested range and returns a `Heap`-backed
-/// sub-buffer. The total source size lives on the buffer's `range` (set at
-/// construction from the fetcher), so it is not duplicated here.
+/// parallel. `try_slice` pulls the requested range and returns a `Shared`-backed
+/// sub-buffer over the fetched `Bytes`. The total source size lives on the
+/// buffer's `range` (set at construction from the fetcher), so it is not
+/// duplicated here.
 struct RemoteBacking {
-    fetcher: StreamFetcher,
+    fetcher: RangeFetcher,
+}
+
+/// An `Arc`-held store presented as `AsRef<[u8]>`, so [`Bytes::from_owner`]
+/// can share it without copying.
+struct SharedStore<T>(Arc<T>);
+
+impl<T: AsRef<[u8]>> AsRef<[u8]> for SharedStore<T> {
+    fn as_ref(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
 }
 
 /// A reference-counted, zero-copy-sliceable view into a byte buffer.
@@ -61,16 +77,25 @@ impl OwnedBuffer {
         }
     }
 
+    /// Wrap shared bytes without copying.
+    pub fn from_bytes(data: Bytes) -> Self {
+        let len = data.len();
+        Self {
+            store: BackingStore::Shared(data),
+            range: 0..len,
+        }
+    }
+
     /// Wrap a remote byte source.
     ///
     /// The returned buffer logically spans the whole source (`len()` reports the
     /// source's total size) but holds **no bytes resident**. Bytes are obtained
     /// by [`try_slice`](Self::try_slice) / [`slice`](Self::slice), which fetch
-    /// (and cache) the requested range and return a `Heap`-backed sub-buffer with
+    /// (and cache) the requested range and return a `Shared`-backed sub-buffer with
     /// a stable contiguous pointer. A bare full-buffer
     /// [`as_bytes`](Self::as_bytes) on a remote buffer is a hard error (it would
     /// force a whole-file download) — see the slice-before-view rule.
-    pub fn from_remote(fetcher: StreamFetcher) -> Self {
+    pub fn from_remote(fetcher: RangeFetcher) -> Self {
         let total_size = fetcher.total_size() as usize;
         Self {
             store: BackingStore::Remote(Arc::new(RemoteBacking { fetcher })),
@@ -84,7 +109,7 @@ impl OwnedBuffer {
     /// range. For a **`Remote`** backing a bare full-buffer view panics: remote
     /// bytes must be obtained through [`try_slice`](Self::try_slice) /
     /// [`slice`](Self::slice) (bounded range) or [`materialize`](Self::materialize)
-    /// (whole range, fallibly) first, all of which return a resident `Heap`-backed
+    /// (whole range, fallibly) first, all of which return a resident `Shared`-backed
     /// buffer whose `as_bytes()` works normally.
     ///
     /// This panic is a **backstop guard**, not a normal control-flow path: no
@@ -136,9 +161,9 @@ impl OwnedBuffer {
     ///
     /// **This is the fetch point for a `Remote` backing:** it fetches (and
     /// caches) `range` from the underlying source and returns a resident
-    /// `Heap`-backed sub-buffer whose `as_bytes()`/`as_ptr()` yield a stable
+    /// `Shared`-backed sub-buffer whose `as_bytes()`/`as_ptr()` yield a stable
     /// contiguous pointer. For `Mapped`/`Heap` it stays zero-copy. A network
-    /// error surfaces as `Err(CodecError::Remote(..))`.
+    /// error surfaces as `Err(CodecError::Transport(..))`.
     pub fn try_slice(&self, range: Range<usize>) -> Result<Self, CodecError> {
         if range.start > range.end {
             return Err(CodecError::Decode(
@@ -174,24 +199,23 @@ impl OwnedBuffer {
         let abs_start = (self.range.start + range.start) as u64;
         let len = range.end - range.start;
         // The fetcher is lock-free (&self, internally synchronized), so concurrent
-        // slices across threads overlap rather than serialize.
+        // slices across threads overlap rather than serialize. The fetched
+        // `Bytes` are wrapped as-is: no copy of the transport's response.
         let bytes = backing.fetcher.read_range(abs_start, len).map_err(|e| {
-            CodecError::Remote(format!(
-                "failed to fetch range [{}, {}): {}",
-                abs_start,
-                abs_start + len as u64,
-                e
-            ))
+            fetch_error(
+                e,
+                &format!("range [{}, {})", abs_start, abs_start + len as u64),
+            )
         })?;
-        Ok(Self::from_vec(bytes))
+        Ok(Self::from_bytes(bytes))
     }
 
     /// Obtain the whole logical range as a resident buffer.
     ///
     /// Zero-copy for `Mapped`/`Heap` (returns a clone sharing the same backing).
     /// For a `Remote` backing this is a single bounded fetch of the entire logical
-    /// range, returning a `Heap`-backed buffer whose `as_bytes()` then works
-    /// normally. A network error surfaces as `Err(CodecError::Remote(..))`.
+    /// range, returning a `Shared`-backed buffer whose `as_bytes()` then works
+    /// normally. A network error surfaces as `Err(CodecError::Transport(..))`.
     ///
     /// This is the seam for **monolithic / non-blocking** formats (PNG, standalone
     /// JPEG, DTED's full-grid decode) that legitimately need every byte: they call
@@ -208,7 +232,7 @@ impl OwnedBuffer {
     /// Narrow this buffer to `range` **without fetching**, for every backing.
     ///
     /// Unlike [`slice`](Self::slice)/[`try_slice`](Self::try_slice) — which for a
-    /// `Remote` backing fetch the range and return a resident `Heap` sub-buffer —
+    /// `Remote` backing fetch the range and return a resident `Shared` sub-buffer —
     /// this only adjusts the logical range. A `Remote` buffer stays `Remote`
     /// (bytes are still fetched on demand by a later `try_slice`/callback), a
     /// `Mapped`/`Heap` buffer stays zero-copy. This is how a reader isolates a
@@ -234,13 +258,31 @@ impl OwnedBuffer {
         }
     }
 
+    /// This buffer's bytes as [`Bytes`], sharing the backing store.
+    ///
+    /// Zero-copy for every backing: a `Mapped` or `Heap` store becomes the
+    /// owner of the returned `Bytes`, a `Shared` store is sliced, and a
+    /// `Remote` store is fetched (and cached) once, then sliced.
+    pub(crate) fn to_bytes(&self) -> Result<Bytes, CodecError> {
+        match &self.store {
+            BackingStore::Mapped(m) => {
+                Ok(Bytes::from_owner(SharedStore(Arc::clone(m))).slice(self.range.clone()))
+            }
+            BackingStore::Heap(v) => {
+                Ok(Bytes::from_owner(SharedStore(Arc::clone(v))).slice(self.range.clone()))
+            }
+            BackingStore::Shared(b) => Ok(b.slice(self.range.clone())),
+            BackingStore::Remote(_) => self.materialize()?.to_bytes(),
+        }
+    }
+
     /// Read `[offset, offset + len)` (relative to this buffer) into owned bytes.
     ///
     /// Works for every backing: a copy out of the resident bytes for
     /// `Mapped`/`Heap`, a fetch-and-cache for `Remote`. This is the single seam
     /// the C-library I/O callbacks (libtiff, OpenJPEG) and the pure-Rust
     /// header/IFD parsers use so they never depend on the whole file being
-    /// resident. A remote fetch failure surfaces as `Err(CodecError::Remote(..))`.
+    /// resident. A remote fetch failure surfaces as `Err(CodecError::Transport(..))`.
     pub(crate) fn read_range(&self, offset: usize, len: usize) -> Result<Vec<u8>, CodecError> {
         Ok(self.try_slice(offset..offset + len)?.as_bytes().to_vec())
     }
@@ -251,7 +293,7 @@ impl OwnedBuffer {
     /// This is the batch counterpart to [`read_range`](Self::read_range) and the
     /// buffer-level seam for the concurrent fetch path. For a `Remote` backing it
     /// funnels all ranges through the fetcher's
-    /// [`read_ranges`](StreamFetcher::read_ranges) as a **single batched call**
+    /// [`read_ranges`](RangeFetcher::read_ranges) as a **single batched call**
     /// (which the fsspec-backed reader fans out as one `cat_ranges`), so a
     /// decoder's scattered tile-parts fetch concurrently rather than one at a
     /// time. Each range is offset-adjusted by this buffer's own `range.start`
@@ -287,10 +329,11 @@ impl OwnedBuffer {
                 }
                 // Lock-free fetcher: one batched read_ranges → one cat_ranges,
                 // concurrent with any other thread's fetch on this backing.
-                backing
+                let fetched = backing
                     .fetcher
                     .read_ranges(&abs_ranges)
-                    .map_err(|e| CodecError::Remote(format!("failed to fetch ranges: {}", e)))
+                    .map_err(|e| fetch_error(e, "ranges"))?;
+                Ok(fetched.into_iter().map(|b| b.to_vec()).collect())
             }
             // Resident backing: N cheap copies of the mapped/heap slices.
             _ => ranges
@@ -317,6 +360,7 @@ impl OwnedBuffer {
         match &self.store {
             BackingStore::Mapped(m) => m.as_ref(),
             BackingStore::Heap(h) => h.as_slice(),
+            BackingStore::Shared(b) => b.as_ref(),
             // Unreachable: `as_bytes` guards against Remote before calling this,
             // and no other caller reaches a Remote backing.
             BackingStore::Remote(_) => unreachable!(
@@ -324,6 +368,32 @@ impl OwnedBuffer {
             ),
         }
     }
+}
+
+/// Attach fetch context to a remote fetch failure.
+///
+/// A transport failure (the caller's [`RangeReader`](crate::RangeReader) or the
+/// Python stream failed) passes through unchanged, so the transport's own error
+/// stays one [`source`](std::error::Error::source) hop away. Any other failure
+/// (an out-of-bounds or short read detected by the fetcher) becomes a
+/// `Transport` error naming what was being fetched, with the original error as
+/// its source.
+fn fetch_error(e: CodecError, what: &str) -> CodecError {
+    if matches!(e, CodecError::Transport(_)) {
+        return e;
+    }
+    CodecError::Transport(Box::new(FetchError {
+        what: what.to_string(),
+        source: e,
+    }))
+}
+
+/// A remote fetch failure with the range that was being fetched.
+#[derive(Debug, thiserror::Error)]
+#[error("failed to fetch {what}: {source}")]
+struct FetchError {
+    what: String,
+    source: CodecError,
 }
 
 impl OwnedBuffer {
@@ -580,7 +650,7 @@ mod tests {
     // Remote backing tests
     // =========================================================================
 
-    use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+    use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
     use std::sync::Mutex as StdMutex;
 
     /// Shared `(offset, len)` fetch log produced by the fake reader.
@@ -592,7 +662,7 @@ mod tests {
         let reader = FakeReader::new(data.to_vec());
         let log = reader.log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         (OwnedBuffer::from_remote(fetcher), log)
     }
 
@@ -617,12 +687,12 @@ mod tests {
     }
 
     #[test]
-    fn test_remote_sub_buffer_is_heap_backed_with_stable_pointer() {
+    fn test_remote_sub_buffer_is_resident_with_stable_pointer() {
         let data: Vec<u8> = (0..=255).collect();
         let (buf, _log) = make_remote_buffer(&data);
         let chunk = buf.try_slice(10..40).unwrap();
-        // A Heap-backed sub-buffer: as_bytes() works and the pointer is stable
-        // across clones (zero-copy clone of the fetched Vec).
+        // A resident sub-buffer: as_bytes() works and the pointer is stable
+        // across clones (zero-copy clone of the fetched Bytes).
         let p1 = chunk.as_bytes().as_ptr();
         let p2 = chunk.clone();
         assert_eq!(p1, p2.as_bytes().as_ptr());
@@ -658,24 +728,98 @@ mod tests {
     }
 
     #[test]
-    fn test_remote_fetch_error_is_remote_variant() {
-        // A reader whose reads always fail, wrapped so the fetch surfaces
-        // CodecError::Remote from try_slice.
+    fn test_remote_fetch_error_is_transport_variant() {
+        // A reader whose reads always fail with a non-transport error: the
+        // fetch surfaces as CodecError::Transport from try_slice, naming the
+        // range, with the reader's error as its source.
         struct FailReader;
         impl crate::remote::RangeReader for FailReader {
-            fn read_at(&self, _o: u64, _l: usize) -> Result<Vec<u8>, CodecError> {
-                Err(CodecError::Io(std::io::Error::other("boom")))
-            }
-            fn total_size(&self) -> u64 {
+            fn len(&self) -> u64 {
                 1000
+            }
+            fn get_bytes(&self, _r: Range<u64>) -> Result<Bytes, crate::Error> {
+                Err(std::io::Error::other("boom").into())
             }
         }
         let fetcher =
-            StreamFetcher::with_policy(Box::new(FailReader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(FailReader), Box::new(HeaderAwarePolicy::new(0)));
         let buf = OwnedBuffer::from_remote(fetcher);
         let err = buf.try_slice(0..10).unwrap_err();
-        assert!(matches!(err, CodecError::Remote(_)));
-        assert!(err.to_string().contains("boom"));
+        assert!(matches!(err, CodecError::Transport(_)));
+        assert!(err.to_string().contains("[0, 10)"), "{err}");
+        assert!(err.to_string().contains("boom"), "{err}");
+        let fetch = std::error::Error::source(&err).unwrap();
+        let inner = fetch
+            .source()
+            .unwrap()
+            .downcast_ref::<CodecError>()
+            .unwrap();
+        assert!(matches!(inner, CodecError::Io(_)));
+    }
+
+    #[test]
+    fn test_remote_transport_error_passes_through_unwrapped() {
+        // The consumer's own transport error stays one source() hop away.
+        #[derive(Debug)]
+        struct Http(u16);
+        impl std::fmt::Display for Http {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "HTTP {}", self.0)
+            }
+        }
+        impl std::error::Error for Http {}
+        struct FailReader;
+        impl crate::remote::RangeReader for FailReader {
+            fn len(&self) -> u64 {
+                1000
+            }
+            fn get_bytes(&self, _r: Range<u64>) -> Result<Bytes, crate::Error> {
+                Err(crate::Error::transport(Http(503)))
+            }
+        }
+        let buf = OwnedBuffer::from_remote(RangeFetcher::with_policy(
+            Box::new(FailReader),
+            Box::new(HeaderAwarePolicy::new(0)),
+        ));
+        let err = crate::Error::from(buf.try_slice(0..10).unwrap_err());
+        assert_eq!(err.kind(), crate::ErrorKind::Transport);
+        let src = std::error::Error::source(&err).unwrap();
+        assert_eq!(src.downcast_ref::<Http>().unwrap().0, 503);
+    }
+
+    #[test]
+    fn test_remote_slice_is_pointer_identical_to_reader_response() {
+        // Object-store-shaped reader: responses are slices of the reader's own
+        // Bytes. They reach the caller through the cache and OwnedBuffer by
+        // reference, never copied.
+        let data = Bytes::from((0..4096).map(|i| (i % 256) as u8).collect::<Vec<_>>());
+        let base = data.as_ptr();
+        let buf = OwnedBuffer::from_remote(RangeFetcher::with_policy(
+            Box::new(FakeReader::new(data)),
+            Box::new(HeaderAwarePolicy::new(1024)),
+        ));
+        // Miss: fetches the [0, 1024) header span; served as a slice of it.
+        let a = buf.try_slice(100..200).unwrap();
+        assert_eq!(a.as_bytes().as_ptr(), base.wrapping_add(100));
+        // Hit inside the cached span.
+        let b = buf.try_slice(500..900).unwrap();
+        assert_eq!(b.as_bytes().as_ptr(), base.wrapping_add(500));
+        // Miss outside the header: fetched exactly, still passed through.
+        let c = buf.try_slice(3000..3100).unwrap();
+        assert_eq!(c.as_bytes().as_ptr(), base.wrapping_add(3000));
+        // A sub-slice of a fetched slice stays on the same allocation.
+        assert_eq!(c.slice(10..20).as_bytes().as_ptr(), base.wrapping_add(3010));
+    }
+
+    #[test]
+    fn test_from_bytes_is_zero_copy() {
+        let data = Bytes::from(vec![7u8; 64]);
+        let base = data.as_ptr();
+        let buf = OwnedBuffer::from_bytes(data);
+        assert_eq!(buf.len(), 64);
+        assert_eq!(buf.as_bytes().as_ptr(), base);
+        assert_eq!(buf.slice(8..16).as_bytes().as_ptr(), base.wrapping_add(8));
+        assert_eq!(buf, OwnedBuffer::from_vec(vec![7u8; 64]));
     }
 
     #[test]
@@ -766,7 +910,7 @@ mod tests {
         let reader = FakeReader::new(data);
         let many_log = reader.many_log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         let buf = OwnedBuffer::from_remote(fetcher);
         let ranges = [
             (13usize, 40usize),
@@ -857,7 +1001,7 @@ mod tests {
         let log = reader.log_handle();
         let many_log = reader.many_log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         // Clone is O(1) and shares the same Arc<RemoteBacking>, so every thread
         // fetches through the one backing concurrently.
         let buf = OwnedBuffer::from_remote(fetcher);
@@ -976,5 +1120,26 @@ mod tests {
                 prop_assert!(result.is_err());
             }
         }
+    }
+
+    #[test]
+    fn to_bytes_is_zero_copy_for_resident_backings() {
+        let heap = OwnedBuffer::from_vec((0u8..32).collect()).slice(4..12);
+        let b = heap.to_bytes().unwrap();
+        assert_eq!(&b[..], heap.as_bytes());
+        assert_eq!(b.as_ptr(), heap.as_bytes().as_ptr());
+
+        let shared = OwnedBuffer::from_bytes(Bytes::from_static(b"abcdefgh")).slice(2..5);
+        let b = shared.to_bytes().unwrap();
+        assert_eq!(&b[..], b"cde");
+        assert_eq!(b.as_ptr(), shared.as_bytes().as_ptr());
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"0123456789").unwrap();
+        let mmap = unsafe { Mmap::map(file.as_file()).unwrap() };
+        let mapped = OwnedBuffer::from_mmap(mmap).slice(3..7);
+        let b = mapped.to_bytes().unwrap();
+        assert_eq!(&b[..], b"3456");
+        assert_eq!(b.as_ptr(), mapped.as_bytes().as_ptr());
     }
 }

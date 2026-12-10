@@ -222,104 +222,6 @@ def _resolve_asset_key(dataset, asset: str | None) -> str:
     raise ValueError("No image assets found in dataset")
 
 
-def _assemble_blocks(
-    image_asset,
-    window: tuple[int, int, int, int],
-    bands: list[int] | None,
-    resolution_level: int,
-    fill_value: int | float,
-) -> NDArray:
-    """Read overlapping blocks and assemble into a CHW ndarray.
-
-    Parameters
-    ----------
-    image_asset : ImageAssetProvider
-        The image asset to read blocks from.
-    window : tuple[int, int, int, int]
-        The pixel region to read as ``(x, y, width, height)`` where
-        *x* and *y* are column and row offsets of the top-left corner.
-    bands : list[int] or None
-        Zero-based band indices to decode, or ``None`` for all bands.
-    resolution_level : int
-        Resolution level for block decoding (0 = full resolution).
-    fill_value : int or float
-        Value used to fill regions where ``has_block()`` returns False.
-
-    Returns
-    -------
-    numpy.ndarray
-        Assembled pixel data in CHW layout ``(num_bands, height, width)``.
-    """
-    x, y, w, h = window
-
-    # Image and block dimensions
-    block_width = image_asset.num_pixels_per_block_horizontal
-    block_height = image_asset.num_pixels_per_block_vertical
-    img_width = image_asset.num_columns
-    img_height = image_asset.num_rows
-
-    # Handle non-blocked images (block size 0 means single block = full image)
-    if block_width == 0:
-        block_width = img_width
-    if block_height == 0:
-        block_height = img_height
-
-    # Determine number of output bands
-    num_bands = len(bands) if bands is not None else image_asset.num_bands
-
-    # Determine output dtype from the image's pixel type
-    dtype = np.dtype(image_asset.pixel_value_type.to_numpy_dtype())
-
-    # Allocate output array, filled with fill_value
-    output = np.full((num_bands, h, w), fill_value, dtype=dtype)
-
-    # Compute which blocks overlap the requested window
-    block_col_start = x // block_width
-    block_col_end = (x + w - 1) // block_width + 1
-    block_row_start = y // block_height
-    block_row_end = (y + h - 1) // block_height + 1
-
-    # Clamp to the actual block grid
-    grid_rows, grid_cols = image_asset.block_grid_size
-    block_col_end = min(block_col_end, grid_cols)
-    block_row_end = min(block_row_end, grid_rows)
-
-    for block_row in range(block_row_start, block_row_end):
-        for block_col in range(block_col_start, block_col_end):
-            # Skip masked (sparse) blocks — fill_value already in output
-            if not image_asset.has_block(block_row, block_col, resolution_level):
-                continue
-
-            # Read the block
-            block = image_asset.get_block(
-                block_row, block_col, resolution_level, bands=bands
-            )
-
-            # Block's pixel coordinates in image space
-            block_x_start = block_col * block_width
-            block_y_start = block_row * block_height
-
-            # Source region within the block (handles edge blocks that may
-            # be smaller than the standard block size)
-            src_x_start = max(0, x - block_x_start)
-            src_y_start = max(0, y - block_y_start)
-            src_x_end = min(block.shape[2], x + w - block_x_start)
-            src_y_end = min(block.shape[1], y + h - block_y_start)
-
-            # Destination region within the output array
-            dst_x_start = max(0, block_x_start - x)
-            dst_y_start = max(0, block_y_start - y)
-            dst_x_end = dst_x_start + (src_x_end - src_x_start)
-            dst_y_end = dst_y_start + (src_y_end - src_y_start)
-
-            # Copy the overlapping region
-            output[:, dst_y_start:dst_y_end, dst_x_start:dst_x_end] = (
-                block[:, src_y_start:src_y_end, src_x_start:src_x_end]
-            )
-
-    return output
-
-
 # ---------------------------------------------------------------------------
 # Public API — imread
 # ---------------------------------------------------------------------------
@@ -417,7 +319,7 @@ def imread(
 
         if window is None:
             # Full-image read
-            read_window = (0, 0, img_width, img_height)
+            region = (0, 0, img_width, img_height)
         else:
             # Windowed read — clamp to image bounds
             wx, wy, ww, wh = window
@@ -435,27 +337,26 @@ def imread(
                     "to image bounds"
                 )
 
-            read_window = (x0, y0, clamped_w, clamped_h)
+            region = (x0, y0, clamped_w, clamped_h)
 
         # When both window and resolution_level > 0 are specified, scale
         # window coordinates to match the reduced resolution. Each level
         # halves dimensions, so we divide by 2^resolution_level.
         if resolution_level > 0:
             scale = 1 << resolution_level  # 2^resolution_level
-            rx, ry, rw, rh = read_window
-            read_window = (
+            rx, ry, rw, rh = region
+            region = (
                 rx // scale,
                 ry // scale,
                 max(1, rw // scale),
                 max(1, rh // scale),
             )
 
-        return _assemble_blocks(
-            image_asset,
-            read_window,
-            bands,
-            resolution_level,
-            fill_value,
+        return image_asset.read_window(
+            region,
+            resolution_level=resolution_level,
+            bands=bands,
+            fill_value=fill_value,
         )
 
 
@@ -1390,13 +1291,11 @@ def tiles(
                 w = min(tile_w, img_width - x)
                 h = min(tile_h, img_height - y)
 
-                # Read the tile region using the shared block-assembly helper
-                data = _assemble_blocks(
-                    image_asset,
+                data = image_asset.read_window(
                     (x, y, w, h),
-                    bands,
-                    resolution_level,
-                    fill_value,
+                    resolution_level=resolution_level,
+                    bands=bands,
+                    fill_value=fill_value,
                 )
 
                 yield Tile(

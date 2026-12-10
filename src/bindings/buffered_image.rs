@@ -4,98 +4,18 @@
 
 use std::sync::Arc;
 
-use numpy::PyReadonlyArrayDyn;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::bindings::callback_provider::{
     is_duck_typed_image_provider, PyCallbackImageAssetProvider,
 };
+use crate::bindings::tensor::{ingest_block, tensor_to_numpy};
 use crate::bindings::{PyImageAssetProvider, PyMetadataProvider};
 use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
+use crate::error::CodecError;
 use crate::traits::{AssetMetadata, ImageAssetProvider};
 use crate::types::{AssetType, PixelType};
-
-/// Extract raw bytes from a NumPy array of any supported dtype.
-///
-/// This function inspects the array's dtype at runtime and extracts the
-/// underlying bytes appropriately. Supported dtypes: uint8, int8, uint16,
-/// int16, uint32, int32, float32, float64.
-///
-/// Note: Uses native byte order for internal representation. The NITF
-/// encoder handles conversion to big-endian at the file boundary.
-pub(crate) fn extract_array_bytes(py: Python<'_>, data: &Py<PyAny>) -> PyResult<Vec<u8>> {
-    // Get the dtype string from the array
-    let dtype_str: String = data
-        .getattr(py, "dtype")?
-        .getattr(py, "name")?
-        .extract(py)?;
-
-    match dtype_str.as_str() {
-        "uint8" => {
-            let array: PyReadonlyArrayDyn<'_, u8> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            Ok(slice.to_vec())
-        }
-        "int8" => {
-            let array: PyReadonlyArrayDyn<'_, i8> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            // Single byte - no endianness conversion needed
-            Ok(slice.iter().flat_map(|&v: &i8| v.to_ne_bytes()).collect())
-        }
-        "uint16" => {
-            let array: PyReadonlyArrayDyn<'_, u16> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            // Native byte order for internal representation
-            Ok(slice.iter().flat_map(|&v: &u16| v.to_ne_bytes()).collect())
-        }
-        "int16" => {
-            let array: PyReadonlyArrayDyn<'_, i16> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            Ok(slice.iter().flat_map(|&v: &i16| v.to_ne_bytes()).collect())
-        }
-        "uint32" => {
-            let array: PyReadonlyArrayDyn<'_, u32> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            Ok(slice.iter().flat_map(|&v: &u32| v.to_ne_bytes()).collect())
-        }
-        "int32" => {
-            let array: PyReadonlyArrayDyn<'_, i32> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            Ok(slice.iter().flat_map(|&v: &i32| v.to_ne_bytes()).collect())
-        }
-        "float32" => {
-            let array: PyReadonlyArrayDyn<'_, f32> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            Ok(slice.iter().flat_map(|&v: &f32| v.to_ne_bytes()).collect())
-        }
-        "float64" => {
-            let array: PyReadonlyArrayDyn<'_, f64> = data.extract(py)?;
-            let slice = array.as_slice().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Array must be contiguous: {}", e))
-            })?;
-            Ok(slice.iter().flat_map(|&v: &f64| v.to_ne_bytes()).collect())
-        }
-        _ => Err(pyo3::exceptions::PyTypeError::new_err(format!(
-            "Unsupported array dtype '{}'. Supported: uint8, int8, uint16, int16, uint32, int32, float32, float64",
-            dtype_str
-        ))),
-    }
-}
 
 /// Constructs image assets entirely in memory.
 ///
@@ -353,45 +273,44 @@ impl PyBufferedImageAssetProvider {
                 ));
             };
 
-        let bw = block_width.unwrap_or_else(|| src.num_pixels_per_block_horizontal());
-        let bh = block_height.unwrap_or_else(|| src.num_pixels_per_block_vertical());
-        let asset_key = key.unwrap_or_else(|| src.key());
-
-        let config = MemoryImageConfig::new(src.num_columns(), src.num_rows())
-            .with_bands(src.num_bands())
-            .with_block_size(bw, bh)
-            .with_pixel_type(src.pixel_value_type())
-            .with_actual_bits_per_pixel(src.actual_bits_per_pixel());
-
-        let meta = match metadata {
-            Some(m) => m.inner().clone(),
-            None => src.metadata(),
-        };
-
-        let buffered = BufferedImageAssetProvider::new(asset_key, config)
-            .with_title(src.title(), src.description())
-            .with_metadata(meta)
-            .with_source(Arc::clone(&src));
+        let asset_key = key.unwrap_or_else(|| src.key()).to_string();
+        let mut buffered = BufferedImageAssetProvider::from_provider_blocked(
+            &asset_key,
+            src,
+            block_width,
+            block_height,
+        )?;
+        if let Some(m) = metadata {
+            buffered = buffered.with_metadata(m.inner().clone());
+        }
 
         Ok(Self {
             inner: Arc::new(buffered),
         })
     }
 
-    /// Set the full image data from a NumPy array.
+    /// Set the full image data from an array.
+    ///
+    /// Accepts any array implementing the DLPack protocol (``__dlpack__``):
+    /// NumPy arrays (contiguous or not), PyTorch tensors, JAX arrays, and
+    /// so on. Arrays on another device are copied to the host first. The data
+    /// is copied once, so the caller may reuse or modify the array afterwards.
     ///
     /// The array must use channels-first (CHW) layout with shape
     /// ``(bands, rows, cols)``. The dimensions must match the values
-    /// specified when the provider was created.
+    /// specified when the provider was created; an array of another shape
+    /// with the same number of elements (such as ``(rows, cols)`` for a
+    /// one-band image) is reshaped.
     ///
     /// :param data: Pixel data with shape ``(bands, rows, cols)``. Supported
     ///     dtypes: ``uint8``, ``int8``, ``uint16``, ``int16``, ``uint32``,
-    ///     ``int32``, ``float32``, ``float64``. The dtype should match the
-    ///     provider's ``pixel_type``.
-    /// :type data: numpy.ndarray
-    /// :raises ValueError: If the array size does not match the image
-    ///     configuration (expected size = bands x rows x cols x bytes_per_pixel).
-    /// :raises TypeError: If the array dtype is not supported.
+    ///     ``int32``, ``float32``, ``float64``, ``complex64``. The dtype must
+    ///     match the provider's ``pixel_type``.
+    /// :type data: numpy.ndarray or any object implementing ``__dlpack__``
+    /// :raises ValueError: If the array's element count does not match the
+    ///     image configuration, or a device array cannot be copied to the host.
+    /// :raises TypeError: If the object does not implement ``__dlpack__`` or
+    ///     its dtype does not match the provider's ``pixel_type``.
     ///
     /// Example:
     ///
@@ -403,9 +322,11 @@ impl PyBufferedImageAssetProvider {
     /// image_data[0, :, :] = 255  # Red channel
     /// provider.set_full_image(image_data)
     /// ```
-    fn set_full_image(&self, py: Python<'_>, data: Py<PyAny>) -> PyResult<()> {
-        let bytes = extract_array_bytes(py, &data)?;
-        self.inner.set_full_image(&bytes)?;
+    fn set_full_image(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let c = self.inner.config();
+        let shape = [c.num_bands, c.num_rows, c.num_columns].map(|d| d as usize);
+        let tensor = ingest_block(data, shape, c.pixel_type)?;
+        self.inner.set_full_image(tensor)?;
         Ok(())
     }
 
@@ -415,18 +336,24 @@ impl PyBufferedImageAssetProvider {
     /// ``(bands, block_rows, block_cols)``. For large or sparse images,
     /// setting blocks individually avoids loading the full image into memory.
     ///
+    /// Accepts any array implementing ``__dlpack__``, as
+    /// :meth:`set_full_image` does. The data is copied once, so one array can
+    /// be refilled and passed for every block.
+    ///
     /// :param block_row: Row index in the block grid (0-indexed).
     /// :type block_row: int
     /// :param block_col: Column index in the block grid (0-indexed).
     /// :type block_col: int
-    /// :param data: Pixel data with shape ``(bands, block_rows, block_cols)``.
+    /// :param data: Pixel data with shape ``(bands, block_rows, block_cols)``,
+    ///     where edge blocks use their true (smaller) size.
     ///     Supported dtypes: ``uint8``, ``int8``, ``uint16``, ``int16``,
-    ///     ``uint32``, ``int32``, ``float32``, ``float64``. The dtype should
-    ///     match the provider's ``pixel_type``.
-    /// :type data: numpy.ndarray
-    /// :raises ValueError: If the array is not contiguous or block coordinates
-    ///     are out of range.
-    /// :raises TypeError: If the array dtype is not supported.
+    ///     ``uint32``, ``int32``, ``float32``, ``float64``, ``complex64``. The
+    ///     dtype must match the provider's ``pixel_type``.
+    /// :type data: numpy.ndarray or any object implementing ``__dlpack__``
+    /// :raises ValueError: If the array's element count does not match the
+    ///     block, or block coordinates are out of range.
+    /// :raises TypeError: If the object does not implement ``__dlpack__`` or
+    ///     its dtype does not match the provider's ``pixel_type``.
     ///
     /// Example:
     ///
@@ -439,15 +366,19 @@ impl PyBufferedImageAssetProvider {
     ///         block = np.random.randint(0, 255, (3, 256, 256), dtype=np.uint8)
     ///         provider.set_block(row, col, block)
     /// ```
-    fn set_block(
-        &self,
-        py: Python<'_>,
-        block_row: u32,
-        block_col: u32,
-        data: Py<PyAny>,
-    ) -> PyResult<()> {
-        let bytes = extract_array_bytes(py, &data)?;
-        self.inner.set_block(block_row, block_col, &bytes)?;
+    fn set_block(&self, block_row: u32, block_col: u32, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        // Coordinates are checked first so an out-of-grid block reports
+        // `InvalidBlockCoordinates`, and the true edge-block shape is known.
+        let c = self.inner.config();
+        if block_row >= c.num_blocks_vertical() || block_col >= c.num_blocks_horizontal() {
+            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0).into());
+        }
+        let shape = self
+            .inner
+            .block_dims(block_row, block_col)
+            .map(|d| d as usize);
+        let tensor = ingest_block(data, shape, c.pixel_type)?;
+        self.inner.set_block(block_row, block_col, tensor)?;
         Ok(())
     }
 
@@ -480,7 +411,7 @@ impl PyBufferedImageAssetProvider {
     /// Semantic roles for this asset.
     #[getter]
     fn roles(&self) -> Vec<String> {
-        self.inner.roles().to_vec()
+        self.inner.roles().iter().map(ToString::to_string).collect()
     }
 
     /// Asset category.
@@ -654,13 +585,51 @@ impl PyBufferedImageAssetProvider {
         bands: Option<Vec<u32>>,
     ) -> PyResult<Py<PyAny>> {
         let bands_slice = bands.as_deref();
-        let (data, shape) =
-            self.inner
-                .get_block(block_row, block_col, resolution_level, bands_slice)?;
+        let block = self
+            .inner
+            .get_block(block_row, block_col, resolution_level, bands_slice)?;
+        tensor_to_numpy(py, block)
+    }
 
-        let pixel_type = self.inner.pixel_value_type();
-        let array = crate::bindings::image::create_numpy_array(py, &data, shape, pixel_type)?;
-
-        Ok(array)
+    /// Read an arbitrary pixel rectangle as a NumPy array.
+    ///
+    /// Same as :meth:`ImageAssetProvider.read_window`: the result has shape
+    /// exactly ``(bands, height, width)``, and pixels outside the image or in
+    /// blocks that have not been set (and have no source) take *fill_value*.
+    ///
+    /// :param window: The region as ``(x, y, width, height)``.
+    /// :type window: tuple[int, int, int, int]
+    /// :param resolution_level: Resolution level (0 = full resolution).
+    /// :type resolution_level: int
+    /// :param bands: Zero-based band indices, in the order wanted. If ``None``,
+    ///     all bands are returned.
+    /// :type bands: list[int], optional
+    /// :param fill_value: Value for pixels with no data. Defaults to
+    ///     :attr:`pad_pixel_value`.
+    /// :type fill_value: float, optional
+    /// :returns: Pixel data with shape ``(bands, height, width)``.
+    /// :rtype: numpy.ndarray
+    /// :raises ValueError: If the window has zero width or height, the band
+    ///     selection is empty or out of range, or the resolution level is invalid.
+    #[pyo3(signature = (window, resolution_level=0, bands=None, fill_value=None))]
+    fn read_window<'py>(
+        &self,
+        py: Python<'py>,
+        window: (u32, u32, u32, u32),
+        resolution_level: u32,
+        bands: Option<Vec<u32>>,
+        fill_value: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let bands_slice = bands.as_deref();
+        let inner = Arc::clone(&self.inner);
+        let tensor = py.detach(|| {
+            inner.read_window(
+                crate::window::Window::from(window),
+                resolution_level,
+                bands_slice,
+                fill_value,
+            )
+        })?;
+        tensor_to_numpy(py, tensor)
     }
 }

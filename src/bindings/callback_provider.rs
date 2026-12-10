@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 
-use crate::bindings::buffered_image::extract_array_bytes;
 use crate::bindings::metadata::PyMetadataProvider;
+use crate::bindings::tensor::{import_dlpack, Imported};
 use crate::buffered::BufferedMetadataProvider;
 use crate::error::CodecError;
+use crate::tensor::DlTensor;
 use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
 use crate::types::PixelType;
 
@@ -82,7 +83,7 @@ pub(crate) struct PyCallbackImageAssetProvider {
     has_metadata: bool,
 
     /// Stored roles for `AssetMetadata::roles()` return.
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
 }
 
 impl PyCallbackImageAssetProvider {
@@ -128,7 +129,7 @@ impl PyCallbackImageAssetProvider {
             pad_pixel_value,
             has_has_block,
             has_metadata,
-            roles: vec!["data".to_string()],
+            roles: vec![crate::Role::DATA],
         })
     }
 
@@ -182,7 +183,7 @@ impl AssetMetadata for PyCallbackImageAssetProvider {
         "application/octet-stream"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
@@ -204,8 +205,8 @@ impl AssetMetadata for PyCallbackImageAssetProvider {
         }
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-        Ok(Vec::new())
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+        Ok(bytes::Bytes::new())
     }
 }
 
@@ -219,7 +220,7 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         if !self.has_has_block {
             return Ok(true);
         }
@@ -234,6 +235,7 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
                 .and_then(|r| r.extract::<bool>(py))
                 .map_err(|e| CodecError::Python(e.to_string()))
         })
+        .map_err(Into::into)
     }
 
     fn get_block(
@@ -242,7 +244,7 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         Python::attach(|py| {
             let bands_arg = bands.map(|b| b.to_vec());
             let result = self
@@ -257,6 +259,7 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
 
             extract_block_data(py, &result, self.pixel_value_type)
         })
+        .map_err(Into::into)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -304,55 +307,27 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
 // Block data extraction helper
 // ---------------------------------------------------------------------------
 
-/// Extract block data from a Python NumPy array result.
+/// Import a duck-typed provider's `get_block` result.
 ///
-/// Validates the array dtype against the expected pixel type, ensures the
-/// array is contiguous, extracts raw bytes, and returns the shape.
+/// Accepts any `__dlpack__` object (normally a numpy array) of shape
+/// `(bands, rows, cols)` whose dtype matches the provider's pixel type. The result is
+/// copied once into a library buffer, unless it aliases nothing (`IS_COPIED`), so a
+/// provider may reuse one array between calls.
 fn extract_block_data(
     py: Python<'_>,
     result: &Py<PyAny>,
     expected_pixel_type: PixelType,
-) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
-    // 1. Get dtype string from the array
-    let dtype_str: String = result
-        .getattr(py, "dtype")
-        .and_then(|d| d.getattr(py, "name"))
-        .and_then(|n| n.extract(py))
-        .map_err(|e| CodecError::Python(format!("Failed to read array dtype: {}", e)))?;
-
-    // 2. Validate dtype matches expected pixel type
-    let expected_dtype = expected_pixel_type.to_numpy_dtype();
-    if dtype_str != expected_dtype {
+) -> Result<DlTensor, CodecError> {
+    let Imported { tensor, exclusive } = import_dlpack(result.bind(py))
+        .map_err(|e| CodecError::Python(format!("Failed to import get_block result: {}", e)))?;
+    if tensor.pixel_type() != Some(expected_pixel_type) {
         return Err(CodecError::Python(format!(
             "Array dtype '{}' does not match expected pixel type '{}'",
-            dtype_str, expected_dtype
+            tensor
+                .pixel_type()
+                .map_or("(unsupported)", |t| t.to_numpy_dtype()),
+            expected_pixel_type.to_numpy_dtype()
         )));
     }
-
-    // 3. Get shape [bands, rows, cols]
-    let shape: Vec<u32> = result
-        .getattr(py, "shape")
-        .and_then(|s| s.extract(py))
-        .map_err(|e| CodecError::Python(format!("Failed to read array shape: {}", e)))?;
-
-    if shape.len() != 3 {
-        return Err(CodecError::Python(format!(
-            "Expected 3D array (bands, rows, cols), got {}D",
-            shape.len()
-        )));
-    }
-
-    // 4. Use numpy.ascontiguousarray() to handle non-contiguous arrays
-    let np = py
-        .import("numpy")
-        .map_err(|e| CodecError::Python(format!("Failed to import numpy: {}", e)))?;
-    let contiguous = np
-        .call_method1("ascontiguousarray", (result,))
-        .map_err(|e| CodecError::Python(format!("Failed to make array contiguous: {}", e)))?;
-
-    // 5. Extract bytes using the shared helper from buffered_image.rs
-    let bytes = extract_array_bytes(py, &contiguous.unbind())
-        .map_err(|e| CodecError::Python(format!("Failed to extract array bytes: {}", e)))?;
-
-    Ok((bytes, [shape[0], shape[1], shape[2]]))
+    Ok(if exclusive { tensor } else { tensor.to_owned() })
 }

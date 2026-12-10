@@ -1,0 +1,294 @@
+//! Raw-tile access: where each chunk's compressed bytes live, and how to decode them.
+//!
+//! Three kinds of consumer need a tile's bytes without the library decoding them:
+//! virtual-Zarr indexing (a chunk manifest of byte ranges into the source file),
+//! caller-side decode, and decode state shipped to another process. An
+//! [`ImageAssetProvider`](crate::ImageAssetProvider) offers both halves:
+//!
+//! - [`tile_index`](crate::ImageAssetProvider::tile_index) returns a [`TileIndex`]: a
+//!   chunk grid with an explicit band axis, mapping each [`ChunkKey`] to the
+//!   [`ChunkLocation`] of its bytes in the source file.
+//! - [`codec_config`](crate::ImageAssetProvider::codec_config) returns an opaque,
+//!   serializable [`CodecConfig`]. [`decode_tile`] turns it plus one chunk's bytes into
+//!   pixels.
+//!
+//! ```ignore
+//! let index = image.tile_index().expect("file-backed");
+//! let config = image.codec_config().expect("decodable");
+//! for (key, location) in index.iter() {
+//!     let bytes = fetch(location.ranges());        // caller-side I/O
+//!     let pixels = codec::decode_tile(&config, &bytes)?;
+//! }
+//! ```
+//!
+//! # Chunks and the band axis
+//!
+//! Chunky TIFF, JPEG 2000, and NITF `IMODE` B/P/R store every band of a grid cell
+//! together: one chunk per `(row, col)`, with `band: None`. Planar TIFF
+//! (`PlanarConfiguration = 2`, TIFF 6.0 p. 38) and NITF `IMODE = S` (MIL-STD-2500C
+//! Table A-3, IMODE) store each band of a cell separately: one chunk per
+//! `(row, col, band)`, with `band: Some(b)`. Within one index every key is `None` or
+//! every key is `Some`. Bands are zero-based.
+//!
+//! # What `decode_tile` returns
+//!
+//! A chunk decodes to the pixels it stores, as a `[bands, rows, cols]` tensor with the
+//! guarantees of `get_block` (compact, native-endian, writable, CPU). A band-separated
+//! chunk decodes to one band. Formats that pad edge blocks on disk to the nominal
+//! block size (TIFF tiles, NITF blocks) decode an edge chunk at that nominal size;
+//! the block's true extent is its top-left corner, which is what
+//! [`get_block`](crate::ImageAssetProvider::get_block) returns for the same cell.
+//! JPEG 2000 edge tiles are stored at their true size and decode at it.
+
+mod config;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use crate::error::CodecError;
+use crate::tensor::DlTensor;
+
+pub use config::{CodecConfig, CodecKind};
+pub(crate) use config::{DtedParams, J2kParams, JbpRawParams, JpegParams, Params, TiffParams};
+// Named only by the JPEG decoder and its binding, both behind `libjpeg-turbo`.
+#[cfg_attr(not(feature = "libjpeg-turbo"), allow(unused_imports))]
+pub(crate) use config::JpegColor;
+
+/// One chunk's coordinates in a [`TileIndex`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChunkKey {
+    /// Row of the chunk in the block grid.
+    pub row: u32,
+    /// Column of the chunk in the block grid.
+    pub col: u32,
+    /// `None`: the chunk holds every band. `Some(b)`: only zero-based band `b`.
+    pub band: Option<u32>,
+}
+
+impl ChunkKey {
+    /// A key for a chunk holding every band of grid cell `(row, col)`.
+    pub fn new(row: u32, col: u32) -> Self {
+        ChunkKey {
+            row,
+            col,
+            band: None,
+        }
+    }
+
+    /// A key for band `band` of grid cell `(row, col)` in a band-separated index.
+    pub fn with_band(row: u32, col: u32, band: u32) -> Self {
+        ChunkKey {
+            row,
+            col,
+            band: Some(band),
+        }
+    }
+}
+
+/// Where one chunk's bytes are in the source file.
+///
+/// Offsets are absolute byte offsets into the file the provider was opened from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChunkLocation {
+    /// The chunk is one byte range.
+    Contiguous(Range<u64>),
+    /// The chunk is several byte ranges; append them in order to obtain its bytes
+    /// (e.g. JPEG 2000 tile-parts scattered by a resolution-major progression).
+    Fragments(Vec<Range<u64>>),
+}
+
+impl ChunkLocation {
+    /// The chunk's byte ranges, in the order their bytes are appended.
+    pub fn ranges(&self) -> &[Range<u64>] {
+        match self {
+            ChunkLocation::Contiguous(r) => std::slice::from_ref(r),
+            ChunkLocation::Fragments(v) => v,
+        }
+    }
+
+    /// Total number of bytes in the chunk.
+    pub fn byte_len(&self) -> u64 {
+        self.ranges().iter().map(|r| r.end - r.start).sum()
+    }
+
+    fn offset_by(self, base: u64) -> Self {
+        let shift = |r: Range<u64>| r.start + base..r.end + base;
+        match self {
+            ChunkLocation::Contiguous(r) => ChunkLocation::Contiguous(shift(r)),
+            ChunkLocation::Fragments(v) => {
+                ChunkLocation::Fragments(v.into_iter().map(shift).collect())
+            }
+        }
+    }
+}
+
+/// Where every chunk of an image's full-resolution level is stored.
+///
+/// Built by a file-backed provider's
+/// [`tile_index`](crate::ImageAssetProvider::tile_index). See the
+/// [module docs](self) for the band-axis rules. Iteration is in `(row, col, band)`
+/// order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileIndex {
+    band_separated: bool,
+    chunks: BTreeMap<ChunkKey, ChunkLocation>,
+}
+
+impl TileIndex {
+    /// Whether each chunk holds one band (`ChunkKey::band` is `Some`) rather than all.
+    pub fn is_band_separated(&self) -> bool {
+        self.band_separated
+    }
+
+    /// The location of chunk `key`, if the index has it.
+    pub fn get(&self, key: ChunkKey) -> Option<&ChunkLocation> {
+        self.chunks.get(&key)
+    }
+
+    /// Every chunk, in `(row, col, band)` order.
+    pub fn iter(&self) -> impl Iterator<Item = (ChunkKey, &ChunkLocation)> {
+        self.chunks.iter().map(|(k, v)| (*k, v))
+    }
+
+    /// Number of chunks.
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Whether the index has no chunks.
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// The index as the `(row, col) -> [(offset, length)]` map `tile_byte_ranges()`
+    /// has always returned to Python: a band-separated index lists one range per
+    /// band in band order; otherwise the list is the chunk's ranges.
+    ///
+    /// Not covered by semver: it keeps the Python binding's `tile_byte_ranges()`
+    /// shape for `virtualizarr_parsers.py`, and will go when that moves to
+    /// `tile_index()`.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)] // (row, col) -> [(offset, length)]
+    pub fn legacy_byte_ranges(&self) -> std::collections::HashMap<(u32, u32), Vec<(u64, u64)>> {
+        let mut map: std::collections::HashMap<(u32, u32), Vec<(u64, u64)>> = Default::default();
+        // BTreeMap order puts a cell's bands in ascending order.
+        for (key, location) in &self.chunks {
+            map.entry((key.row, key.col))
+                .or_default()
+                .extend(location.ranges().iter().map(|r| (r.start, r.end - r.start)));
+        }
+        map
+    }
+
+    /// An empty index; `band_separated` fixes whether keys carry a band.
+    pub(crate) fn new(band_separated: bool) -> Self {
+        TileIndex {
+            band_separated,
+            chunks: BTreeMap::new(),
+        }
+    }
+
+    /// Adds a chunk from `(offset, length)` pairs: one pair is `Contiguous`, more are
+    /// `Fragments`. An empty list is ignored.
+    ///
+    /// # Panics
+    ///
+    /// If `band.is_some()` disagrees with the index's `band_separated` — a
+    /// construction bug in the format, never a property of the file.
+    pub(crate) fn insert(&mut self, row: u32, col: u32, band: Option<u32>, parts: &[(u64, u64)]) {
+        assert_eq!(
+            band.is_some(),
+            self.band_separated,
+            "TileIndex: chunk band axis disagrees with the index"
+        );
+        let location = match parts {
+            [] => return,
+            [(offset, len)] => ChunkLocation::Contiguous(*offset..offset + len),
+            _ => ChunkLocation::Fragments(parts.iter().map(|&(o, l)| o..o + l).collect()),
+        };
+        self.chunks.insert(ChunkKey { row, col, band }, location);
+    }
+
+    /// The index with every offset shifted by `base` (segment- to file-relative).
+    pub(crate) fn offset_by(self, base: u64) -> Self {
+        TileIndex {
+            band_separated: self.band_separated,
+            chunks: self
+                .chunks
+                .into_iter()
+                .map(|(k, v)| (k, v.offset_by(base)))
+                .collect(),
+        }
+    }
+
+    /// `Some(self)` unless empty — providers report "no index" rather than an empty one.
+    pub(crate) fn non_empty(self) -> Option<Self> {
+        (!self.is_empty()).then_some(self)
+    }
+}
+
+/// Decodes one chunk's bytes (from a [`TileIndex`]) with its image's [`CodecConfig`].
+///
+/// `bytes` is the chunk's [`ChunkLocation`] ranges appended in order. The result is a
+/// `[bands, rows, cols]` tensor; see the [module docs](self) for its extent.
+///
+/// # Errors
+///
+/// - [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) if the codec was
+///   compiled out of this build.
+/// - [`ErrorKind::InvalidData`](crate::ErrorKind::InvalidData) if `bytes` do not
+///   decode, or [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if their
+///   length cannot hold the configured chunk.
+pub fn decode_tile(config: &CodecConfig, bytes: &[u8]) -> crate::Result<DlTensor> {
+    decode_chunk(config, bytes).map_err(Into::into)
+}
+
+/// [`decode_tile`] on the internal error type.
+pub(crate) fn decode_chunk(config: &CodecConfig, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    match config.params() {
+        Params::J2k(p) => decode_j2k(p, bytes),
+        Params::Jpeg(p) => decode_jpeg(p, bytes),
+        Params::JbpRaw(p) => crate::jbp::image::nc_decoder::decode_raw_chunk(p, bytes),
+        Params::Tiff(p) => decode_tiff(p, bytes),
+        Params::Dted(p) => crate::dted::decode_dted_chunk(p, bytes),
+    }
+}
+
+#[cfg(feature = "openjpeg")]
+fn decode_j2k(p: &J2kParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    crate::j2k::decode_j2k_chunk(p, bytes)
+}
+
+#[cfg(not(feature = "openjpeg"))]
+fn decode_j2k(_: &J2kParams, _: &[u8]) -> Result<DlTensor, CodecError> {
+    Err(CodecError::Unsupported(
+        "JPEG 2000 decoding requires the openjpeg feature".into(),
+    ))
+}
+
+#[cfg(feature = "libjpeg-turbo")]
+fn decode_jpeg(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    crate::jbp::image::jpeg_decoder::decode_jpeg_chunk(p, bytes)
+}
+
+#[cfg(not(feature = "libjpeg-turbo"))]
+fn decode_jpeg(_: &JpegParams, _: &[u8]) -> Result<DlTensor, CodecError> {
+    Err(CodecError::Unsupported(
+        "JPEG decoding requires the libjpeg-turbo feature".into(),
+    ))
+}
+
+#[cfg(feature = "libtiff")]
+fn decode_tiff(p: &TiffParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    crate::tiff::tile_codec::decode_tiff_chunk(p, bytes)
+}
+
+#[cfg(not(feature = "libtiff"))]
+fn decode_tiff(_: &TiffParams, _: &[u8]) -> Result<DlTensor, CodecError> {
+    Err(CodecError::Unsupported(
+        "TIFF tile decoding requires the libtiff feature".into(),
+    ))
+}

@@ -24,13 +24,15 @@
 //! use osml_io::jbp::image::facade::ImageSubheaderFacade;
 //!
 //! let decoder = create_block_decoder(&facade, image_data)?;
-//! let (block_data, shape) = decoder.decode_block(0, 0, 0, None)?;
+//! let block = decoder.decode_block(0, 0, 0, None)?; // DlTensor [bands, rows, cols]
 //! ```
 
+use crate::codec::{CodecConfig, TileIndex};
 use crate::error::CodecError;
 use crate::jbp::image::facade::ImageSubheaderFacade;
 use crate::jbp::image::nc_decoder::UncompressedBlockDecoder;
 use crate::owned_buffer::OwnedBuffer;
+use crate::tensor::DlTensor;
 
 #[cfg(feature = "openjpeg")]
 use crate::j2k::get_j2k_codec;
@@ -72,6 +74,53 @@ pub fn swap_be_to_ne(data: &[u8], bytes_per_pixel: usize) -> Vec<u8> {
     }
 }
 
+/// [`swap_be_to_ne`] into a caller-supplied `dst` of the same length, swapping in
+/// units of `width` bytes (1, 2, 4, or 8; any other width copies unchanged).
+///
+/// The unit is the *scalar* size, not the pixel size: `Complex64` pixels are two
+/// big-endian IEEE 754 `f32`s, real then imaginary (MIL-STD-2500C Table A-3, PVTYPE),
+/// so they swap in 4-byte units. See [`swap_width`].
+pub(crate) fn swap_be_to_ne_into(src: &[u8], dst: &mut [u8], width: usize) {
+    debug_assert_eq!(src.len(), dst.len());
+    if cfg!(target_endian = "big") || !matches!(width, 2 | 4 | 8) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    for (d, s) in dst.chunks_exact_mut(width).zip(src.chunks_exact(width)) {
+        for (i, b) in s.iter().rev().enumerate() {
+            d[i] = *b;
+        }
+    }
+}
+
+/// Byte-swap unit for a pixel of `bytes_per_pixel` bytes and type `pvtype`: the pixel
+/// size, except `C` (complex), whose two `f32` components swap independently.
+pub(crate) fn swap_width(
+    pvtype: crate::jbp::image::types::PixelValueType,
+    bytes_per_pixel: usize,
+) -> usize {
+    if pvtype == crate::jbp::image::types::PixelValueType::Complex {
+        bytes_per_pixel / 2
+    } else {
+        bytes_per_pixel
+    }
+}
+
+/// Swaps the two 4-byte halves of each 8-byte `Complex64` pixel, on a little-endian
+/// host (a no-op on big-endian, where no byte swap happens). Composed with a whole
+/// 8-byte byte reversal — what the fused interleave kernels and block encoders apply
+/// to 8-byte pixels — it yields two independent 4-byte reversals, the correct swap
+/// for a pair of `f32`s. Apply it after the reversal when decoding, before it when
+/// encoding.
+pub(crate) fn swap_complex_halves(buf: &mut [u8]) {
+    if cfg!(target_endian = "little") {
+        for px in buf.chunks_exact_mut(8) {
+            let (a, b) = px.split_at_mut(4);
+            a.swap_with_slice(b);
+        }
+    }
+}
+
 /// Trait for decoding image blocks from various compression formats.
 ///
 /// This trait defines the interface for block-based image decoding. Different
@@ -92,9 +141,8 @@ pub trait BlockDecoder: Send + Sync {
     /// * `bands` - Optional slice of band indices to retrieve. If `None`, all bands are returned.
     ///
     /// # Returns
-    /// A tuple of `(data, shape)` where:
-    /// - `data` is the raw pixel data in band-sequential format
-    /// - `shape` is `[bands, rows, cols]` describing the block dimensions at the requested resolution (CHW format)
+    /// The block as a native-endian `[bands, rows, cols]` (CHW) tensor at the
+    /// requested resolution, with the dtype of the image's `PixelType`.
     ///
     /// # Errors
     /// Returns `CodecError::InvalidBlockCoordinates` if the block coordinates or resolution level
@@ -105,7 +153,7 @@ pub trait BlockDecoder: Send + Sync {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError>;
+    ) -> Result<DlTensor, CodecError>;
 
     /// Check if a block exists at the given coordinates.
     ///
@@ -150,9 +198,7 @@ pub trait BlockDecoder: Send + Sync {
     /// * `bands` - Optional slice of band indices to retrieve
     ///
     /// # Returns
-    /// A tuple of `(data, shape)` where:
-    /// - `data` is the raw pixel data in band-sequential format
-    /// - `shape` is `[bands, rows, cols]` describing the block dimensions (CHW format)
+    /// The block as a native-endian `[bands, rows, cols]` (CHW) tensor.
     ///
     /// # Errors
     /// Returns `CodecError::Decode` if the offset is invalid or decoding fails.
@@ -166,27 +212,19 @@ pub trait BlockDecoder: Send + Sync {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError>;
+    ) -> Result<DlTensor, CodecError>;
 
-    /// Return per-tile byte ranges as lists of (offset, length) pairs.
+    /// Where each block's bytes are, relative to the start of the image data.
     ///
-    /// Each tile maps to a Vec of (offset, length) pairs. For most decoders
-    /// this will be a single-element Vec. For J2K decoders with interleaved
-    /// tile-parts, the Vec contains one entry per tile-part in codestream order.
-    ///
-    /// Returns `None` if the decoder does not support byte range reporting.
-    /// Offsets are relative to the start of the image data buffer.
-    /// The caller (JBPImageAssetProvider) translates these to file-relative
-    /// offsets by adding `location.data_offset`.
-    #[allow(clippy::type_complexity)] // (block_row, block_col) -> [(offset, length)]; self-documenting inline.
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+    /// Returns `None` if the decoder cannot report fixed per-block ranges. The caller
+    /// (`JBPImageAssetProvider`) shifts the offsets by `location.data_offset` to make
+    /// them file-relative.
+    fn tile_index(&self) -> Option<TileIndex> {
         None
     }
 
-    /// Return codec configuration needed for independent tile decoding.
-    ///
-    /// Returns `None` if no additional configuration is needed.
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+    /// Decode state for this segment's blocks (see [`crate::codec::decode_tile`]).
+    fn codec_config(&self) -> Option<CodecConfig> {
         None
     }
 }

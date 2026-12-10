@@ -1015,7 +1015,10 @@ mod tests {
                 InterleaveMode::B,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 4, 8]);
             assert_eq!(decoded, pixels);
         }
@@ -1052,7 +1055,10 @@ mod tests {
                 InterleaveMode::B,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 2, 4]);
             assert_eq!(decoded, pixels);
         }
@@ -1089,7 +1095,10 @@ mod tests {
                 InterleaveMode::S,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 2, 4]);
             assert_eq!(decoded, pixels);
         }
@@ -1122,7 +1131,10 @@ mod tests {
                 InterleaveMode::B,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 4]);
             assert_eq!(decoded, pixels);
         }
@@ -1155,7 +1167,10 @@ mod tests {
                 InterleaveMode::B,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 2]);
             assert_eq!(decoded, pixels);
         }
@@ -1213,7 +1228,10 @@ mod tests {
                 InterleaveMode::B,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [1, 2, 2]);
             assert_eq!(decoded, pixels);
         }
@@ -1253,7 +1271,10 @@ mod tests {
                 InterleaveMode::B,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 2, 2]);
             assert_eq!(decoded, pixels);
         }
@@ -1292,7 +1313,10 @@ mod tests {
                 InterleaveMode::S,
                 "NC".to_string(),
             );
-            let (decoded, shape) = decoder.decode_block(0, 0, 0, None).unwrap();
+            let (decoded, shape) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
             assert_eq!(shape, [2, 2, 2]);
             assert_eq!(decoded, pixels);
         }

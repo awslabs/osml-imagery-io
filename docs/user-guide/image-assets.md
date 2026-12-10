@@ -110,7 +110,9 @@ Multispectral sensors capture additional bands beyond visible light — near-inf
 a different wavelength range. Hyperspectral sensors push this further with hundreds of
 narrow contiguous bands spanning the electromagnetic spectrum. SAR (Synthetic Aperture
 Radar) imagery may store complex-valued data as separate magnitude/phase or in-phase/
-quadrature (I/Q) band pairs.
+quadrature (I/Q) band pairs (SICD does this: a 2-band real array). NITF images with
+`PVTYPE=C` instead store each pixel as one complex value; those blocks come back as
+`complex64` arrays and the image's `pixel_value_type` is `PixelType.Complex64`.
 
 The `bands` parameter lets you select which channels to decode. By default all bands are
 returned, but you can pass a list of zero-based band indices to retrieve only the ones

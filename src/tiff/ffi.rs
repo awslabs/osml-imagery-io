@@ -2149,7 +2149,7 @@ mod tests {
     // Remote-backed TIFF decode
     // =========================================================================
 
-    use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+    use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
     use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
     /// Shared `(offset, len)` fetch log produced by the fake reader.
@@ -2161,7 +2161,7 @@ mod tests {
         let reader = FakeReader::new(data.to_vec());
         let log = reader.log_handle();
         let fetcher =
-            StreamFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
+            RangeFetcher::with_policy(Box::new(reader), Box::new(HeaderAwarePolicy::new(0)));
         (OwnedBuffer::from_remote(fetcher), log)
     }
 

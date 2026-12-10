@@ -9,11 +9,13 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::codec::{CodecConfig, J2kParams, Params, TileIndex};
 use crate::error::CodecError;
 use crate::j2k::codec::{J2KCodec, J2KDecodeParams};
 use crate::j2k::markers::{scan_sot_markers, TilePartOffsetTable};
 use crate::j2k::metadata::J2KMetadataProvider;
 use crate::owned_buffer::OwnedBuffer;
+use crate::tensor::{select_bands, DlTensor};
 use crate::traits::asset::AssetMetadata;
 use crate::traits::image::ImageAssetProvider;
 use crate::traits::metadata::MetadataProvider;
@@ -48,10 +50,10 @@ pub struct J2KImageAssetProvider {
     num_tiles_y: u32,
     /// Owned buffer sliced to the codestream region
     source_data: OwnedBuffer,
-    /// Byte offset of codestream start within the original file (for tile_byte_ranges)
+    /// Byte offset of codestream start within the original file (for `tile_index`)
     codestream_file_offset: usize,
     /// STAC-aligned roles (e.g., "data")
-    roles: Vec<String>,
+    roles: Vec<crate::Role>,
     /// Per-image metadata
     metadata: Arc<J2KMetadataProvider>,
     /// Number of resolution levels available in the codestream
@@ -82,7 +84,7 @@ impl J2KImageAssetProvider {
         num_tiles_y: u32,
         source_data: OwnedBuffer,
         codestream_file_offset: usize,
-        roles: Vec<String>,
+        roles: Vec<crate::Role>,
         metadata: Arc<J2KMetadataProvider>,
         num_resolution_levels: u32,
         codec: Arc<dyn J2KCodec>,
@@ -117,7 +119,7 @@ impl J2KImageAssetProvider {
     ///
     /// The SOT scan reads across the whole codestream. For a `Remote` source the
     /// bytes are fetched (via `try_slice`) rather than assumed resident; this
-    /// path only runs when a caller requests `tile_byte_ranges` (a bulk-read
+    /// path only runs when a caller requests `tile_index` (a bulk-read
     /// optimization) and the header carried no TLM table.
     fn ensure_tile_part_table(&self) -> Result<&TilePartOffsetTable, CodecError> {
         if let Some(table) = self.tile_part_table.get() {
@@ -128,6 +130,30 @@ impl J2KImageAssetProvider {
         let _ = self.tile_part_table.set(table);
         Ok(self.tile_part_table.get().unwrap())
     }
+}
+
+/// Groups a tile-part table into a `TileIndex`: one chunk per tile, its parts in
+/// codestream order (`Fragments` when a tile has several), offsets shifted by `base`.
+pub(crate) fn tile_index_from_parts(
+    table: &TilePartOffsetTable,
+    num_tiles_x: u32,
+    base: u64,
+) -> Option<TileIndex> {
+    if num_tiles_x == 0 {
+        return None;
+    }
+    let mut parts: std::collections::BTreeMap<u32, Vec<(u64, u64)>> = Default::default();
+    for entry in table {
+        parts
+            .entry(entry.tile_index as u32)
+            .or_default()
+            .push((base + entry.offset, entry.length));
+    }
+    let mut index = TileIndex::new(false);
+    for (tile, ranges) in parts {
+        index.insert(tile / num_tiles_x, tile % num_tiles_x, None, &ranges);
+    }
+    index.non_empty()
 }
 
 // =============================================================================
@@ -151,14 +177,15 @@ impl AssetMetadata for J2KImageAssetProvider {
         "image/jp2"
     }
 
-    fn roles(&self) -> &[String] {
+    fn roles(&self) -> &[crate::Role] {
         &self.roles
     }
 
-    fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
+    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
         Err(CodecError::Unsupported(
             "raw_asset() not supported for J2K; use get_block()".to_string(),
-        ))
+        )
+        .into())
     }
 
     fn metadata(&self) -> Arc<dyn MetadataProvider> {
@@ -176,7 +203,7 @@ impl ImageAssetProvider for J2KImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> Result<bool, CodecError> {
+    ) -> crate::Result<bool> {
         Ok(resolution_level < self.num_resolution_levels
             && block_row < self.num_tiles_y
             && block_col < self.num_tiles_x)
@@ -188,10 +215,10 @@ impl ImageAssetProvider for J2KImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
+    ) -> crate::Result<DlTensor> {
         // Validate resolution level
         if resolution_level >= self.num_resolution_levels {
-            return Err(CodecError::InvalidResolutionLevel(resolution_level));
+            return Err(CodecError::InvalidResolutionLevel(resolution_level).into());
         }
 
         // Validate block coordinates
@@ -200,7 +227,8 @@ impl ImageAssetProvider for J2KImageAssetProvider {
                 block_row,
                 block_col,
                 resolution_level,
-            ));
+            )
+            .into());
         }
 
         // Compute tile index (row-major order)
@@ -218,35 +246,13 @@ impl ImageAssetProvider for J2KImageAssetProvider {
             .codec
             .decode_tile_source(&self.source_data, tile_index, &params)?;
 
-        let bps = self.pixel_type.bytes_per_pixel();
-        let band_size = (result.width * result.height) as usize * bps;
-
-        // Handle band subsetting
-        let requested_bands = match bands {
-            Some(b) => b.to_vec(),
-            None => (0..self.num_bands).collect(),
-        };
-        let num_out_bands = requested_bands.len() as u32;
-
-        // If all bands requested in order, return the full buffer
-        if requested_bands.len() == self.num_bands as usize
-            && requested_bands
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| b == i as u32)
-        {
-            return Ok((result.data, [num_out_bands, result.height, result.width]));
-        }
-
-        // Band subsetting: extract only requested bands
-        let mut output = Vec::with_capacity(requested_bands.len() * band_size);
-        for &band in &requested_bands {
-            let start = band as usize * band_size;
-            let end = start + band_size;
-            output.extend_from_slice(&result.data[start..end]);
-        }
-
-        Ok((output, [num_out_bands, result.height, result.width]))
+        select_bands(
+            &result.data,
+            [self.num_bands, result.height, result.width],
+            self.pixel_type,
+            bands,
+        )
+        .map_err(Into::into)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -289,25 +295,16 @@ impl ImageAssetProvider for J2KImageAssetProvider {
         0.0
     }
 
-    fn tile_byte_ranges(&self) -> Option<std::collections::HashMap<(u32, u32), Vec<(u64, u64)>>> {
+    fn tile_index(&self) -> Option<TileIndex> {
         let table = self.ensure_tile_part_table().ok()?;
-        let base_offset = self.codestream_file_offset as u64;
-        let mut ranges: std::collections::HashMap<(u32, u32), Vec<(u64, u64)>> =
-            std::collections::HashMap::new();
-        for entry in table {
-            let row = entry.tile_index as u32 / self.num_tiles_x;
-            let col = entry.tile_index as u32 % self.num_tiles_x;
-            ranges
-                .entry((row, col))
-                .or_default()
-                .push((base_offset + entry.offset, entry.length));
-        }
-        Some(ranges)
+        tile_index_from_parts(table, self.num_tiles_x, self.codestream_file_offset as u64)
     }
 
-    fn codec_configuration(&self) -> Option<std::collections::HashMap<String, Vec<u8>>> {
-        let mut config = std::collections::HashMap::new();
-        config.insert("main_header".to_string(), self.decode_header.clone());
-        Some(config)
+    fn codec_config(&self) -> Option<CodecConfig> {
+        Some(CodecConfig::new(Params::J2k(J2kParams {
+            main_header: Some(self.decode_header.clone()),
+            resolution_level: 0,
+            pixel_type: Some(self.pixel_type),
+        })))
     }
 }

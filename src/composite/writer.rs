@@ -9,7 +9,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::CodecError;
-use crate::traits::{AssetProvider, DatasetWriter, MetadataProvider};
+use crate::role::Role;
+use crate::traits::{AssetProvider, DatasetWriterImpl, MetadataProvider};
 
 /// Parse an overview key like `image:N:overview:M` into `(parent_key, level)`.
 ///
@@ -40,9 +41,9 @@ fn parse_overview_key(key: &str) -> Option<(&str, u32)> {
 /// asset key. Non-overview assets go to the base writer.
 pub struct CompositeDatasetWriter {
     /// Base writer for non-overview assets (first path)
-    base_writer: Box<dyn DatasetWriter>,
+    base_writer: Box<dyn DatasetWriterImpl>,
     /// Per-level R-set writers, sorted by ascending level
-    rset_writers: Vec<(u32, Box<dyn DatasetWriter>)>,
+    rset_writers: Vec<(u32, Box<dyn DatasetWriterImpl>)>,
     /// Dataset-level metadata, forwarded to all inner writers
     metadata: Option<Arc<dyn MetadataProvider>>,
     /// All asset keys seen so far (for duplicate detection)
@@ -59,9 +60,9 @@ impl CompositeDatasetWriter {
     /// # Arguments
     /// * `base_writer` - The base dataset writer (for the primary output file)
     /// * `rset_writers` - Vec of (overview_level, writer) pairs for R-set files
-    pub fn new(
-        base_writer: Box<dyn DatasetWriter>,
-        mut rset_writers: Vec<(u32, Box<dyn DatasetWriter>)>,
+    pub(crate) fn new(
+        base_writer: Box<dyn DatasetWriterImpl>,
+        mut rset_writers: Vec<(u32, Box<dyn DatasetWriterImpl>)>,
     ) -> Self {
         rset_writers.sort_by_key(|(level, _)| *level);
         Self {
@@ -74,14 +75,14 @@ impl CompositeDatasetWriter {
     }
 }
 
-impl DatasetWriter for CompositeDatasetWriter {
+impl DatasetWriterImpl for CompositeDatasetWriter {
     fn add_asset(
         &mut self,
         key: &str,
         provider: AssetProvider,
         title: &str,
         description: &str,
-        roles: &[String],
+        roles: &[Role],
     ) -> Result<(), CodecError> {
         if self.closed {
             return Err(CodecError::Io(std::io::Error::other(
@@ -139,8 +140,8 @@ impl DatasetWriter for CompositeDatasetWriter {
 }
 
 // SAFETY: CompositeDatasetWriter is Send + Sync because:
-// - base_writer: Box<dyn DatasetWriter> is Send + Sync (trait bound on DatasetWriter)
-// - rset_writers: Vec<(u32, Box<dyn DatasetWriter>)> is Send + Sync
+// - base_writer: Box<dyn DatasetWriterImpl> is Send + Sync (trait bound on DatasetWriter)
+// - rset_writers: Vec<(u32, Box<dyn DatasetWriterImpl>)> is Send + Sync
 // - metadata: Option<Arc<dyn MetadataProvider>> is Send + Sync
 // - asset_keys: HashSet<String> is Send + Sync
 // - closed: bool is Send + Sync
@@ -150,6 +151,8 @@ unsafe impl Sync for CompositeDatasetWriter {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::tensor::DlTensor;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -201,11 +204,11 @@ mod tests {
         fn media_type(&self) -> &str {
             "application/octet-stream"
         }
-        fn roles(&self) -> &[String] {
+        fn roles(&self) -> &[crate::Role] {
             &[]
         }
-        fn raw_asset(&self) -> Result<Vec<u8>, CodecError> {
-            Ok(vec![])
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            Ok(bytes::Bytes::new())
         }
         fn metadata(&self) -> Arc<dyn MetadataProvider> {
             Arc::new(MockMetadataProvider)
@@ -218,7 +221,7 @@ mod tests {
             _block_row: u32,
             _block_col: u32,
             _resolution_level: u32,
-        ) -> Result<bool, CodecError> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
         fn get_block(
@@ -227,8 +230,9 @@ mod tests {
             _block_col: u32,
             _resolution_level: u32,
             _bands: Option<&[u32]>,
-        ) -> Result<(Vec<u8>, [u32; 3]), CodecError> {
-            Ok((vec![0u8; 1], [1, 1, 1]))
+        ) -> crate::Result<DlTensor> {
+            DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
+                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1
@@ -280,14 +284,14 @@ mod tests {
         }
     }
 
-    impl DatasetWriter for MockDatasetWriter {
+    impl DatasetWriterImpl for MockDatasetWriter {
         fn add_asset(
             &mut self,
             key: &str,
             _provider: AssetProvider,
             _title: &str,
             _description: &str,
-            _roles: &[String],
+            _roles: &[Role],
         ) -> Result<(), CodecError> {
             self.log
                 .lock()
@@ -326,10 +330,10 @@ mod tests {
     fn build_writer(levels: &[u32]) -> (CompositeDatasetWriter, Arc<Mutex<Vec<String>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let base = MockDatasetWriter::new("base", log.clone());
-        let rset_writers: Vec<(u32, Box<dyn DatasetWriter>)> = levels
+        let rset_writers: Vec<(u32, Box<dyn DatasetWriterImpl>)> = levels
             .iter()
             .map(|&lvl| {
-                let w: Box<dyn DatasetWriter> =
+                let w: Box<dyn DatasetWriterImpl> =
                     MockDatasetWriter::new(&format!("rset_{}", lvl), log.clone());
                 (lvl, w)
             })

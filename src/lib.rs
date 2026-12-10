@@ -11,9 +11,11 @@ pub mod assembly;
 mod bindings;
 pub mod bitpack;
 pub mod buffered;
+pub mod codec;
 pub mod composite;
 pub mod dted;
 mod error;
+mod format;
 pub mod j2k;
 pub mod jbp;
 #[cfg(feature = "libjpeg-turbo")]
@@ -21,11 +23,18 @@ pub mod jpeg;
 pub mod owned_buffer;
 pub mod parser;
 pub mod png;
+mod reader;
 pub mod remote;
+mod role;
+mod sink;
+mod source;
+pub mod tensor;
 #[cfg(feature = "libtiff")]
 pub mod tiff;
 mod traits;
 mod types;
+mod window;
+mod writer;
 
 pub use bindings::{
     PyAssetProvider, PyBufferedDataAssetProvider, PyBufferedImageAssetProvider,
@@ -38,12 +47,24 @@ pub use buffered::{
     BufferedTextAssetProvider, MemoryImageConfig,
 };
 pub use composite::{CompositeDatasetReader, OverviewAssetWrapper};
+#[doc(hidden)]
+pub use error::ErrorDetail;
+pub use error::{Error, ErrorKind, Result};
+pub use format::Format;
 pub use owned_buffer::OwnedBuffer;
+pub use reader::DatasetReader;
+pub use remote::RangeReader;
+pub use role::Role;
+pub use sink::{ByteSink, SinkOutput, StreamWriter};
+pub use source::ByteSource;
+pub use tensor::DlTensor;
 pub use traits::{
-    AssetMetadata, AssetProvider, DataAssetProvider, DatasetReader, DatasetWriter,
-    GraphicsAssetProvider, ImageAssetProvider, MetadataProvider, TextAssetProvider,
+    AssetMetadata, AssetProvider, DataAssetProvider, GraphicsAssetProvider, ImageAssetProvider,
+    MetadataProvider, TextAssetProvider,
 };
 pub use types::{AssetType, PixelType};
+pub use window::Window;
+pub use writer::DatasetWriter;
 
 /// Python module for aws.osml.io._io
 #[pymodule]

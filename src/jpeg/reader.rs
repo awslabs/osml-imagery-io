@@ -14,20 +14,19 @@ use std::sync::Arc;
 use serde_json::json;
 
 use crate::error::CodecError;
+use crate::format::JPEG_SOI;
 use crate::jpeg::ffi::TjDecompressor;
 use crate::jpeg::image::JPEGImageAssetProvider;
 use crate::jpeg::metadata::JPEGMetadataProvider;
 use crate::owned_buffer::OwnedBuffer;
+use crate::role::Role;
 use crate::traits::asset::AssetMetadata;
 use crate::traits::asset::AssetProvider;
 use crate::traits::metadata::MetadataProvider;
-use crate::traits::reader::DatasetReader;
+use crate::traits::reader::DatasetReaderImpl;
 use crate::types::AssetType;
 
 use super::sys::TJSAMP_GRAY;
-
-/// JPEG SOI (Start of Image) marker.
-const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
 
 /// JPEG dataset reader implementing the `DatasetReader` trait.
 ///
@@ -120,7 +119,7 @@ impl JPEGDatasetReader {
             height as u32,
             num_bands,
             buffer,
-            vec!["data".to_string()],
+            vec![crate::Role::DATA],
             metadata.clone(),
         );
 
@@ -135,7 +134,7 @@ impl JPEGDatasetReader {
 // DatasetReader Implementation
 // =============================================================================
 
-impl DatasetReader for JPEGDatasetReader {
+impl DatasetReaderImpl for JPEGDatasetReader {
     fn get_asset(&self, key: &str) -> Result<AssetProvider, CodecError> {
         match &self.image_asset {
             Some(asset) if asset.key() == key => Ok(AssetProvider::Image(
@@ -145,11 +144,7 @@ impl DatasetReader for JPEGDatasetReader {
         }
     }
 
-    fn get_asset_keys(
-        &self,
-        asset_type: Option<AssetType>,
-        roles: Option<&[String]>,
-    ) -> Vec<String> {
+    fn get_asset_keys(&self, asset_type: Option<AssetType>, roles: Option<&[Role]>) -> Vec<String> {
         match asset_type {
             None | Some(AssetType::Image) => match &self.image_asset {
                 Some(asset) => {
@@ -268,11 +263,11 @@ mod tests {
     /// same pixels as the resident path.
     #[test]
     fn test_remote_construction_and_decode_matches_resident() {
-        use crate::remote::{FakeReader, HeaderAwarePolicy, StreamFetcher};
+        use crate::remote::{FakeReader, HeaderAwarePolicy, RangeFetcher};
 
         let (jpeg_data, _src) = make_jpeg(16, 16, 3, 95);
 
-        let fetcher = StreamFetcher::with_policy(
+        let fetcher = RangeFetcher::with_policy(
             Box::new(FakeReader::new(jpeg_data.clone())),
             Box::new(HeaderAwarePolicy::new(0)),
         );
@@ -283,7 +278,8 @@ mod tests {
             .as_image()
             .unwrap()
             .get_block(0, 0, 0, None)
-            .unwrap();
+            .unwrap()
+            .into_test_parts();
 
         let resident = JPEGDatasetReader::from_buffer(OwnedBuffer::from_vec(jpeg_data)).unwrap();
         let (res_px, res_shape) = resident
@@ -292,7 +288,8 @@ mod tests {
             .as_image()
             .unwrap()
             .get_block(0, 0, 0, None)
-            .unwrap();
+            .unwrap()
+            .into_test_parts();
 
         assert_eq!(remote_shape, res_shape);
         assert_eq!(remote_px, res_px);
@@ -334,7 +331,7 @@ mod tests {
         assert_eq!(image.num_bits_per_pixel(), 8);
         assert_eq!(image.num_resolution_levels(), 1);
 
-        let (data, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 16, 16]);
         assert_eq!(data.len(), 16 * 16);
     }
@@ -357,7 +354,7 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
         assert_eq!(image.num_bands(), 3);
 
-        let (data, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 16, 16]);
         assert_eq!(data.len(), 3 * 16 * 16);
     }
@@ -396,10 +393,16 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         let err = image.get_block(1, 0, 0, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidBlockCoordinates(1, 0, 0)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidBlockCoordinates(1, 0, 0)
+        ));
 
         let err = image.get_block(0, 1, 0, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidBlockCoordinates(0, 1, 0)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidBlockCoordinates(0, 1, 0)
+        ));
     }
 
     #[test]
@@ -410,7 +413,10 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         let err = image.get_block(0, 0, 1, None).unwrap_err();
-        assert!(matches!(err, CodecError::InvalidResolutionLevel(1)));
+        assert!(matches!(
+            CodecError::from(err),
+            CodecError::InvalidResolutionLevel(1)
+        ));
     }
 
     #[test]
@@ -434,16 +440,22 @@ mod tests {
         let image = asset.as_image().expect("expected Image variant");
 
         // Get all bands first for reference
-        let (all_data, _) = image.get_block(0, 0, 0, None).unwrap();
+        let (all_data, _) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         let band_size = 8 * 8;
 
         // Request only band 0
-        let (data, shape) = image.get_block(0, 0, 0, Some(&[0])).unwrap();
+        let (data, shape) = image
+            .get_block(0, 0, 0, Some(&[0]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [1, 8, 8]);
         assert_eq!(data, &all_data[..band_size]);
 
         // Request bands in reverse order
-        let (data, shape) = image.get_block(0, 0, 0, Some(&[2, 0])).unwrap();
+        let (data, shape) = image
+            .get_block(0, 0, 0, Some(&[2, 0]))
+            .unwrap()
+            .into_test_parts();
         assert_eq!(shape, [2, 8, 8]);
         assert_eq!(&data[..band_size], &all_data[band_size * 2..band_size * 3]);
         assert_eq!(&data[band_size..], &all_data[..band_size]);
@@ -464,7 +476,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("expected Image variant");
 
-        let (data, _) = image.get_block(0, 0, 0, None).unwrap();
+        let (data, _) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         for (i, &pixel) in data.iter().enumerate() {
             assert!(
                 (pixel as i32 - 128).abs() < 10,
@@ -496,7 +508,7 @@ mod tests {
         let asset = reader.get_asset("image:0").unwrap();
         let image = asset.as_image().expect("expected Image variant");
 
-        let (data, shape) = image.get_block(0, 0, 0, None).unwrap();
+        let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [3, 8, 8]);
 
         // In BSQ format: first npix bytes = R band, next npix = G band, last npix = B band
