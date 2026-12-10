@@ -34,7 +34,7 @@ the format (NITF, TIFF/GeoTIFF, PNG, etc.) and returns a `DatasetReader` or `Dat
 ```python
 from aws.osml.io import IO
 
-# Read mode — format auto-detected from extension
+# Read mode — format auto-detected from the file header (or extension)
 with IO.open(["image.ntf"], "r") as dataset:
     print(type(dataset))  # DatasetReader
 
@@ -88,8 +88,24 @@ imsave(buffer, data, format="jpeg")
 
 ### The `format` parameter
 
-When working with streams, the library cannot infer the image format from a file
-extension. The `format` parameter is **required** for all stream operations:
+When reading, `IO.open()` detects the format from the file's header bytes (its "magic
+number"), falling back to the file extension. Detection works for streams as well as
+paths, and the header outranks a wrong extension. Passing `format` overrides
+detection:
+
+```python
+# Format detected from the header
+with IO.open(io.BytesIO(data), "r") as dataset:
+    ...
+
+# Format given explicitly
+with IO.open(io.BytesIO(data), "r", format="png") as dataset:
+    ...
+```
+
+When **writing** to a stream there is no extension to infer from, so `format` is
+required. The convenience functions (`imread`, `imsave`, `iminfo`, `tiles`) still
+require `format` for every stream:
 
 ```python
 # Raises ValueError — no format specified
@@ -103,7 +119,7 @@ For the full list of accepted format strings, see [Choosing the Output
 Format](image-assets-writing.md#choosing-the-output-format) — the same strings are
 accepted on read and write.
 
-When using file paths, `format` remains optional — the library infers it from the
+When writing to a file path, `format` remains optional — the library infers it from the
 file extension. Recognized NITF extensions include `.ntf`, `.nitf`, `.nsif`, `.nsf`,
 and `.hr1` through `.hr8` (High Resolution Elevation products).
 

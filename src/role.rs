@@ -81,12 +81,13 @@ impl Role {
         };
         match level {
             Some(0) => Err(CodecError::InvalidInput(format!(
-                "invalid role '{self}': overview level must be positive (0 is the base)"
+                "Invalid role '{self}': overview level must be positive (0 is the base)"
             ))
             .into()),
             Some(n) => Ok(Routing::Overview(n)),
             None => Err(CodecError::InvalidInput(format!(
-                "invalid role '{self}': expected 'overview:N' with positive integer N"
+                "Invalid overview level in role '{self}': expected 'overview:N' with \
+                 positive integer N"
             ))
             .into()),
         }

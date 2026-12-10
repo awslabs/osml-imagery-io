@@ -15,9 +15,9 @@ use bytes::Bytes;
 use memmap2::Mmap;
 
 use crate::error::CodecError;
-use crate::format::Format;
+use crate::format::{Format, SNIFF_LEN};
 use crate::owned_buffer::OwnedBuffer;
-use crate::remote::{HeaderAwarePolicy, RangeFetcher, RangeReader};
+use crate::remote::{HeaderAwarePolicy, RangeFetcher, RangeReader, DEFAULT_HEADER_LEN};
 
 /// The bytes of one file to read: a local path, in-memory bytes, or a
 /// caller-supplied [`RangeReader`].
@@ -40,6 +40,8 @@ use crate::remote::{HeaderAwarePolicy, RangeFetcher, RangeReader};
 #[non_exhaustive]
 pub struct ByteSource {
     kind: SourceKind,
+    /// File name for a nameless source (see [`ByteSource::named`]).
+    name: Option<String>,
 }
 
 enum SourceKind {
@@ -51,24 +53,105 @@ enum SourceKind {
 impl ByteSource {
     /// A local file, memory-mapped when opened.
     pub fn path(p: impl AsRef<Path>) -> Self {
-        Self {
-            kind: SourceKind::Path(p.as_ref().to_path_buf()),
-        }
+        Self::of(SourceKind::Path(p.as_ref().to_path_buf()))
     }
 
     /// In-memory bytes. `Vec<u8>`, [`Bytes`], and `&'static [u8]` convert
     /// without copying.
     pub fn bytes(b: impl Into<Bytes>) -> Self {
-        Self {
-            kind: SourceKind::Bytes(b.into()),
-        }
+        Self::of(SourceKind::Bytes(b.into()))
     }
 
     /// A caller-supplied transport, read on demand.
     pub fn ranged(r: impl RangeReader + 'static) -> Self {
-        Self {
-            kind: SourceKind::Ranged(Box::new(r)),
+        Self::of(SourceKind::Ranged(Box::new(r)))
+    }
+
+    /// Gives the source a file name, such as the object-store key or URL a
+    /// [`ranged`](ByteSource::ranged) reader fetches from.
+    ///
+    /// The name is used as a path's would be: its extension is the
+    /// format-detection fallback when the header is not recognized, and an
+    /// R-set suffix (`image.ntf.r2`) infers the file's role in a multi-file
+    /// dataset (see [`OpenOptions`](crate::OpenOptions)). It also lets a
+    /// ranged source tune its header prefetch to the format before the first
+    /// request. A [`path`](ByteSource::path) source is already named; naming it
+    /// overrides the path for these purposes only.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    fn of(kind: SourceKind) -> Self {
+        Self { kind, name: None }
+    }
+
+    /// The name used for detection and role inference: the explicit
+    /// [`named`](ByteSource::named) name, else a path source's path.
+    pub(crate) fn name(&self) -> Option<String> {
+        match (&self.name, &self.kind) {
+            (Some(n), _) => Some(n.clone()),
+            (None, SourceKind::Path(p)) => Some(p.to_string_lossy().into_owned()),
+            (None, _) => None,
         }
+    }
+
+    /// Resolve the source into the buffer a reader is built from, and the
+    /// format to read it as.
+    ///
+    /// An `explicit` format is used as given. Otherwise the format is detected:
+    /// magic bytes ([`Format::sniff`]) first, then the name's extension
+    /// ([`Format::from_path`]). Sniffing reads the first
+    /// [`SNIFF_LEN`](crate::format::SNIFF_LEN) bytes, which a ranged source
+    /// fetches as part of its header prefetch, so detection costs no extra
+    /// request. A ranged source tunes that prefetch to the extension's format
+    /// when it has one, and otherwise uses the largest hint (64 KiB).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the format's feature is compiled out (checked before
+    /// any byte is read when the format is explicit), `InvalidFormat` if no
+    /// format can be determined, plus the source's own I/O errors.
+    pub(crate) fn resolve(
+        self,
+        explicit: Option<Format>,
+    ) -> Result<(Format, OwnedBuffer), CodecError> {
+        if let Some(format) = explicit {
+            format.ensure_supported()?;
+            return Ok((format, self.into_buffer(format)?));
+        }
+
+        let name = self.name();
+        let by_name = name.as_deref().and_then(Format::from_path);
+        let buffer = match self.kind {
+            SourceKind::Ranged(reader) => {
+                // The name's format, when known, sets the prefetch exactly as an
+                // explicit format would; otherwise prefetch the largest header.
+                match by_name {
+                    Some(f) => Self::of(SourceKind::Ranged(reader)).into_buffer(f)?,
+                    None => OwnedBuffer::from_remote(RangeFetcher::with_policy(
+                        reader,
+                        Box::new(HeaderAwarePolicy::new(DEFAULT_HEADER_LEN)),
+                    )),
+                }
+            }
+            kind => Self::of(kind).into_buffer(Format::Tiff)?,
+        };
+
+        let head = buffer.read_range(0, buffer.len().min(SNIFF_LEN))?;
+        let format = Format::sniff(&head).or(by_name).ok_or_else(|| {
+            CodecError::InvalidFormat(match &name {
+                Some(n) => format!(
+                    "cannot determine the format of '{n}': the file header and \
+                     extension are not recognized"
+                ),
+                None => "cannot determine the format: the file header is not \
+                         recognized; give the format explicitly"
+                    .to_string(),
+            })
+        })?;
+        format.ensure_supported()?;
+        Ok((format, buffer))
     }
 
     /// Resolve the source into the buffer a `format` reader is built from.
@@ -165,9 +248,7 @@ impl From<&str> for ByteSource {
 
 impl From<String> for ByteSource {
     fn from(p: String) -> Self {
-        Self {
-            kind: SourceKind::Path(PathBuf::from(p)),
-        }
+        Self::of(SourceKind::Path(PathBuf::from(p)))
     }
 }
 
@@ -179,9 +260,7 @@ impl From<&Path> for ByteSource {
 
 impl From<PathBuf> for ByteSource {
     fn from(p: PathBuf) -> Self {
-        Self {
-            kind: SourceKind::Path(p),
-        }
+        Self::of(SourceKind::Path(p))
     }
 }
 

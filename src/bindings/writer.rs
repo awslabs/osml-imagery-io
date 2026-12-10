@@ -16,8 +16,11 @@ use crate::bindings::{
     PyImageAssetProvider, PyMetadataProvider, PyTextAssetProvider,
 };
 use crate::error::CodecError;
+#[cfg(test)]
 use crate::sink::SinkCommit;
-use crate::traits::{AssetProvider, DatasetWriterImpl};
+use crate::traits::AssetProvider;
+#[cfg(test)]
+use crate::traits::DatasetWriterImpl;
 use crate::writer::DatasetWriter;
 
 /// Provides write access to geospatial datasets.
@@ -61,7 +64,10 @@ impl PyDatasetWriter {
     /// `close()` closes it (committing the upload) after the format writer
     /// finalizes, and a failed write — or dropping the writer unclosed —
     /// discards it instead. A caller-supplied stream's sink leaves the stream
-    /// open either way; a local path's sink is a file.
+    /// open either way; a local path's sink is a file. Production code builds
+    /// the [`DatasetWriter`] through `crate::CreateOptions` and uses
+    /// [`new`](Self::new).
+    #[cfg(test)]
     pub(crate) fn with_sinks(inner: Box<dyn DatasetWriterImpl>, sinks: Vec<SinkCommit>) -> Self {
         Self::new(DatasetWriter::with_sinks(inner, sinks))
     }

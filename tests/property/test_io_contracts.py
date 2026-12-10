@@ -113,10 +113,16 @@ class TestFormatAutoDetection:
             assert hasattr(asset, 'key'), "Asset should have 'key' property"
             assert hasattr(asset, 'media_type'), "Asset should have 'media_type' property"
 
-    def test_open_rejects_unsupported_extension(self):
-        """Test that IO.open() rejects files with unsupported extensions."""
+    def test_open_rejects_unsupported_extension(self, tmp_path):
+        """Test that IO.open() rejects files with unsupported extensions.
+
+        The header is sniffed before the extension is consulted, so the file
+        must exist for the format error to be the one reported.
+        """
+        path = tmp_path / "unknown.bmp"
+        path.write_bytes(b"BM not a supported format")
         with pytest.raises(Exception) as exc_info:
-            IO.open(["nonexistent.bmp"], "r")
+            IO.open([str(path)], "r")
 
         assert "Unsupported" in str(exc_info.value) or "format" in str(exc_info.value).lower()
 

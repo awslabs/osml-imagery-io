@@ -24,7 +24,6 @@ pub(crate) const DTED_UHL: &[u8; 3] = b"UHL";
 
 /// Number of leading bytes [`Format::sniff`] needs to recognize every format.
 /// Read detection fetches this many bytes before sniffing.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SNIFF_LEN: usize = 16;
 
 /// TIFF byte order, from the 4-byte TIFF / BigTIFF header.
@@ -133,6 +132,28 @@ impl Format {
             Format::Jpeg => "jpeg",
             Format::Png => "png",
             Format::Dted => "dted",
+        }
+    }
+}
+
+impl Format {
+    /// `Unsupported`, naming the missing cargo feature, when this format's
+    /// reader and writer are compiled out.
+    pub(crate) fn ensure_supported(self) -> Result<(), CodecError> {
+        let missing: Option<(&str, &str)> = match self {
+            #[cfg(not(feature = "libtiff"))]
+            Format::Tiff => Some(("TIFF", "libtiff")),
+            #[cfg(not(feature = "openjpeg"))]
+            Format::Jpeg2000 => Some(("JPEG 2000", "openjpeg")),
+            #[cfg(not(feature = "libjpeg-turbo"))]
+            Format::Jpeg => Some(("JPEG", "libjpeg-turbo")),
+            _ => None,
+        };
+        match missing {
+            Some((what, feature)) => Err(CodecError::Unsupported(format!(
+                "{what} support not enabled (built without the '{feature}' feature)"
+            ))),
+            None => Ok(()),
         }
     }
 }

@@ -16,9 +16,10 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use crate::bindings::metadata::json_value_to_py;
 use crate::parser::writer::WriteValue;
 use crate::parser::{
-    AccessError, ConversionError, FieldDefinition, FieldType, LoadError, StructureAccessor,
-    StructureDefinition, StructureRegistry, StructureWriter, Value, WriteError,
+    AccessError, ConversionError, LoadError, StructureAccessor, StructureDefinition,
+    StructureRegistry, StructureWriter, Value, WriteError,
 };
+use crate::structures::FieldDescription;
 
 // ==================== Error Conversion ====================
 
@@ -452,7 +453,7 @@ impl PyStructureDefinition {
     /// Ordered list of field names defined in this structure.
     #[getter]
     fn field_names(&self) -> Vec<String> {
-        self.inner.fields.iter().map(|f| f.id.clone()).collect()
+        self.inner.field_names()
     }
 
     /// Number of fields in this structure.
@@ -491,16 +492,16 @@ impl PyStructureDefinition {
         let result = PyDict::new(py);
 
         let fields = PyList::empty(py);
-        for field in &self.inner.fields {
-            fields.append(field_descriptor(py, field, &self.inner)?)?;
+        for field in self.inner.describe_fields() {
+            fields.append(field_descriptor(py, &field)?)?;
         }
         result.set_item("fields", fields)?;
 
         let types = PyDict::new(py);
-        for (name, nested) in &self.inner.types {
+        for (name, nested) in self.inner.describe_types() {
             let nested_fields = PyList::empty(py);
-            for field in &nested.fields {
-                nested_fields.append(field_descriptor(py, field, nested)?)?;
+            for field in &nested {
+                nested_fields.append(field_descriptor(py, field)?)?;
             }
             types.set_item(name, nested_fields)?;
         }
@@ -544,8 +545,7 @@ impl PyStructureDefinition {
         strict: Option<bool>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let fields = python_dict_to_json(values)?;
-        let bytes =
-            crate::parser::codec::encode_fields(&self.inner, &fields, strict.unwrap_or(false))?;
+        let bytes = self.inner.encode(&fields, strict.unwrap_or(false))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
@@ -572,10 +572,7 @@ impl PyStructureDefinition {
         data: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let bytes = extract_bytes(data)?;
-        // Local `types` cover all current TRE KSY files (every nested type is
-        // defined in the same file), so no registry is threaded through. See
-        // DESIGN_TRE_ROUND_TRIP_TESTING.md Open Question 1.
-        let fields = crate::parser::codec::decode_fields(&self.inner, &bytes, None);
+        let fields = self.inner.decode(&bytes);
         let dict = PyDict::new(py);
         for (key, value) in &fields {
             dict.set_item(key, json_value_to_py(py, value)?)?;
@@ -983,42 +980,20 @@ fn extract_bytes(data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     }
 }
 
-/// Build a per-field descriptor dict for [`PyStructureDefinition::describe`].
-///
-/// Reads classification directly off the parser's [`FieldDefinition`] so the
-/// result reflects how the parser loaded the field, not how the source YAML
-/// spelled it. `parent` is the structure the field belongs to (the top-level
-/// definition or a nested type), used to report whether a `TypeRef` resolves
-/// against the local `types` map.
+/// The Python dict for one field description (see
+/// :meth:`StructureDefinition.describe`).
 fn field_descriptor<'py>(
     py: Python<'py>,
-    field: &FieldDefinition,
-    parent: &StructureDefinition,
+    field: &FieldDescription,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("id", &field.id)?;
-
-    let (kind, width, type_name, type_resolved): (&str, Option<u8>, Option<String>, Option<bool>) =
-        match &field.field_type {
-            FieldType::String => ("string", None, None, None),
-            FieldType::Bytes => ("bytes", None, None, None),
-            FieldType::UnsignedInt(w) => ("uint", Some(*w), None, None),
-            FieldType::SignedInt(w) => ("sint", Some(*w), None, None),
-            FieldType::Float(w) => ("float", Some(*w), None, None),
-            FieldType::TypeRef(name) => (
-                "typeref",
-                None,
-                Some(name.clone()),
-                Some(parent.types.contains_key(name)),
-            ),
-        };
-
-    d.set_item("kind", kind)?;
-    d.set_item("width", width)?;
-    d.set_item("type_name", type_name)?;
-    d.set_item("type_resolved", type_resolved)?;
-    d.set_item("conditional", field.condition.is_some())?;
-    d.set_item("repeated", field.repeat.is_some())?;
+    d.set_item("kind", field.kind.name())?;
+    d.set_item("width", field.width)?;
+    d.set_item("type_name", &field.type_name)?;
+    d.set_item("type_resolved", field.type_resolved)?;
+    d.set_item("conditional", field.conditional)?;
+    d.set_item("repeated", field.repeated)?;
     Ok(d)
 }
 

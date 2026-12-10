@@ -32,7 +32,7 @@ mod policy;
 
 pub use cache::RangeCache;
 pub use fetcher::{RangeFetcher, RangeReader};
-pub use policy::{HeaderAwarePolicy, PrefetchPolicy};
+pub use policy::{HeaderAwarePolicy, PrefetchPolicy, DEFAULT_HEADER_LEN};
 
 /// In-memory fake [`RangeReader`] with a call log, re-exported for use by other
 /// modules' `#[cfg(test)]` code (e.g. `owned_buffer` `Remote`-backing tests).
