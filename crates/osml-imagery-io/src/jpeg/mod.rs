@@ -39,14 +39,14 @@ pub use comrat::JpegComrat;
 
 // Standalone reader/writer types
 pub use image::JPEGImageAssetProvider;
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 pub use reader::JPEGDatasetReader;
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 pub use writer::JPEGDatasetWriter;
 
 // FFI bindings (feature-gated)
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 mod sys;
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 pub(crate) mod ffi;

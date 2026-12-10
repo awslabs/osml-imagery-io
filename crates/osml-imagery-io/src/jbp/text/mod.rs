@@ -28,12 +28,14 @@
 //! ```
 
 mod encoding;
+#[cfg(feature = "nitf")]
 mod facade;
 
 pub use encoding::{decode_and_normalize, encode_with_crlf, normalize_line_endings};
+#[cfg(feature = "nitf")]
 pub use facade::TextSubheaderFacade;
 
-#[cfg(test)]
+#[cfg(all(feature = "nitf", test))]
 mod tests {
 
     use crate::parser::{StructureAccessor, StructureRegistry};

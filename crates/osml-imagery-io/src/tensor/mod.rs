@@ -50,7 +50,7 @@ use dlpack::{
     DLPackVersion, DLTensor, DLPACK_FLAG_BITMASK_IS_COPIED, DLPACK_FLAG_BITMASK_READ_ONLY,
 };
 
-type Result<T> = std::result::Result<T, CodecError>;
+type Result<T> = crate::Result<T>;
 
 /// Alignment, in bytes, of every pixel buffer the library allocates (Arrow's
 /// recommended alignment, and AVX-512's).
@@ -232,7 +232,7 @@ impl DlTensor {
     /// Whether `DLPACK_FLAG_BITMASK_IS_COPIED` is set: the buffer is a copy made solely
     /// for this consumer (by the producer, or by import normalization), so it aliases no
     /// memory anyone else holds.
-    pub(crate) fn is_copied(&self) -> bool {
+    pub fn is_copied(&self) -> bool {
         self.flags() & DLPACK_FLAG_BITMASK_IS_COPIED != 0
     }
 
@@ -240,7 +240,10 @@ impl DlTensor {
     /// borrows it (the Python binding's numpy view). Writing through it is sound only
     /// when the tensor is on the CPU and not read-only, and only while no Rust borrow of
     /// the data is live.
-    pub(crate) fn raw_data_ptr(&self) -> *mut u8 {
+    ///
+    /// **Not part of the semver-stable API.**
+    #[doc(hidden)]
+    pub fn raw_data_ptr(&self) -> *mut u8 {
         self.data_ptr()
     }
 
@@ -668,7 +671,8 @@ unsafe fn import(foreign: Foreign) -> Result<DlTensor> {
                 v.major,
                 v.minor,
                 dlpack::DLPACK_MAJOR_VERSION
-            )));
+            ))
+            .into());
         }
     }
 
@@ -830,8 +834,8 @@ unsafe fn copy_to_compact(
 
 // ── Helpers ─────────────────────────────────────────────────────────────────────────
 
-fn invalid(msg: impl Into<String>) -> CodecError {
-    CodecError::InvalidInput(msg.into())
+fn invalid(msg: impl Into<String>) -> crate::Error {
+    CodecError::InvalidInput(msg.into()).into()
 }
 
 fn pixel_type_of(dtype: DLDataType) -> PixelType {

@@ -67,46 +67,18 @@ impl fmt::Debug for DatasetReader {
     }
 }
 
-/// `From<FormatReader>` for the format readers that are still public.
-macro_rules! from_format_reader {
-    ($($(#[$attr:meta])* $ty:ty),* $(,)?) => {$(
-        $(#[$attr])*
-        impl From<$ty> for DatasetReader {
-            fn from(reader: $ty) -> Self {
-                Self(Box::new(reader))
-            }
-        }
-    )*};
-}
-
-from_format_reader!(
-    crate::jbp::JBPDatasetReader,
-    #[cfg(feature = "libtiff")]
-    crate::tiff::TIFFDatasetReader,
-    crate::j2k::J2KDatasetReader,
-    #[cfg(feature = "libjpeg-turbo")]
-    crate::jpeg::JPEGDatasetReader,
-    crate::png::PNGDatasetReader,
-    crate::dted::DTEDDatasetReader,
-    crate::composite::CompositeDatasetReader,
-);
-
-#[cfg(test)]
+#[cfg(all(test, feature = "dted"))]
 mod tests {
     use super::*;
     use crate::error::{CodecError, ErrorKind};
-    use crate::owned_buffer::OwnedBuffer;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn dted_fixture() -> DatasetReader {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/data/unit/dted-16x16-1band-int16.dt1"
+            "/../../data/unit/dted-16x16-1band-int16.dt1"
         );
-        let buf = OwnedBuffer::from_vec(std::fs::read(path).unwrap());
-        crate::dted::DTEDDatasetReader::from_buffer(buf)
-            .unwrap()
-            .into()
+        crate::open(std::path::Path::new(path)).unwrap()
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Build script for osml-imagery-io.
 //!
 //! This script handles:
-//! 1. Generating the built-in structure definitions table from `data/structures/`
+//! 1. Generating the built-in structure definitions table from `structures/`
 //! 2. Finding and linking to native libraries like OpenJPEG and libtiff
 
 fn main() {
@@ -17,18 +17,23 @@ fn main() {
     }
 
     // Dynamic linking path for local development
-    #[cfg(feature = "openjpeg")]
+    #[cfg(feature = "jpeg2000")]
     {
         configure_openjpeg();
     }
 
-    #[cfg(feature = "libtiff")]
+    #[cfg(feature = "tiff")]
     {
         configure_libtiff();
     }
+
+    #[cfg(feature = "jpeg")]
+    {
+        configure_libjpeg_turbo();
+    }
 }
 
-/// Scan `data/structures/` for `.ksy` files and generate a Rust source file
+/// Scan `structures/` for `.ksy` files and generate a Rust source file
 /// that embeds them all via `include_str!`. The generated file is written to
 /// `$OUT_DIR/builtin_definitions.rs` and included by `src/parser/builtins.rs`.
 ///
@@ -41,7 +46,7 @@ fn generate_builtin_definitions() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
 
-    let structures_dir = Path::new(&manifest_dir).join("data").join("structures");
+    let structures_dir = Path::new(&manifest_dir).join("structures");
 
     // Collect all .ksy files recursively
     let mut ksy_files: Vec<(String, String)> = Vec::new(); // (name, relative_path)
@@ -59,7 +64,7 @@ fn generate_builtin_definitions() {
     .unwrap();
     writeln!(
         code,
-        "// Embeds {} .ksy structure definitions from data/structures/.",
+        "// Embeds {} .ksy structure definitions from structures/.",
         ksy_files.len()
     )
     .unwrap();
@@ -70,7 +75,7 @@ fn generate_builtin_definitions() {
         let unix_path = rel_path.replace('\\', "/");
         writeln!(
             code,
-            "    (\"{}\", include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data/structures/{}\"))),",
+            "    (\"{}\", include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/structures/{}\"))),",
             name, unix_path
         )
         .unwrap();
@@ -81,7 +86,7 @@ fn generate_builtin_definitions() {
     std::fs::write(&dest, code).expect("Failed to write builtin_definitions.rs");
 
     // Tell Cargo to re-run if any .ksy file changes or is added/removed
-    println!("cargo:rerun-if-changed=data/structures");
+    println!("cargo:rerun-if-changed=structures");
     if structures_dir.exists() {
         rerun_if_changed_recursive(&structures_dir);
     }
@@ -143,6 +148,7 @@ fn rerun_if_changed_recursive(dir: &std::path::Path) {
 /// Panics with a descriptive error if any required env var is unset or a `.a` file is missing.
 #[cfg(feature = "static")]
 fn configure_static_linking() {
+    let mut args: Vec<String> = Vec::new();
     let openjp2_root = required_env("DEP_OPENJP2_ROOT", "OpenJPEG");
     let jpeg_root = required_env("DEP_JPEG_ROOT", "libjpeg-turbo");
     let tiff_root = required_env("DEP_TIFF_ROOT", "libtiff");
@@ -195,8 +201,8 @@ fn configure_static_linking() {
         // that are only called indirectly via libtiff's codec dispatch table.
         // force_load OpenJPEG to keep encode functions that are only called
         // through FFI declarations and would otherwise be stripped by the linker.
-        println!("cargo:rustc-link-arg=-Wl,-force_load,{}", tiff_lib);
-        println!("cargo:rustc-link-arg=-Wl,-force_load,{}", openjp2_lib);
+        link_arg(&mut args, format!("-Wl,-force_load,{}", tiff_lib));
+        link_arg(&mut args, format!("-Wl,-force_load,{}", openjp2_lib));
     }
     #[cfg(target_os = "macos")]
     {
@@ -227,10 +233,10 @@ fn configure_static_linking() {
         // for x86_64-unknown-linux-gnu since Rust 1.90 — resolves archive members
         // order-independently and masks the bug, so x86_64 wheels linked correctly
         // while cross-compiled aarch64 wheels (GNU ld) shipped broken.
-        println!("cargo:rustc-link-arg=-Wl,--whole-archive");
-        println!("cargo:rustc-link-arg={}", tiff_lib);
-        println!("cargo:rustc-link-arg={}", openjp2_lib);
-        println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");
+        link_arg(&mut args, "-Wl,--whole-archive".to_string());
+        link_arg(&mut args, tiff_lib.clone());
+        link_arg(&mut args, openjp2_lib.clone());
+        link_arg(&mut args, "-Wl,--no-whole-archive".to_string());
 
         for lib in [
             find_static_lib(&lerc_root, "Lerc"),
@@ -239,18 +245,34 @@ fn configure_static_linking() {
             find_static_lib(&jpeg_root, "turbojpeg"),
             find_static_lib(&jpeg_root, "jpeg"),
         ] {
-            println!("cargo:rustc-link-arg={}", lib);
+            link_arg(&mut args, lib);
         }
 
         // Transitive dependencies of libtiff and LERC. `--no-as-needed` keeps the
         // DT_NEEDED entries even though the references come from archives that the
         // linker has already consumed.
-        println!("cargo:rustc-link-arg=-Wl,--no-as-needed");
-        println!("cargo:rustc-link-arg=-lz");
-        println!("cargo:rustc-link-arg=-llzma");
-        println!("cargo:rustc-link-arg=-lstdc++");
-        println!("cargo:rustc-link-arg=-Wl,--as-needed");
+        link_arg(&mut args, "-Wl,--no-as-needed".to_string());
+        link_arg(&mut args, "-lz".to_string());
+        link_arg(&mut args, "-llzma".to_string());
+        link_arg(&mut args, "-lstdc++".to_string());
+        link_arg(&mut args, "-Wl,--as-needed".to_string());
     }
+    // `rustc-link-arg` applies only to this package's own targets, so the
+    // Python extension module (another package) would link without these
+    // flags. Hand them on as `links` metadata; its build script re-emits them.
+    println!("cargo:static-link-args={}", args.join(LINK_ARG_SEP));
+}
+
+/// Separator for the `static-link-args` metadata (never in a path or flag).
+#[cfg(feature = "static")]
+const LINK_ARG_SEP: &str = "\x1f";
+
+/// Emits one `rustc-link-arg` for this package's targets and records it in
+/// `args` for dependents.
+#[cfg(feature = "static")]
+fn link_arg(args: &mut Vec<String>, arg: String) {
+    println!("cargo:rustc-link-arg={arg}");
+    args.push(arg);
 }
 
 /// Read a required environment variable, panicking with a helpful message if unset.
@@ -301,7 +323,7 @@ fn find_static_lib(root: &str, name: &str) -> String {
     );
 }
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 fn configure_openjpeg() {
     // Try pkg-config first (works on most Unix systems)
     if try_pkg_config() {
@@ -321,7 +343,7 @@ fn configure_openjpeg() {
     eprintln!("  Fedora:  dnf install openjpeg2-devel");
 }
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 fn try_pkg_config() -> bool {
     // Check if pkg-config is available
     match std::process::Command::new("pkg-config")
@@ -361,7 +383,7 @@ fn try_pkg_config() -> bool {
     false
 }
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 fn try_system_library() -> bool {
     // Check conda environment first
     if let Ok(conda_prefix) = std::env::var("CONDA_PREFIX") {
@@ -411,7 +433,7 @@ fn try_system_library() -> bool {
     true
 }
 
-#[cfg(feature = "libtiff")]
+#[cfg(feature = "tiff")]
 fn configure_libtiff() {
     // Try pkg-config first (works on most Unix systems)
     if try_pkg_config_libtiff() {
@@ -431,7 +453,7 @@ fn configure_libtiff() {
     eprintln!("  Fedora:  dnf install libtiff-devel");
 }
 
-#[cfg(feature = "libtiff")]
+#[cfg(feature = "tiff")]
 fn try_pkg_config_libtiff() -> bool {
     match std::process::Command::new("pkg-config")
         .args(["--exists", "libtiff-4"])
@@ -463,7 +485,7 @@ fn try_pkg_config_libtiff() -> bool {
     false
 }
 
-#[cfg(feature = "libtiff")]
+#[cfg(feature = "tiff")]
 fn try_system_library_libtiff() -> bool {
     // Check conda environment first
     if let Ok(conda_prefix) = std::env::var("CONDA_PREFIX") {
@@ -510,4 +532,44 @@ fn try_system_library_libtiff() -> bool {
     // Last resort: just try to link and let the linker find it
     println!("cargo:rustc-link-lib=tiff");
     true
+}
+
+/// Adds a search path for libjpeg-turbo. The libraries themselves are named by
+/// `#[link]` attributes in `src/jpeg/sys.rs`, so only the directory is needed
+/// here. Without this, a `jpeg`-only build relied on the libtiff search path.
+#[cfg(feature = "jpeg")]
+fn configure_libjpeg_turbo() {
+    if let Ok(output) = std::process::Command::new("pkg-config")
+        .args(["--libs-only-L", "libturbojpeg"])
+        .output()
+    {
+        if output.status.success() {
+            for flag in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+                if let Some(path) = flag.strip_prefix("-L") {
+                    println!("cargo:rustc-link-search=native={}", path);
+                }
+            }
+            return;
+        }
+    }
+
+    let conda = std::env::var("CONDA_PREFIX").map(|p| format!("{p}/lib"));
+    let candidates = conda.iter().map(String::as_str).chain([
+        "/usr/local/lib",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/opt/homebrew/lib",
+        "/opt/homebrew/opt/jpeg-turbo/lib",
+        "/usr/local/opt/jpeg-turbo/lib",
+    ]);
+    for dir in candidates {
+        let dir_path = std::path::Path::new(dir);
+        if ["libturbojpeg.dylib", "libturbojpeg.so", "libturbojpeg.a"]
+            .iter()
+            .any(|f| dir_path.join(f).exists())
+        {
+            println!("cargo:rustc-link-search=native={}", dir);
+            return;
+        }
+    }
 }

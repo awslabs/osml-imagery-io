@@ -33,12 +33,14 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::tensor::dlpack::{
+use osml_imagery_io::tensor::dlpack::{
     DLDataType, DLDataTypeCode, DLDevice, DLDeviceType, DLManagedTensor, DLManagedTensorVersioned,
     DLPackVersion, DLTensor, DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION,
 };
-use crate::tensor::DlTensor;
-use crate::types::PixelType;
+use osml_imagery_io::tensor::DlTensor;
+use osml_imagery_io::PixelType;
+
+use crate::error::to_py_err;
 
 const VERSIONED: &CStr = c"dltensor_versioned";
 const USED_VERSIONED: &CStr = c"used_dltensor_versioned";
@@ -72,7 +74,7 @@ pub(crate) fn tensor_to_numpy(py: Python<'_>, tensor: DlTensor) -> PyResult<Py<P
         .pixel_type()
         .ok_or_else(|| PyValueError::new_err("tensor dtype has no pixel type"))?;
     // Fails with InvalidInput (ValueError) for a non-CPU tensor.
-    tensor.as_bytes()?;
+    tensor.as_bytes().map_err(to_py_err)?;
     let descr = match ty {
         PixelType::UInt8 => u8::get_dtype(py),
         PixelType::Int8 => i8::get_dtype(py),
@@ -313,7 +315,7 @@ fn take_capsule(capsule: &Bound<'_, PyAny>) -> PyResult<DlTensor> {
         // SAFETY: `wrapped` is a live versioned tensor whose ownership we hold; its
         // deleter attaches to the interpreter, so it is callable from any thread. The
         // producer contract (§DLPack) is that it does not mutate the memory meanwhile.
-        Ok(DlTensor::from_raw(wrapped)?)
+        DlTensor::from_raw(wrapped).map_err(to_py_err)
     }
 }
 

@@ -1,0 +1,64 @@
+[package]
+name = "osml-imagery-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Geospatial image format codecs (NITF, GeoTIFF) for the OversightML ecosystem"
+readme = "../../README.md"
+keywords = ["geospatial", "nitf", "geotiff", "imagery", "remote-sensing"]
+categories = ["multimedia::images", "science::geo"]
+# Lets the static-mode link flags reach dependents (see build.rs).
+links = "osml_imagery_io_native"
+
+[lib]
+name = "osml_imagery_io"
+
+[features]
+default = ["tiff", "jpeg2000", "jpeg", "png", "dted", "nitf"]
+# One feature per format. Each gates the format's reader and writer together
+# with the native library it needs. Names are capabilities, not
+# implementations, so a library swap stays invisible at the feature level.
+#
+# TIFF/COG reader and writer (libtiff, which also links libjpeg-turbo for
+# JPEG-in-TIFF and the compression libraries).
+tiff = []
+# JPEG 2000 codestreams and JP2 files (OpenJPEG). Also enables NITF IC=C8/M8.
+jpeg2000 = []
+# JPEG files (libjpeg-turbo). Also enables NITF IC=C3/M3.
+jpeg = []
+# 12-bit JPEG (requires a separately compiled libjpeg12). Unfinished: the
+# encode/decode scaffolding is present but not wired into codec dispatch.
+jpeg-12bit = ["jpeg"]
+# PNG reader and writer (pure Rust).
+png = ["dep:png"]
+# DTED reader and writer.
+dted = []
+# NITF/NSIF container and the embedded .ksy structure definitions.
+nitf = ["dep:serde", "dep:serde_yaml"]
+# Static linking of prebuilt native libraries (CI release builds). Replaced by
+# vendored builds in a later release.
+static = []
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json.workspace = true
+serde_yaml = { workspace = true, optional = true }
+thiserror.workspace = true
+memmap2.workspace = true
+png = { workspace = true, optional = true }
+rayon.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+criterion.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "decode_benchmarks"
+harness = false
+required-features = ["tiff", "jpeg2000", "jpeg", "png", "dted", "nitf"]

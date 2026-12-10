@@ -43,7 +43,7 @@ const ALL_TYPES: [PixelType; 9] = [
 #[derive(Clone, Copy, Debug)]
 enum Fmt {
     Nitf(char),
-    #[cfg_attr(not(feature = "libtiff"), allow(dead_code))]
+    #[cfg_attr(not(feature = "tiff"), allow(dead_code))]
     Tiff,
     Png,
 }
@@ -52,7 +52,7 @@ impl Fmt {
     fn supports(self, ty: PixelType, bands: u32) -> bool {
         match self {
             Fmt::Nitf(_) => true,
-            Fmt::Tiff => cfg!(feature = "libtiff") && ty != PixelType::Complex64,
+            Fmt::Tiff => cfg!(feature = "tiff") && ty != PixelType::Complex64,
             Fmt::Png => matches!(ty, PixelType::UInt8 | PixelType::UInt16) && bands != 2,
         }
     }
@@ -74,9 +74,9 @@ fn mutate(bytes: &mut [u8]) {
 fn write(fmt: Fmt, path: &Path, provider: Arc<dyn ImageAssetProvider>) -> Result<(), CodecError> {
     let mut writer: Box<dyn DatasetWriterImpl> = match fmt {
         Fmt::Nitf(_) => Box::new(JBPDatasetWriter::new(path, NitfFormat::Nitf21)?),
-        #[cfg(feature = "libtiff")]
+        #[cfg(feature = "tiff")]
         Fmt::Tiff => Box::new(crate::tiff::TIFFDatasetWriter::new(path)?),
-        #[cfg(not(feature = "libtiff"))]
+        #[cfg(not(feature = "tiff"))]
         Fmt::Tiff => unreachable!("filtered by Fmt::supports"),
         Fmt::Png => Box::new(PNGDatasetWriter::new(path)?),
     };
@@ -94,9 +94,9 @@ fn read(fmt: Fmt, path: &Path) -> Arc<dyn ImageAssetProvider> {
     let buffer = OwnedBuffer::from_vec(std::fs::read(path).unwrap());
     let reader: Box<dyn DatasetReaderImpl> = match fmt {
         Fmt::Nitf(_) => Box::new(JBPDatasetReader::from_buffer(buffer).unwrap()),
-        #[cfg(feature = "libtiff")]
+        #[cfg(feature = "tiff")]
         Fmt::Tiff => Box::new(crate::tiff::TIFFDatasetReader::from_buffer(buffer).unwrap()),
-        #[cfg(not(feature = "libtiff"))]
+        #[cfg(not(feature = "tiff"))]
         Fmt::Tiff => unreachable!(),
         Fmt::Png => Box::new(PNGDatasetReader::from_buffer(buffer).unwrap()),
     };
@@ -267,7 +267,7 @@ fn nitf_every_pixel_type_every_imode() {
     }
 }
 
-#[cfg(feature = "libtiff")]
+#[cfg(feature = "tiff")]
 #[test]
 fn tiff_every_supported_pixel_type() {
     for ty in ALL_TYPES.into_iter().filter(|&t| t != PixelType::Complex64) {
@@ -359,12 +359,9 @@ fn nitf_complex64_on_disk_layout() {
 fn public_read_modify_write_through_newtypes() {
     use crate::{DatasetReader, DatasetWriter, Role};
 
-    let open = |path: &Path| -> DatasetReader {
-        let buffer = OwnedBuffer::from_vec(std::fs::read(path).unwrap());
-        JBPDatasetReader::from_buffer(buffer).unwrap().into()
-    };
+    let open = |path: &Path| -> DatasetReader { crate::open(path).unwrap() };
     let input =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("data/unit/nitf21-8x8-1band-8bit-nc.ntf");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/unit/nitf21-8x8-1band-8bit-nc.ntf");
     let reader = open(&input);
     let key = reader.get_asset_keys(None, Some(&[Role::DATA])).remove(0);
     let src = reader.get_asset(&key).unwrap().into_image().unwrap();
@@ -380,13 +377,13 @@ fn public_read_modify_write_through_newtypes() {
 
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.ntf");
-    let mut w: DatasetWriter = JBPDatasetWriter::new(&out, NitfFormat::Nitf21)
-        .unwrap()
-        .into();
+    let mut w: DatasetWriter = crate::create(out.as_path(), crate::Format::Nitf).unwrap();
     w.add_asset(&key, dst.into(), "Title", "Description", [Role::DATA])
         .unwrap();
-    // A format writer that owns its file has no sinks to report.
-    assert!(w.close().unwrap().is_empty());
+    assert_eq!(
+        w.close().unwrap(),
+        vec![crate::SinkOutput::Path(out.clone())]
+    );
 
     let back = open(&out).get_asset(&key).unwrap().into_image().unwrap();
     let got = back.get_block(0, 0, 0, None).unwrap();

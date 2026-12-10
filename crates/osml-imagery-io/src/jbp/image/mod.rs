@@ -15,49 +15,73 @@
 //! - [`validation`] - Image subheader validation rules
 //! - [`mask`] - Image Data Mask support for masked images
 
+#[cfg(feature = "nitf")]
 pub mod builder;
+#[cfg(feature = "nitf")]
 pub mod decoder;
+#[cfg(feature = "nitf")]
 pub mod encoder;
+#[cfg(feature = "nitf")]
 pub mod facade;
+#[cfg(feature = "nitf")]
 pub mod interleave;
+#[cfg(feature = "nitf")]
 pub mod j2k_decoder;
+#[cfg(feature = "nitf")]
 pub mod j2k_encoder;
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(all(feature = "nitf", feature = "jpeg"))]
 pub mod jpeg_decoder;
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(all(feature = "nitf", feature = "jpeg"))]
 pub mod jpeg_encoder;
+#[cfg(feature = "nitf")]
 pub mod mask;
+#[cfg(feature = "nitf")]
 pub mod nc_decoder;
+#[cfg(feature = "nitf")]
 pub mod nc_encoder;
+#[cfg(feature = "nitf")]
 pub mod pixel;
 pub mod types;
+#[cfg(feature = "nitf")]
 pub mod validation;
 
+#[cfg(feature = "nitf")]
 pub use builder::{BandInfoBuilder, ImageSubheaderBuilder};
+#[cfg(feature = "nitf")]
 pub use decoder::{create_block_decoder, swap_be_to_ne, BlockDecoder};
+#[cfg(feature = "nitf")]
 pub use encoder::{create_block_encoder, swap_ne_to_be, BlockEncoder, TileAssembler};
+#[cfg(feature = "nitf")]
 pub use facade::{BandInfoFacade, ImageSubheaderFacade};
+#[cfg(feature = "nitf")]
 pub use interleave::{convert, from_band_sequential, to_band_sequential};
+#[cfg(feature = "nitf")]
 pub use j2k_decoder::Jpeg2000BlockDecoder;
+#[cfg(feature = "nitf")]
 pub use j2k_encoder::Jpeg2000BlockEncoder;
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(all(feature = "nitf", feature = "jpeg"))]
 pub use jpeg_decoder::JpegNitfBlockDecoder;
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(all(feature = "nitf", feature = "jpeg"))]
 pub use jpeg_decoder::{JpegBlockDecoder, JpegColorSpace};
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(all(feature = "nitf", feature = "jpeg"))]
 pub use jpeg_encoder::JpegBlockEncoder;
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(all(feature = "nitf", feature = "jpeg"))]
 pub use jpeg_encoder::JpegNitfBlockEncoder;
+#[cfg(feature = "nitf")]
 pub use mask::{ImageDataMask, EMPTY_BLOCK_OFFSET};
+#[cfg(feature = "nitf")]
 pub use nc_decoder::UncompressedBlockDecoder;
+#[cfg(feature = "nitf")]
 pub use nc_encoder::UncompressedBlockEncoder;
 pub use types::{
     ImageRepresentation, InterleaveMode, LookUpTable, PixelJustification, PixelValueType,
 };
+#[cfg(feature = "nitf")]
 pub use validation::{
     ImageValidationCode, ImageValidationResult, ImageValidator, ValidationSeverity,
 };
 
+#[cfg(feature = "nitf")]
 /// Check if an IC (Image Compression) value indicates a masked image.
 ///
 /// Masked IC values have a block mask table preceding the image data,
@@ -85,6 +109,7 @@ pub fn is_masked_ic(ic: &str) -> bool {
     )
 }
 
+#[cfg(feature = "nitf")]
 /// Get the non-masked equivalent of a masked IC value.
 ///
 /// Converts a masked IC value to its non-masked counterpart.
@@ -124,6 +149,7 @@ pub fn unmask_ic(ic: &str) -> &str {
     }
 }
 
+#[cfg(feature = "nitf")]
 /// Get the masked equivalent of a non-masked IC value.
 ///
 /// Converts a non-masked IC value to its masked counterpart.
@@ -163,7 +189,7 @@ pub fn mask_ic(ic: &str) -> &str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "nitf", test))]
 mod tests {
     use super::*;
 

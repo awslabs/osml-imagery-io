@@ -1,6 +1,6 @@
 # Data-Driven Binary Parser
 
-This document describes the data-driven binary parser infrastructure in `src/parser/`. The parser uses declarative YAML-based structure definitions inspired by [Kaitai Struct](https://kaitai.io/) to parse and write binary data without hardcoding format details.
+This document describes the data-driven binary parser infrastructure in `crates/osml-imagery-io/src/parser/`. The parser uses declarative YAML-based structure definitions inspired by [Kaitai Struct](https://kaitai.io/) to parse and write binary data without hardcoding format details.
 
 ## Relationship to Kaitai Struct
 
@@ -411,7 +411,7 @@ The registry manages loading and caching of structure definitions:
 
 ```rust
 let mut registry = StructureRegistry::new();
-registry.add_search_path("data/structures/tre");
+registry.add_search_path("crates/osml-imagery-io/structures/tre");
 
 // Get definition (loads from search paths and caches)
 let def = registry.get("TRE_GEOLOB");

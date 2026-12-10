@@ -88,7 +88,7 @@ impl ByteSource {
 
     /// The name used for detection and role inference: the explicit
     /// [`named`](ByteSource::named) name, else a path source's path.
-    pub(crate) fn name(&self) -> Option<String> {
+    pub fn name(&self) -> Option<String> {
         match (&self.name, &self.kind) {
             (Some(n), _) => Some(n.clone()),
             (None, SourceKind::Path(p)) => Some(p.to_string_lossy().into_owned()),

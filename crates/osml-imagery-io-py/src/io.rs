@@ -2,7 +2,7 @@
 //!
 //! Everything that is not type translation — format detection, R-set assembly
 //! and role routing, writer selection, prefetch hints — lives in core
-//! (`crate::io`). This module turns Python's `paths` / `mode` / `format` /
+//! (`osml_imagery_io::io`). This module turns Python's `paths` / `mode` / `format` /
 //! `roles` / `filesystem` into sources and sinks:
 //!
 //! | Python | Core |
@@ -17,9 +17,10 @@ use pyo3::exceptions::{PyIOError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
-use crate::bindings::stream::{probe_fsspec_refs, PyReadStream, PyWriteStream};
-use crate::bindings::{PyDatasetReader, PyDatasetWriter};
-use crate::{ByteSink, ByteSource, CreateOptions, Format, OpenOptions};
+use crate::error::to_py_err;
+use crate::stream::{probe_fsspec_refs, PyReadStream, PyWriteStream};
+use crate::{PyDatasetReader, PyDatasetWriter};
+use osml_imagery_io::{ByteSink, ByteSource, CreateOptions, Format, OpenOptions};
 
 /// Accepts a single string, a list of strings, a single file-like object,
 /// or a list of file-like objects from Python.
@@ -299,7 +300,7 @@ impl IO {
                 "Unsupported format: 'jbp' is read-only; write 'nitf' or 'nsif'",
             ));
         }
-        let format: Option<Format> = format.map(str::parse).transpose()?;
+        let format: Option<Format> = format.map(str::parse).transpose().map_err(to_py_err)?;
         match mode {
             "r" => {
                 let reader = open_reader(py, entries, format, roles, filesystem)?;
@@ -356,7 +357,7 @@ fn open_reader(
             None => opts.source(source),
         };
     }
-    Ok(PyDatasetReader::new(opts.open()?))
+    Ok(PyDatasetReader::new(opts.open().map_err(to_py_err)?))
 }
 
 /// Creates the dataset for writing: one [`ByteSink`] per entry, with roles
@@ -401,7 +402,7 @@ fn create_writer(
             None => opts.sink(sink),
         };
     }
-    Ok(PyDatasetWriter::new(opts.create()?))
+    Ok(PyDatasetWriter::new(opts.create().map_err(to_py_err)?))
 }
 
 /// A local path with any `file://` prefix removed.
@@ -670,8 +671,8 @@ fn validate_writable_stream(py: Python<'_>, stream_obj: &Py<PyAny>) -> PyResult<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sink::open_sink;
-    use crate::types::AssetType;
+    use crate::test_support::write_png;
+    use osml_imagery_io::AssetType;
 
     #[test]
     fn test_local_path_strips_file_scheme() {
@@ -718,7 +719,7 @@ mod tests {
     fn test_paths_arg_extract_invalid_type() {
         // A Python int should produce an error
         Python::attach(|py| {
-            crate::bindings::test_support::import_fsspec(py);
+            crate::test_support::import_fsspec(py);
             let py_int = 42i64.into_pyobject(py).unwrap();
             let any_ref = py_int.as_any();
             let result = PathsArg::extract(any_ref.as_borrowed());
@@ -1030,11 +1031,13 @@ class LoggingStream:
     // =========================================================================
 
     #[test]
-    #[cfg(feature = "libtiff")]
     fn test_remote_tiff_stream_reads_without_full_download() {
         // A seekable, sized TIFF stream is read through range reads: no single
         // read covers the whole file and less than the file is read in total.
-        let tiff_path = "data/unit/tiff-256x256-1band-8bit-tiled-deflate.tif";
+        let tiff_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/unit/tiff-256x256-1band-8bit-tiled-deflate.tif"
+        );
         let file_bytes = std::fs::read(tiff_path).unwrap();
         let file_len = file_bytes.len();
 
@@ -1082,13 +1085,17 @@ class LoggingStream:
     #[test]
     fn test_source_for_remote_url_is_named_and_ranged() {
         Python::attach(|py| {
-            crate::bindings::test_support::import_fsspec(py);
+            crate::test_support::import_fsspec(py);
             let fs = py
                 .import("fsspec")
                 .unwrap()
                 .call_method1("filesystem", ("memory",))
                 .unwrap();
-            let data = std::fs::read("data/unit/nitf21-8x8-1band-8bit-nc.ntf").unwrap();
+            let data = std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/unit/nitf21-8x8-1band-8bit-nc.ntf"
+            ))
+            .unwrap();
             fs.call_method1("pipe", ("/src-reader/img.ntf.r1", PyBytes::new(py, &data)))
                 .unwrap();
             let source = source_for_path(py, "memory://src-reader/img.ntf.r1", None).unwrap();
@@ -1107,8 +1114,10 @@ class LoggingStream:
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("src-writer.png");
             let sink = sink_for_path(py, path.to_str().unwrap(), None).unwrap();
-            let (_out, commit) = open_sink(sink).unwrap();
-            assert_eq!(commit.finish().unwrap(), crate::SinkOutput::Path(path));
+            assert_eq!(
+                write_png(sink),
+                vec![osml_imagery_io::SinkOutput::Path(path)]
+            );
         });
     }
 
@@ -1117,11 +1126,10 @@ class LoggingStream:
     #[test]
     fn test_sink_for_remote_url() {
         Python::attach(|py| {
-            crate::bindings::test_support::import_fsspec(py);
+            crate::test_support::import_fsspec(py);
             let sink = sink_for_path(py, "memory://src-writer/out.png", None).unwrap();
             assert_eq!(sink.name().as_deref(), Some("memory://src-writer/out.png"));
-            let (_out, commit) = open_sink(sink).unwrap();
-            assert_eq!(commit.finish().unwrap(), crate::SinkOutput::Writer);
+            assert_eq!(write_png(sink), vec![osml_imagery_io::SinkOutput::Writer]);
             let fs = py
                 .import("fsspec")
                 .unwrap()
@@ -1141,7 +1149,7 @@ class LoggingStream:
     #[test]
     fn test_sink_for_explicit_filesystem() {
         Python::attach(|py| {
-            crate::bindings::test_support::import_fsspec(py);
+            crate::test_support::import_fsspec(py);
             let fs = py
                 .import("fsspec")
                 .unwrap()
@@ -1149,8 +1157,7 @@ class LoggingStream:
                 .unwrap();
             let sink = sink_for_path(py, "src-writer-fs.png", Some(&fs)).unwrap();
             assert_eq!(format!("{sink:?}"), "ByteSink::Writer(..)");
-            let (_out, commit) = open_sink(sink).unwrap();
-            assert_eq!(commit.finish().unwrap(), crate::SinkOutput::Writer);
+            assert_eq!(write_png(sink), vec![osml_imagery_io::SinkOutput::Writer]);
         });
     }
 
@@ -1158,7 +1165,11 @@ class LoggingStream:
     #[test]
     fn test_io_open_stream_detects_format_on_read_only() {
         Python::attach(|py| {
-            let data = std::fs::read("data/unit/nitf21-8x8-1band-8bit-nc.ntf").unwrap();
+            let data = std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/unit/nitf21-8x8-1band-8bit-nc.ntf"
+            ))
+            .unwrap();
             let bytes_io = py.import("io").unwrap().getattr("BytesIO").unwrap();
             let stream = bytes_io.call1((PyBytes::new(py, &data),)).unwrap();
             let reader = IO::open(py, PathsArg::Stream(stream.unbind()), "r", None, None, None);

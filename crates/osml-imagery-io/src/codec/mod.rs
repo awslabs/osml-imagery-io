@@ -41,7 +41,10 @@
 //! JPEG 2000 edge tiles are stored at their true size and decode at it.
 
 mod config;
-#[cfg(test)]
+#[doc(hidden)]
+pub mod legacy;
+#[cfg(all(test, feature = "nitf", feature = "png", feature = "dted"))]
+// fixtures span these formats
 pub(crate) mod tests;
 
 use std::collections::BTreeMap;
@@ -53,7 +56,7 @@ use crate::tensor::DlTensor;
 pub use config::{CodecConfig, CodecKind};
 pub(crate) use config::{DtedParams, J2kParams, JbpRawParams, JpegParams, Params, TiffParams};
 // Named only by the JPEG decoder and its binding, both behind `libjpeg-turbo`.
-#[cfg_attr(not(feature = "libjpeg-turbo"), allow(unused_imports))]
+#[cfg_attr(not(all(feature = "jpeg", feature = "nitf")), allow(unused_imports))]
 pub(crate) use config::JpegColor;
 
 /// One chunk's coordinates in a [`TileIndex`].
@@ -114,6 +117,7 @@ impl ChunkLocation {
         self.ranges().iter().map(|r| r.end - r.start).sum()
     }
 
+    #[cfg_attr(not(feature = "nitf"), allow(dead_code))] // NITF segment offsets only
     fn offset_by(self, base: u64) -> Self {
         let shift = |r: Range<u64>| r.start + base..r.end + base;
         match self {
@@ -213,6 +217,7 @@ impl TileIndex {
     }
 
     /// The index with every offset shifted by `base` (segment- to file-relative).
+    #[cfg_attr(not(feature = "nitf"), allow(dead_code))]
     pub(crate) fn offset_by(self, base: u64) -> Self {
         TileIndex {
             band_separated: self.band_separated,
@@ -251,44 +256,77 @@ pub(crate) fn decode_chunk(config: &CodecConfig, bytes: &[u8]) -> Result<DlTenso
     match config.params() {
         Params::J2k(p) => decode_j2k(p, bytes),
         Params::Jpeg(p) => decode_jpeg(p, bytes),
-        Params::JbpRaw(p) => crate::jbp::image::nc_decoder::decode_raw_chunk(p, bytes),
+        Params::JbpRaw(p) => decode_jbp_raw(p, bytes),
         Params::Tiff(p) => decode_tiff(p, bytes),
-        Params::Dted(p) => crate::dted::decode_dted_chunk(p, bytes),
+        Params::Dted(p) => decode_dted(p, bytes),
     }
 }
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "nitf")]
+fn decode_jbp_raw(p: &JbpRawParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    crate::jbp::image::nc_decoder::decode_raw_chunk(p, bytes)
+}
+
+#[cfg(not(feature = "nitf"))]
+fn decode_jbp_raw(_: &JbpRawParams, _: &[u8]) -> Result<DlTensor, CodecError> {
+    Err(CodecError::Unsupported(
+        "uncompressed NITF block decoding requires the nitf feature".into(),
+    ))
+}
+
+#[cfg(feature = "dted")]
+fn decode_dted(p: &DtedParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
+    crate::dted::decode_dted_chunk(p, bytes)
+}
+
+#[cfg(not(feature = "dted"))]
+fn decode_dted(_: &DtedParams, _: &[u8]) -> Result<DlTensor, CodecError> {
+    Err(CodecError::Unsupported(
+        "DTED tile decoding requires the dted feature".into(),
+    ))
+}
+
+#[cfg(feature = "jpeg2000")]
 fn decode_j2k(p: &J2kParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
     crate::j2k::decode_j2k_chunk(p, bytes)
 }
 
-#[cfg(not(feature = "openjpeg"))]
+#[cfg(not(feature = "jpeg2000"))]
 fn decode_j2k(_: &J2kParams, _: &[u8]) -> Result<DlTensor, CodecError> {
     Err(CodecError::Unsupported(
-        "JPEG 2000 decoding requires the openjpeg feature".into(),
+        "JPEG 2000 decoding requires the jpeg2000 feature".into(),
     ))
 }
 
-#[cfg(feature = "libjpeg-turbo")]
+// A JPEG chunk is a JPEG-compressed NITF block (IC = C3/M3), so it needs
+// the NITF block decoder as well as libjpeg-turbo.
+#[cfg(all(feature = "jpeg", feature = "nitf"))]
 fn decode_jpeg(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
     crate::jbp::image::jpeg_decoder::decode_jpeg_chunk(p, bytes)
 }
 
-#[cfg(not(feature = "libjpeg-turbo"))]
+#[cfg(not(feature = "jpeg"))]
 fn decode_jpeg(_: &JpegParams, _: &[u8]) -> Result<DlTensor, CodecError> {
     Err(CodecError::Unsupported(
-        "JPEG decoding requires the libjpeg-turbo feature".into(),
+        "JPEG decoding requires the jpeg feature".into(),
     ))
 }
 
-#[cfg(feature = "libtiff")]
+#[cfg(all(feature = "jpeg", not(feature = "nitf")))]
+fn decode_jpeg(_: &JpegParams, _: &[u8]) -> Result<DlTensor, CodecError> {
+    Err(CodecError::Unsupported(
+        "JPEG NITF block decoding requires the nitf feature".into(),
+    ))
+}
+
+#[cfg(feature = "tiff")]
 fn decode_tiff(p: &TiffParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
     crate::tiff::tile_codec::decode_tiff_chunk(p, bytes)
 }
 
-#[cfg(not(feature = "libtiff"))]
+#[cfg(not(feature = "tiff"))]
 fn decode_tiff(_: &TiffParams, _: &[u8]) -> Result<DlTensor, CodecError> {
     Err(CodecError::Unsupported(
-        "TIFF tile decoding requires the libtiff feature".into(),
+        "TIFF tile decoding requires the tiff feature".into(),
     ))
 }

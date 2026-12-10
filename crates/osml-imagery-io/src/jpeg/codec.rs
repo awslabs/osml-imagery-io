@@ -35,7 +35,7 @@ impl JpegCodec {
     pub fn capabilities(&self) -> JpegCodecCapabilities {
         JpegCodecCapabilities {
             supports_8bit: true,
-            supports_12bit: cfg!(feature = "libjpeg-turbo"),
+            supports_12bit: cfg!(feature = "jpeg"),
             supports_rgb: true,
             supports_ycbcr: true,
         }

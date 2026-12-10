@@ -534,12 +534,12 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
         // Apply band selection (an empty list means all bands), copying into the
         // aligned tensor.
         let band_arg = bands.filter(|b| !b.is_empty());
-        select_bands(
+        Ok(select_bands(
             &result.data,
             [result.num_components, result.height, result.width],
             self.pvtype.to_pixel_type(self.nbpp),
             band_arg,
-        )
+        )?)
     }
 
     /// Check if a block exists at the given coordinates.
@@ -713,12 +713,12 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
         // Apply band selection (an empty list means all bands), copying into the
         // aligned tensor.
         let band_arg = bands.filter(|b| !b.is_empty());
-        select_bands(
+        Ok(select_bands(
             &result.data,
             [result.num_components, result.height, result.width],
             self.pvtype.to_pixel_type(self.nbpp),
             band_arg,
-        )
+        )?)
     }
 
     fn tile_index(&self) -> Option<TileIndex> {

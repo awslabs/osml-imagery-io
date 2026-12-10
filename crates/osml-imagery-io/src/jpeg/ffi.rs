@@ -471,7 +471,7 @@ pub fn decompress_8bit(
 ///
 /// # Returns
 /// The compressed JPEG data.
-#[allow(dead_code)] // Future work: 12-bit encode path (see `libjpeg-turbo-12bit` feature).
+#[allow(dead_code)] // Future work: 12-bit encode path (see `jpeg-12bit` feature).
 pub fn compress_12bit(
     _src: &[u8],
     _width: usize,
@@ -509,7 +509,7 @@ pub fn compress_12bit(
 /// available. To enable 12-bit support:
 /// 1. Compile libjpeg with `-DBITS_IN_JSAMPLE=12`
 /// 2. Link against the resulting library (typically named libjpeg12)
-/// 3. Enable the `libjpeg-turbo-12bit` feature flag
+/// 3. Enable the `jpeg-12bit` feature flag
 pub fn decompress_12bit(
     _jpeg_data: &[u8],
     _expected_width: usize,

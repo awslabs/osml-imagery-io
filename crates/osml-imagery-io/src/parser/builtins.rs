@@ -1,6 +1,6 @@
 //! Built-in structure definitions compiled into the library.
 //!
-//! All `.ksy` files from `data/structures/` are discovered by `build.rs` at
+//! All `.ksy` files from `structures/` are discovered by `build.rs` at
 //! compile time and embedded via `include_str!`. Adding or removing `.ksy`
 //! files requires no source changes — the build script picks them up
 //! automatically.

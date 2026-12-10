@@ -146,8 +146,8 @@ OpenJPEG receives a valid single-tile J2K codestream and decodes tile 0.
 
 #### Implementation
 
-The reconstruction logic lives in `src/bindings/codecs.rs::decode_jpeg2000()`.
-The SIZ patching logic lives in `src/j2k/markers.rs::rewrite_siz_for_tile()`.
+The reconstruction logic lives in `crates/osml-imagery-io-py/src/codecs.rs::decode_jpeg2000()`.
+The SIZ patching logic lives in `crates/osml-imagery-io/src/j2k/markers.rs::rewrite_siz_for_tile()`.
 The Python-side `Jpeg2000Codec` class in `python/aws/osml/io/zarr_codecs.py`
 carries the base64-encoded main header in its configuration and passes it to
 the Rust function at decode time.
@@ -205,7 +205,7 @@ contains the tag values from the codec configuration, plus `TileOffsets` and
 the synthetic TIFF describes a single-tile image.
 
 This buffer is opened with `TIFFClientOpen` using the existing memory
-read callbacks (`MemoryReadStreamData` in `src/tiff/ffi.rs`). A call to
+read callbacks (`MemoryReadStreamData` in `crates/osml-imagery-io/src/tiff/ffi.rs`). A call to
 `TIFFReadEncodedTile(handle, 0, ...)` decompresses the tile, applies
 predictor reversal, performs byte-order conversion, and handles YCbCr→RGB
 color space conversion — all within libtiff.
@@ -232,13 +232,13 @@ color space conversion — all within libtiff.
 
 #### Implementation
 
-- `src/tiff/image.rs` — `codec_configuration()` on `TIFFImageAssetProvider`
+- `crates/osml-imagery-io/src/tiff/image.rs` — `codec_configuration()` on `TIFFImageAssetProvider`
   returns IFD tag values (compression, bits_per_sample, samples_per_pixel,
   photometric, planar_config, predictor, tile_width, tile_height,
   sample_format, jpeg_tables) as a `HashMap<String, Vec<u8>>` for all
   supported compression types.
 
-- `src/bindings/codecs.rs` — `decode_tiff_tile()` accepts compressed tile
+- `crates/osml-imagery-io-py/src/codecs.rs` — `decode_tiff_tile()` accepts compressed tile
   bytes and codec configuration parameters, constructs a synthetic single-tile
   TIFF buffer, opens it with `TIFFClientOpen`, calls `TIFFReadEncodedTile`,
   and returns decoded pixels as a NumPy array in BSQ format.
@@ -295,7 +295,7 @@ same way:
 - **No trait change.** `tile_byte_ranges()` already returns
   `Vec<(u64, u64)>` per `(row, col)` key, so planar TIFF returns its N plane
   ranges under the existing key in band order. The signature
-  (`src/traits/image.rs`) and the ten other implementors are untouched.
+  (`crates/osml-imagery-io/src/traits/image.rs`) and the ten other implementors are untouched.
 
 **No consumer-visible change.** The decision is confined to the chunk grid.
 `shape` stays `(bands, rows, columns)` and `dimension_names` stays

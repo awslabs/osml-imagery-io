@@ -122,7 +122,6 @@ impl ImageAssetProvider for Synthetic {
             }
         }
         DlTensor::block_from_bytes([bands.len() as u32, h as u32, w as u32], self.ty, &data)
-            .map_err(Into::into)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -426,14 +425,14 @@ fn tile_assembler_shares_the_window_routine_for_unblocked_sources() {
 
 fn fixture_images(name: &str) -> Vec<Arc<dyn ImageAssetProvider>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("data/unit")
+        .join("../../data/unit")
         .join(name);
     let buffer = OwnedBuffer::from_vec(std::fs::read(path).unwrap());
     let reader: Box<dyn DatasetReaderImpl> = match Path::new(name).extension().unwrap().to_str() {
         Some("ntf") => Box::new(JBPDatasetReader::from_buffer(buffer).unwrap()),
-        #[cfg(feature = "libtiff")]
+        #[cfg(feature = "tiff")]
         Some("tif") => Box::new(crate::tiff::TIFFDatasetReader::from_buffer(buffer).unwrap()),
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         Some("j2k") => Box::new(crate::j2k::J2KDatasetReader::from_buffer(buffer).unwrap()),
         other => panic!("no reader for {other:?}"),
     };
@@ -505,14 +504,14 @@ fn fixture_nitf_read_window() {
     check_fixture("nitf21-64x64-3band-8bit-jpeg.ntf", 1);
 }
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 #[test]
 fn fixture_j2k_read_window_across_levels() {
     check_fixture("nitf21-64x64-3band-8bit-j2k.ntf", 1);
     check_fixture("j2k-128x128-1band-8bit-rpcl-interleaved.j2k", 4);
 }
 
-#[cfg(feature = "libtiff")]
+#[cfg(feature = "tiff")]
 #[test]
 fn fixture_tiff_read_window() {
     check_fixture("tiff-256x256-1band-8bit-tiled-deflate.tif", 4);
@@ -521,7 +520,7 @@ fn fixture_tiff_read_window() {
 
 /// A full-level window over a real multi-level J2K equals each block placed at its
 /// halved grid origin: the geometry `read_window` assumes matches the decoder's.
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 #[test]
 fn j2k_level_geometry_matches_decoder() {
     for name in [

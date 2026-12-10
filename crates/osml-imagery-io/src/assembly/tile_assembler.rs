@@ -442,7 +442,6 @@ mod tests {
             }
 
             DlTensor::block_from_bytes([self.num_bands, h, w], self.pixel_value_type(), &data)
-                .map_err(Into::into)
         }
 
         fn num_resolution_levels(&self) -> u32 {

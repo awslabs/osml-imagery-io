@@ -232,7 +232,6 @@ mod tests {
             _bands: Option<&[u32]>,
         ) -> crate::Result<DlTensor> {
             DlTensor::block_from_bytes([1, 1, 1], self.pixel_value_type(), &[0u8; 1])
-                .map_err(Into::into)
         }
         fn num_resolution_levels(&self) -> u32 {
             1

@@ -5,15 +5,15 @@
 
 use pyo3::prelude::*;
 
-use crate::bindings::{
+use crate::error::to_py_err;
+use crate::PyAssetType;
+use crate::{
     PyDataAssetProvider, PyGraphicsAssetProvider, PyImageAssetProvider, PyMetadataProvider,
     PyTextAssetProvider,
 };
-use crate::error::CodecError;
-use crate::reader::DatasetReader;
-use crate::role::Role;
-use crate::traits::AssetProvider;
-use crate::types::AssetType;
+use osml_imagery_io::AssetProvider;
+use osml_imagery_io::DatasetReader;
+use osml_imagery_io::Role;
 
 /// Provides read access to geospatial datasets.
 ///
@@ -50,9 +50,9 @@ impl PyDatasetReader {
 
     /// Returns a reference to the inner DatasetReader, if available.
     fn get_inner(&self) -> PyResult<&DatasetReader> {
-        self.inner.as_ref().ok_or_else(|| {
-            CodecError::Io(std::io::Error::other("DatasetReader has been closed")).into()
-        })
+        self.inner
+            .as_ref()
+            .ok_or_else(|| to_py_err(std::io::Error::other("DatasetReader has been closed").into()))
     }
 }
 
@@ -79,7 +79,7 @@ impl PyDatasetReader {
     /// ```
     fn get_asset(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
-        let asset = inner.get_asset(key)?;
+        let asset = inner.get_asset(key).map_err(to_py_err)?;
 
         match asset {
             AssetProvider::Image(img) => Ok(PyImageAssetProvider::new(img)
@@ -98,6 +98,10 @@ impl PyDatasetReader {
                 .into_pyobject(py)?
                 .into_any()
                 .unbind()),
+            other => Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "asset '{key}' has an asset type ({:?}) these bindings do not support",
+                other.asset_type()
+            ))),
         }
     }
 
@@ -121,12 +125,12 @@ impl PyDatasetReader {
     #[pyo3(signature = (asset_type=None, roles=None))]
     fn get_asset_keys(
         &self,
-        asset_type: Option<AssetType>,
+        asset_type: Option<PyAssetType>,
         roles: Option<Vec<String>>,
     ) -> PyResult<Vec<String>> {
         let inner = self.get_inner()?;
         let roles: Option<Vec<Role>> = roles.map(|r| r.into_iter().map(Role::from).collect());
-        Ok(inner.get_asset_keys(asset_type, roles.as_deref()))
+        Ok(inner.get_asset_keys(asset_type.map(Into::into), roles.as_deref()))
     }
 
     /// Check whether an asset with the given key exists.
@@ -152,7 +156,7 @@ impl PyDatasetReader {
     /// After calling this method, the reader should not be used.
     fn close(&mut self) -> PyResult<()> {
         if let Some(inner) = self.inner.take() {
-            inner.close()?;
+            inner.close().map_err(to_py_err)?;
         }
         Ok(())
     }

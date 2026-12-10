@@ -444,8 +444,7 @@ impl ImageAssetProvider for JBPImageAssetProvider {
                     [band_count, actual_rows, actual_cols],
                     pixel_type,
                     &fill_pixel,
-                )
-                .map_err(Into::into);
+                );
             }
 
             // Block is present in mask — decode it

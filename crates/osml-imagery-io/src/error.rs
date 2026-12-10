@@ -153,16 +153,6 @@ pub enum CodecError {
         reason: String,
     },
 
-    /// Python exception propagated through the callback adapter.
-    ///
-    /// This error is returned when a Python method called by
-    /// `PyCallbackImageAssetProvider` raises an exception.
-    ///
-    /// # Requirements
-    /// - 5.1: CodecError SHALL include a Python variant carrying the exception message
-    #[error("Python error: {0}")]
-    Python(String),
-
     /// A caller-supplied transport (`RangeReader` / `StreamWriter`) failed, or
     /// a remote fetch through one could not be satisfied.
     ///
@@ -229,7 +219,7 @@ impl CodecError {
     pub(crate) fn kind(&self) -> ErrorKind {
         match self {
             CodecError::Io(_) => ErrorKind::Io,
-            CodecError::Transport(_) | CodecError::Python(_) => ErrorKind::Transport,
+            CodecError::Transport(_) => ErrorKind::Transport,
             CodecError::InvalidFormat(_)
             | CodecError::Decode(_)
             | CodecError::Parse(_)
@@ -341,7 +331,6 @@ impl Error {
                 level: None,
             },
             CodecError::Parse(_) | CodecError::InvalidMaskTable { .. } => ErrorDetail::CallerData,
-            CodecError::Python(_) => ErrorDetail::Callback,
             _ => ErrorDetail::Other,
         }
     }
@@ -369,8 +358,6 @@ pub enum ErrorDetail<'a> {
     /// [`ErrorKind::InvalidData`] in data the caller supplied for parsing or
     /// encoding (a structure definition, a mask table).
     CallerData,
-    /// A Python callback raised.
-    Callback,
 }
 
 // =============================================================================
@@ -380,8 +367,6 @@ pub enum ErrorDetail<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::exceptions::{PyIOError, PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
-    use pyo3::prelude::*;
 
     // =========================================================================
     // J2K-specific error variant tests (Requirements 16.1, 16.2, 16.5)
@@ -494,104 +479,6 @@ mod tests {
     }
 
     // =========================================================================
-    // Python error conversion tests
-    // =========================================================================
-
-    #[test]
-    fn test_invalid_resolution_level_range_to_pyerr() {
-        Python::initialize();
-
-        let err = CodecError::InvalidResolutionLevelRange {
-            requested: 10,
-            available: 6,
-            max_valid: 5,
-        };
-
-        Python::attach(|py| {
-            let py_err: PyErr = err.into();
-            assert!(py_err.is_instance_of::<PyValueError>(py));
-        });
-    }
-
-    #[test]
-    fn test_j2k_decode_to_pyerr() {
-        Python::initialize();
-
-        let err = CodecError::J2KDecode {
-            message: "Test error".to_string(),
-            byte_offset: 100,
-        };
-
-        Python::attach(|py| {
-            let py_err: PyErr = err.into();
-            assert!(py_err.is_instance_of::<PyIOError>(py));
-        });
-    }
-
-    #[test]
-    fn test_j2k_encode_to_pyerr() {
-        Python::initialize();
-
-        let err = CodecError::J2KEncode {
-            reason: "Test error".to_string(),
-            width: 100,
-            height: 100,
-            num_components: 1,
-            bits_per_component: 8,
-            lossless: false,
-        };
-
-        Python::attach(|py| {
-            let py_err: PyErr = err.into();
-            assert!(py_err.is_instance_of::<PyIOError>(py));
-        });
-    }
-
-    // =========================================================================
-    // CodecError::Python variant tests (Requirements 5.1, 5.4)
-    // =========================================================================
-
-    #[test]
-    fn test_python_error_display_formatting() {
-        let err = CodecError::Python("something went wrong".to_string());
-        let msg = err.to_string();
-        assert_eq!(msg, "Python error: something went wrong");
-    }
-
-    #[test]
-    fn test_python_error_display_includes_message() {
-        let err = CodecError::Python("custom callback failure".to_string());
-        let msg = err.to_string();
-        assert!(msg.contains("custom callback failure"));
-        assert!(msg.starts_with("Python error: "));
-    }
-
-    #[test]
-    fn test_python_error_to_pyerr_is_runtime_error() {
-        Python::initialize();
-
-        let err = CodecError::Python("test exception".to_string());
-
-        Python::attach(|py| {
-            let py_err: PyErr = err.into();
-            assert!(py_err.is_instance_of::<PyRuntimeError>(py));
-        });
-    }
-
-    #[test]
-    fn test_python_error_to_pyerr_contains_message() {
-        Python::initialize();
-
-        let err = CodecError::Python("original error message".to_string());
-
-        Python::attach(|py| {
-            let py_err: PyErr = err.into();
-            let msg = py_err.value(py).to_string();
-            assert!(msg.contains("original error message"));
-        });
-    }
-
-    // =========================================================================
     // Public Error / ErrorKind
     // =========================================================================
 
@@ -666,7 +553,6 @@ mod tests {
                 CodecError::InvalidMaskTable { reason: s() },
                 ErrorKind::InvalidData,
             ),
-            (CodecError::Python(s()), ErrorKind::Transport),
             (
                 CodecError::Transport(Box::new(MyTransportError(503))),
                 ErrorKind::Transport,
@@ -744,18 +630,65 @@ mod tests {
         assert_eq!(CodecError::from(err).kind(), ErrorKind::NotFound);
     }
 
+    /// Every variant's public `kind()`, `detail()`, and message. The Python
+    /// bindings build exception classes and messages from exactly these three,
+    /// so together with their own table this pins the Python mapping.
     #[test]
-    fn error_to_pyerr_preserves_exception_class() {
-        Python::initialize();
-        Python::attach(|py| {
-            let key: PyErr = Error::from(CodecError::AssetNotFound("k".into())).into();
-            assert!(key.is_instance_of::<PyKeyError>(py));
-            let idx: PyErr = Error::from(CodecError::BlockNotFound { row: 9, col: 9 }).into();
-            assert!(idx.is_instance_of::<PyIndexError>(py));
-            let val: PyErr = Error::from(CodecError::DuplicateKey("k".into())).into();
-            assert!(val.is_instance_of::<PyValueError>(py));
-            let io: PyErr = Error::transport("reset").into();
-            assert!(io.is_instance_of::<PyIOError>(py));
-        });
+    fn every_variant_kind_detail_and_message() {
+        let s = || "x".to_string();
+        let block = |row, col, level| ErrorDetail::Block { row, col, level };
+        let cases: Vec<(CodecError, ErrorKind, ErrorDetail<'static>, &str)> = vec![
+            (CodecError::Io(std::io::Error::other("io")), ErrorKind::Io, ErrorDetail::Other, "IO error: io"),
+            (CodecError::InvalidFormat(s()), ErrorKind::InvalidData, ErrorDetail::Other, "Invalid format: x"),
+            (CodecError::Unsupported(s()), ErrorKind::Unsupported, ErrorDetail::Other, "Unsupported feature: x"),
+            (CodecError::Decode(s()), ErrorKind::InvalidData, ErrorDetail::Other, "Decode error: x"),
+            (CodecError::Encode(s()), ErrorKind::Encode, ErrorDetail::Other, "Encode error: x"),
+            (CodecError::AssetNotFound("k".into()), ErrorKind::NotFound, ErrorDetail::Key("k"), "Asset not found: k"),
+            (CodecError::InvalidBlockCoordinates(1, 2, 3), ErrorKind::OutOfRange, block(1, 2, Some(3)), "Invalid block coordinates: row=1, col=2, level=3"),
+            (CodecError::InvalidResolutionLevel(4), ErrorKind::OutOfRange, ErrorDetail::Other, "Invalid resolution level: 4"),
+            (CodecError::Parse(s()), ErrorKind::InvalidData, ErrorDetail::CallerData, "Parse error: x"),
+            (CodecError::DuplicateKey("k".into()), ErrorKind::InvalidInput, ErrorDetail::Key("k"), "Duplicate asset key: k"),
+            (CodecError::InvalidInput(s()), ErrorKind::InvalidInput, ErrorDetail::Other, "Invalid input: x"),
+            (
+                CodecError::InvalidResolutionLevelRange { requested: 7, available: 6, max_valid: 5 },
+                ErrorKind::OutOfRange,
+                ErrorDetail::Other,
+                "Invalid resolution level: requested level 7, but only 6 levels available (0-5)",
+            ),
+            (
+                CodecError::J2KDecode { message: s(), byte_offset: 9 },
+                ErrorKind::InvalidData,
+                ErrorDetail::Other,
+                "J2K decode error at byte offset 9: x",
+            ),
+            (
+                CodecError::J2KEncode {
+                    reason: s(),
+                    width: 1,
+                    height: 2,
+                    num_components: 3,
+                    bits_per_component: 8,
+                    lossless: true,
+                },
+                ErrorKind::Encode,
+                ErrorDetail::Other,
+                "J2K encode error: x (params: 1x2, 3 bands, 8 bpp, lossless=true)",
+            ),
+            (CodecError::BlockNotFound { row: 1, col: 2 }, ErrorKind::OutOfRange, block(1, 2, None), "Block not found: row=1, col=2"),
+            (
+                CodecError::MissingBlocks { expected: 4, provided: 1, ic: "NC".into() },
+                ErrorKind::InvalidInput,
+                ErrorDetail::Other,
+                "Missing blocks for non-masked IC 'NC': expected 4 blocks, but only 1 were provided",
+            ),
+            (CodecError::InvalidMaskTable { reason: s() }, ErrorKind::InvalidData, ErrorDetail::CallerData, "Invalid mask table: x"),
+            (CodecError::Transport("t".into()), ErrorKind::Transport, ErrorDetail::Other, "Transport error: t"),
+        ];
+        for (inner, kind, detail, message) in cases {
+            let err = Error::from(inner);
+            assert_eq!(err.kind(), kind, "{err:?}");
+            assert_eq!(err.detail(), detail, "{err:?}");
+            assert_eq!(err.to_string(), message, "{err:?}");
+        }
     }
 }

@@ -1,0 +1,33 @@
+[package]
+name = "osml-imagery-io-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Python bindings for osml-imagery-io (built by maturin as aws.osml.io._io)"
+publish = false
+
+[lib]
+name = "_io"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Required for building as a Python extension; must be off for `cargo test`.
+extension-module = ["pyo3/extension-module"]
+# Static linking of the native libraries (CI release builds).
+static = ["osml-imagery-io/static"]
+
+[dependencies]
+# The wheel ships every format: features are a Rust-consumer concern only.
+osml-imagery-io = { workspace = true, features = ["tiff", "jpeg2000", "jpeg", "png", "dted", "nitf"] }
+pyo3.workspace = true
+numpy.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pyo3 = { workspace = true, features = ["auto-initialize"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -12,13 +12,13 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 
-use crate::bindings::metadata::PyMetadataProvider;
-use crate::bindings::tensor::{import_dlpack, Imported};
-use crate::buffered::BufferedMetadataProvider;
-use crate::error::CodecError;
-use crate::tensor::DlTensor;
-use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
-use crate::types::PixelType;
+use crate::error::callback_error;
+use crate::metadata::PyMetadataProvider;
+use crate::tensor::{import_dlpack, Imported};
+use osml_imagery_io::buffered::BufferedMetadataProvider;
+use osml_imagery_io::tensor::DlTensor;
+use osml_imagery_io::PixelType;
+use osml_imagery_io::{AssetMetadata, ImageAssetProvider, MetadataProvider};
 
 /// Required attributes for a duck-typed image provider.
 ///
@@ -83,7 +83,7 @@ pub(crate) struct PyCallbackImageAssetProvider {
     has_metadata: bool,
 
     /// Stored roles for `AssetMetadata::roles()` return.
-    roles: Vec<crate::Role>,
+    roles: Vec<osml_imagery_io::Role>,
 }
 
 impl PyCallbackImageAssetProvider {
@@ -101,7 +101,8 @@ impl PyCallbackImageAssetProvider {
         let num_bands: u32 = Self::read_property(obj, "num_bands")?;
         let num_bits_per_pixel: u32 = Self::read_property(obj, "num_bits_per_pixel")?;
         let actual_bits_per_pixel: u32 = Self::read_property(obj, "actual_bits_per_pixel")?;
-        let pixel_value_type: PixelType = Self::read_property(obj, "pixel_value_type")?;
+        let pixel_value_type: PixelType =
+            Self::read_property::<crate::PyPixelType>(obj, "pixel_value_type")?.into();
         let num_pixels_per_block_horizontal: u32 =
             Self::read_property(obj, "num_pixels_per_block_horizontal")?;
         let num_pixels_per_block_vertical: u32 =
@@ -129,7 +130,7 @@ impl PyCallbackImageAssetProvider {
             pad_pixel_value,
             has_has_block,
             has_metadata,
-            roles: vec![crate::Role::DATA],
+            roles: vec![osml_imagery_io::Role::DATA],
         })
     }
 
@@ -183,7 +184,7 @@ impl AssetMetadata for PyCallbackImageAssetProvider {
         "application/octet-stream"
     }
 
-    fn roles(&self) -> &[crate::Role] {
+    fn roles(&self) -> &[osml_imagery_io::Role] {
         &self.roles
     }
 
@@ -205,7 +206,7 @@ impl AssetMetadata for PyCallbackImageAssetProvider {
         }
     }
 
-    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+    fn raw_asset(&self) -> osml_imagery_io::Result<bytes::Bytes> {
         Ok(bytes::Bytes::new())
     }
 }
@@ -220,7 +221,7 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
         block_row: u32,
         block_col: u32,
         resolution_level: u32,
-    ) -> crate::Result<bool> {
+    ) -> osml_imagery_io::Result<bool> {
         if !self.has_has_block {
             return Ok(true);
         }
@@ -233,9 +234,8 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
                     None,
                 )
                 .and_then(|r| r.extract::<bool>(py))
-                .map_err(|e| CodecError::Python(e.to_string()))
+                .map_err(|e| callback_error(e.to_string()))
         })
-        .map_err(Into::into)
     }
 
     fn get_block(
@@ -244,7 +244,7 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
         block_col: u32,
         resolution_level: u32,
         bands: Option<&[u32]>,
-    ) -> crate::Result<DlTensor> {
+    ) -> osml_imagery_io::Result<DlTensor> {
         Python::attach(|py| {
             let bands_arg = bands.map(|b| b.to_vec());
             let result = self
@@ -255,11 +255,10 @@ impl ImageAssetProvider for PyCallbackImageAssetProvider {
                     (block_row, block_col, resolution_level, bands_arg),
                     None,
                 )
-                .map_err(|e| CodecError::Python(e.to_string()))?;
+                .map_err(|e| callback_error(e.to_string()))?;
 
             extract_block_data(py, &result, self.pixel_value_type)
         })
-        .map_err(Into::into)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -317,11 +316,11 @@ fn extract_block_data(
     py: Python<'_>,
     result: &Py<PyAny>,
     expected_pixel_type: PixelType,
-) -> Result<DlTensor, CodecError> {
+) -> osml_imagery_io::Result<DlTensor> {
     let Imported { tensor, exclusive } = import_dlpack(result.bind(py))
-        .map_err(|e| CodecError::Python(format!("Failed to import get_block result: {}", e)))?;
+        .map_err(|e| callback_error(format!("Failed to import get_block result: {}", e)))?;
     if tensor.pixel_type() != Some(expected_pixel_type) {
-        return Err(CodecError::Python(format!(
+        return Err(callback_error(format!(
             "Array dtype '{}' does not match expected pixel type '{}'",
             tensor
                 .pixel_type()

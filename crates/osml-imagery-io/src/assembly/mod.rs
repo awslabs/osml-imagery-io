@@ -37,5 +37,6 @@ pub use pad::pad_pixel_bytes;
 pub use tile_assembler::TileAssembler;
 pub(crate) use tile_assembler::{read_window_default, reassemble_full_image};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "nitf", feature = "png", feature = "dted"))]
+// fixtures span these formats
 mod window_tests;

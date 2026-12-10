@@ -99,7 +99,7 @@ pub(crate) struct JpegParams {
     pub color_space: JpegColor,
 }
 
-/// JPEG color space, independent of the `libjpeg-turbo` feature.
+/// JPEG color space, independent of the `jpeg` feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JpegColor {
     Grayscale,

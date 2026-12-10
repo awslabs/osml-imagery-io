@@ -8,9 +8,10 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::bindings::PyMetadataProvider;
-use crate::traits::GraphicsAssetProvider;
-use crate::types::AssetType;
+use crate::error::to_py_err;
+use crate::PyAssetType;
+use crate::PyMetadataProvider;
+use osml_imagery_io::GraphicsAssetProvider;
 
 /// Python wrapper for GraphicsAssetProvider trait objects.
 ///
@@ -69,8 +70,8 @@ impl PyGraphicsAssetProvider {
 
     /// The asset category.
     #[getter]
-    fn asset_type(&self) -> AssetType {
-        AssetType::Graphics
+    fn asset_type(&self) -> PyAssetType {
+        PyAssetType::Graphics
     }
 
     /// The raw graphics bytes as a ``BytesIO`` object.
@@ -84,7 +85,7 @@ impl PyGraphicsAssetProvider {
     /// :raises IOError: If the graphics data cannot be read from the dataset.
     #[getter]
     fn raw_asset<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let bytes = self.inner.raw_asset()?;
+        let bytes = self.inner.raw_asset().map_err(to_py_err)?;
         let py_bytes = PyBytes::new(py, &bytes);
 
         let io_module = py.import("io")?;

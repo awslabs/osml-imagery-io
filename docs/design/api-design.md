@@ -403,7 +403,7 @@ bytes into a nested dict (lists for repeated fields, dicts for nested types) and
 `encode` serializes such a dict back to bytes. The path-based
 `StructureAccessor` / `StructureWriter` / `Value` classes that once wrapped these
 operations are no longer part of the public API — they remain internal Rust
-types in `src/parser/` (see the [parser design](parser-design.md)) that `decode`
+types in `crates/osml-imagery-io/src/parser/` (see the [parser design](parser-design.md)) that `decode`
 and `encode` are built on, but they are not exposed to Python.
 
 For parser usage examples and structure definition authoring, see the [Metadata](../user-guide/metadata.md) user guide.

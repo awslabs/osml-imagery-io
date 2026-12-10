@@ -34,12 +34,12 @@ use crate::jbp::image::nc_decoder::UncompressedBlockDecoder;
 use crate::owned_buffer::OwnedBuffer;
 use crate::tensor::DlTensor;
 
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 use crate::j2k::get_j2k_codec;
-#[cfg(feature = "openjpeg")]
+#[cfg(feature = "jpeg2000")]
 use crate::jbp::image::j2k_decoder::Jpeg2000BlockDecoder;
 
-#[cfg(feature = "libjpeg-turbo")]
+#[cfg(feature = "jpeg")]
 use crate::jbp::image::jpeg_decoder::JpegNitfBlockDecoder;
 
 /// Convert a byte buffer from big-endian to native-endian.
@@ -243,10 +243,10 @@ pub trait BlockDecoder: Send + Sync {
 ///
 /// # Supported Compression Types
 /// - `NC`, `NM`: Uncompressed imagery
-/// - `C3`, `M3`: JPEG DCT (requires `libjpeg-turbo` feature)
-/// - `I1`: Downsampled JPEG (requires `libjpeg-turbo` feature)
-/// - `C8`, `M8`: JPEG 2000 Part 1 (requires `openjpeg` feature)
-/// - `CD`, `MD`: JPEG 2000 Part 15 HTJ2K (requires `openjpeg` feature)
+/// - `C3`, `M3`: JPEG DCT (requires `jpeg` feature)
+/// - `I1`: Downsampled JPEG (requires `jpeg` feature)
+/// - `C8`, `M8`: JPEG 2000 Part 1 (requires `jpeg2000` feature)
+/// - `CD`, `MD`: JPEG 2000 Part 15 HTJ2K (requires `jpeg2000` feature)
 pub fn create_block_decoder(
     subheader: &ImageSubheaderFacade,
     image_data: OwnedBuffer,
@@ -268,25 +268,25 @@ pub fn create_block_decoder(
             let decoder = UncompressedBlockDecoder::new(subheader, image_data)?;
             Ok(Box::new(decoder))
         }
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         "C3" | "I1" => {
             let decoder = JpegNitfBlockDecoder::new(subheader, image_data)?;
             Ok(Box::new(decoder))
         }
-        #[cfg(not(feature = "libjpeg-turbo"))]
+        #[cfg(not(feature = "jpeg"))]
         "C3" | "I1" => Err(CodecError::Unsupported(format!(
-            "JPEG DCT compression (IC='{}') requires the 'libjpeg-turbo' feature to be enabled.",
+            "JPEG DCT compression (IC='{}') requires the 'jpeg' feature to be enabled.",
             ic_trimmed
         ))),
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         "C8" | "CD" => {
             let codec = get_j2k_codec();
             let decoder = Jpeg2000BlockDecoder::new(subheader, image_data, codec)?;
             Ok(Box::new(decoder))
         }
-        #[cfg(not(feature = "openjpeg"))]
+        #[cfg(not(feature = "jpeg2000"))]
         "C8" | "CD" => Err(CodecError::Unsupported(format!(
-            "JPEG 2000 compression (IC='{}') requires the 'openjpeg' feature to be enabled.",
+            "JPEG 2000 compression (IC='{}') requires the 'jpeg2000' feature to be enabled.",
             ic_trimmed
         ))),
         _ => Err(CodecError::Unsupported(format!(

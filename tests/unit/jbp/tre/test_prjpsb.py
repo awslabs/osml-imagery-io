@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from aws.osml.io import StructureRegistry
 
-STRUCTURES_DIR = Path("data/structures")
+STRUCTURES_DIR = Path("crates/osml-imagery-io/structures")
 
 
 @pytest.fixture

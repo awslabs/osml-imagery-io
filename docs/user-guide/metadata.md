@@ -665,8 +665,8 @@ it with the `StructureRegistry`.
 
 #### Configuring the StructureRegistry
 
-The `StructureRegistry` manages all structure definitions. By default it loads
-definitions from the package's built-in `data/structures/` directory, which
+The `StructureRegistry` manages all structure definitions. By default it uses
+the definitions compiled into the package (the `.ksy` files under `crates/osml-imagery-io/structures/` in the source tree), which
 includes NITF file headers, image subheaders, and many common TREs. You can
 extend it with your own definitions:
 

@@ -115,7 +115,8 @@ Repository = "https://github.com/awslabs/osml-imagery-io"
 [tool.maturin]
 python-source = "python"
 module-name = "aws.osml.io._io"
-features = ["extension-module", "openjpeg", "libjpeg-turbo", "libtiff"]
+manifest-path = "crates/osml-imagery-io-py/Cargo.toml"
+features = ["extension-module"]
 
 [tool.ruff]
 line-length = 120

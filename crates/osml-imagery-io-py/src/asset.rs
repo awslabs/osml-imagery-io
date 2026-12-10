@@ -10,13 +10,14 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::bindings::PyMetadataProvider;
-use crate::error::CodecError;
-use crate::traits::{
+use crate::error::to_py_err;
+use crate::PyAssetType;
+use crate::PyMetadataProvider;
+use osml_imagery_io::AssetType;
+use osml_imagery_io::{
     AssetMetadata, AssetProvider, DataAssetProvider, GraphicsAssetProvider, MetadataProvider,
     TextAssetProvider,
 };
-use crate::types::AssetType;
 
 /// Base class for all asset types within a dataset.
 ///
@@ -92,8 +93,8 @@ impl PyAssetProvider {
 
     /// Category of this asset: image, text, data, or graphics.
     #[getter]
-    fn asset_type(&self) -> AssetType {
-        self.inner.asset_type()
+    fn asset_type(&self) -> PyAssetType {
+        self.inner.asset_type().into()
     }
 
     /// The raw asset bytes as a ``BytesIO`` object.
@@ -109,7 +110,7 @@ impl PyAssetProvider {
     /// ```
     #[getter]
     fn raw_asset<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let bytes = self.inner.raw_asset()?;
+        let bytes = self.inner.raw_asset().map_err(to_py_err)?;
         let py_bytes = PyBytes::new(py, &bytes);
 
         // Import io.BytesIO and create instance
@@ -167,7 +168,7 @@ impl PyAssetProvider {
     fn from_bytes(
         key: &str,
         data: &[u8],
-        asset_type: AssetType,
+        asset_type: PyAssetType,
         title: Option<&str>,
         description: Option<&str>,
         roles: Option<Vec<String>>,
@@ -175,12 +176,12 @@ impl PyAssetProvider {
     ) -> PyResult<Self> {
         let title_str = title.unwrap_or(key).to_string();
         let desc_str = description.unwrap_or_default().to_string();
-        let roles_vec: Vec<crate::Role> = match roles {
+        let roles_vec: Vec<osml_imagery_io::Role> = match roles {
             Some(r) => r.into_iter().map(Into::into).collect(),
-            None => vec![crate::Role::DATA],
+            None => vec![osml_imagery_io::Role::DATA],
         };
 
-        let enum_provider = match asset_type {
+        let enum_provider = match AssetType::from(asset_type) {
             AssetType::Image => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "Cannot create an image asset from raw bytes. \
@@ -264,7 +265,7 @@ struct BytesTextAssetProvider {
     title: String,
     description: String,
     media_type: String,
-    roles: Vec<crate::Role>,
+    roles: Vec<osml_imagery_io::Role>,
     data: bytes::Bytes,
 }
 
@@ -285,7 +286,7 @@ impl AssetMetadata for BytesTextAssetProvider {
         &self.media_type
     }
 
-    fn roles(&self) -> &[crate::Role] {
+    fn roles(&self) -> &[osml_imagery_io::Role] {
         &self.roles
     }
 
@@ -293,16 +294,20 @@ impl AssetMetadata for BytesTextAssetProvider {
         Arc::new(EmptyMetadataProvider::default())
     }
 
-    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+    fn raw_asset(&self) -> osml_imagery_io::Result<bytes::Bytes> {
         Ok(self.data.clone())
     }
 }
 
 impl TextAssetProvider for BytesTextAssetProvider {
-    fn text(&self) -> crate::Result<String> {
-        String::from_utf8(self.data.to_vec())
-            .map_err(|e| CodecError::Decode(format!("Invalid UTF-8 in text asset: {}", e)))
-            .map_err(Into::into)
+    fn text(&self) -> osml_imagery_io::Result<String> {
+        String::from_utf8(self.data.to_vec()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Invalid UTF-8 in text asset: {e}"),
+            )
+            .into()
+        })
     }
 
     fn encoding(&self) -> &str {
@@ -324,7 +329,7 @@ struct BytesDataAssetProvider {
     title: String,
     description: String,
     media_type: String,
-    roles: Vec<crate::Role>,
+    roles: Vec<osml_imagery_io::Role>,
     data: bytes::Bytes,
 }
 
@@ -345,7 +350,7 @@ impl AssetMetadata for BytesDataAssetProvider {
         &self.media_type
     }
 
-    fn roles(&self) -> &[crate::Role] {
+    fn roles(&self) -> &[osml_imagery_io::Role] {
         &self.roles
     }
 
@@ -353,7 +358,7 @@ impl AssetMetadata for BytesDataAssetProvider {
         Arc::new(EmptyMetadataProvider::default())
     }
 
-    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+    fn raw_asset(&self) -> osml_imagery_io::Result<bytes::Bytes> {
         Ok(self.data.clone())
     }
 }
@@ -374,7 +379,7 @@ struct BytesGraphicsAssetProvider {
     title: String,
     description: String,
     media_type: String,
-    roles: Vec<crate::Role>,
+    roles: Vec<osml_imagery_io::Role>,
     data: bytes::Bytes,
 }
 
@@ -395,7 +400,7 @@ impl AssetMetadata for BytesGraphicsAssetProvider {
         &self.media_type
     }
 
-    fn roles(&self) -> &[crate::Role] {
+    fn roles(&self) -> &[osml_imagery_io::Role] {
         &self.roles
     }
 
@@ -403,7 +408,7 @@ impl AssetMetadata for BytesGraphicsAssetProvider {
         Arc::new(EmptyMetadataProvider::default())
     }
 
-    fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+    fn raw_asset(&self) -> osml_imagery_io::Result<bytes::Bytes> {
         Ok(self.data.clone())
     }
 }

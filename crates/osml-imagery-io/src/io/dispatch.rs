@@ -6,7 +6,6 @@
 //! match stays exhaustive under every feature combination.
 
 use std::io::Write;
-use std::sync::Arc;
 
 use crate::error::CodecError;
 use crate::format::Format;
@@ -15,19 +14,34 @@ use crate::traits::{DatasetReaderImpl, DatasetWriterImpl};
 
 /// The `format` reader over `buffer`. NITF and NSIF both open through the JBP
 /// reader, which accepts either.
+// With every format compiled out only the `Unsupported` arm remains.
+#[cfg_attr(
+    not(any(
+        feature = "nitf",
+        feature = "tiff",
+        feature = "jpeg2000",
+        feature = "jpeg",
+        feature = "png",
+        feature = "dted"
+    )),
+    allow(unused_variables, unreachable_code)
+)]
 pub(crate) fn reader_for(
     format: Format,
     buffer: OwnedBuffer,
 ) -> Result<Box<dyn DatasetReaderImpl>, CodecError> {
     Ok(match format {
+        #[cfg(feature = "nitf")]
         Format::Nitf | Format::Nsif => Box::new(crate::jbp::JBPDatasetReader::from_buffer(buffer)?),
-        #[cfg(feature = "libtiff")]
+        #[cfg(feature = "tiff")]
         Format::Tiff => Box::new(crate::tiff::TIFFDatasetReader::from_buffer(buffer)?),
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         Format::Jpeg2000 => Box::new(crate::j2k::J2KDatasetReader::from_buffer(buffer)?),
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         Format::Jpeg => Box::new(crate::jpeg::JPEGDatasetReader::from_buffer(buffer)?),
+        #[cfg(feature = "png")]
         Format::Png => Box::new(crate::png::PNGDatasetReader::from_buffer(buffer)?),
+        #[cfg(feature = "dted")]
         Format::Dted => Box::new(crate::dted::DTEDDatasetReader::from_buffer(buffer)?),
         #[allow(unreachable_patterns)]
         other => {
@@ -38,15 +52,27 @@ pub(crate) fn reader_for(
 }
 
 /// The `format` writer emitting through `output`.
+#[cfg_attr(
+    not(any(
+        feature = "nitf",
+        feature = "tiff",
+        feature = "jpeg2000",
+        feature = "jpeg",
+        feature = "png",
+        feature = "dted"
+    )),
+    allow(unused_variables, unreachable_code)
+)]
 pub(crate) fn writer_for(
     format: Format,
     output: Box<dyn Write + Send>,
 ) -> Result<Box<dyn DatasetWriterImpl>, CodecError> {
-    use crate::jbp::{JBPDatasetWriter, NitfFormat};
-    use crate::parser::StructureRegistry;
-
     Ok(match format {
+        #[cfg(feature = "nitf")]
         Format::Nitf | Format::Nsif => {
+            use crate::jbp::{JBPDatasetWriter, NitfFormat};
+            use crate::parser::StructureRegistry;
+
             let version = if format == Format::Nitf {
                 NitfFormat::Nitf21
             } else {
@@ -55,16 +81,18 @@ pub(crate) fn writer_for(
             Box::new(JBPDatasetWriter::new_with_output_and_registry(
                 output,
                 version,
-                Arc::new(StructureRegistry::new()),
+                std::sync::Arc::new(StructureRegistry::new()),
             )?)
         }
-        #[cfg(feature = "libtiff")]
+        #[cfg(feature = "tiff")]
         Format::Tiff => Box::new(crate::tiff::TIFFDatasetWriter::new_with_output(output)?),
-        #[cfg(feature = "openjpeg")]
+        #[cfg(feature = "jpeg2000")]
         Format::Jpeg2000 => Box::new(crate::j2k::J2KDatasetWriter::new_with_output(output)?),
-        #[cfg(feature = "libjpeg-turbo")]
+        #[cfg(feature = "jpeg")]
         Format::Jpeg => Box::new(crate::jpeg::JPEGDatasetWriter::new_with_output(output)?),
+        #[cfg(feature = "png")]
         Format::Png => Box::new(crate::png::PNGDatasetWriter::new_with_output(output)?),
+        #[cfg(feature = "dted")]
         Format::Dted => Box::new(crate::dted::DTEDDatasetWriter::new_with_output(output)?),
         #[allow(unreachable_patterns)]
         other => {

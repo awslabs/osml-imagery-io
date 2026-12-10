@@ -12,8 +12,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde_json;
-
 use crate::error::CodecError;
 use crate::format::tiff_byte_order;
 use crate::owned_buffer::OwnedBuffer;

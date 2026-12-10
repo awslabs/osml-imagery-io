@@ -3,58 +3,68 @@
 //! This crate provides Rust implementations of image format decoders and encoders
 //! for geospatial imagery formats including NITF and GeoTIFF.
 
-#![warn(clippy::cognitive_complexity)]
-
-use pyo3::prelude::*;
-
-pub mod assembly;
-mod bindings;
-pub mod bitpack;
+// Format implementations are private: consumers reach them only through
+// `open` / `create`, the provider traits, and `codec::decode_tile`. These
+// modules were public before 0.3.0, so they still carry API that nothing in
+// the crate calls; `dead_code` / `unused_imports` are allowed on them until
+// that surface is pruned.
+#[allow(dead_code, unused_imports)]
+pub(crate) mod assembly;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod bitpack;
 pub mod buffered;
 pub mod codec;
-pub mod composite;
-pub mod dted;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod composite;
+#[cfg(feature = "dted")]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod dted;
 mod error;
 mod format;
 mod io;
-pub mod j2k;
-pub mod jbp;
-#[cfg(feature = "libjpeg-turbo")]
-pub mod jpeg;
-pub mod owned_buffer;
-pub mod parser;
-pub mod png;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod j2k;
+// Always compiled: without `nitf`, only the NITF value types (IMODE, PVTYPE,
+// PJUST) and text encoding that other modules share remain.
+#[allow(dead_code, unused_imports)]
+pub(crate) mod jbp;
+#[cfg(feature = "jpeg")]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod jpeg;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod owned_buffer;
+#[cfg(feature = "nitf")]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod parser;
+#[cfg(feature = "png")]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod png;
 mod reader;
-pub mod remote;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod remote;
 mod role;
 mod sink;
 mod source;
+#[cfg(feature = "nitf")]
 pub mod structures;
 pub mod tensor;
-#[cfg(feature = "libtiff")]
-pub mod tiff;
+#[cfg(feature = "tiff")]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod tiff;
 mod traits;
 mod types;
 mod window;
 mod writer;
 
-pub use bindings::{
-    PyAssetProvider, PyBufferedDataAssetProvider, PyBufferedImageAssetProvider,
-    PyBufferedMetadataProvider, PyBufferedTextAssetProvider, PyDataAssetProvider, PyDatasetReader,
-    PyDatasetWriter, PyGraphicsAssetProvider, PyImageAssetProvider, PyMetadataProvider,
-    PyStructureDefinition, PyStructureRegistry, PyTextAssetProvider, IO,
-};
 pub use buffered::{
     BufferedDataAssetProvider, BufferedImageAssetProvider, BufferedMetadataProvider,
     BufferedTextAssetProvider, MemoryImageConfig,
 };
-pub use composite::{CompositeDatasetReader, OverviewAssetWrapper};
 #[doc(hidden)]
 pub use error::ErrorDetail;
 pub use error::{Error, ErrorKind, Result};
 pub use format::Format;
 pub use io::{create, open, CreateOptions, OpenOptions};
-pub use owned_buffer::OwnedBuffer;
 pub use reader::DatasetReader;
 pub use remote::RangeReader;
 pub use role::Role;
@@ -68,37 +78,3 @@ pub use traits::{
 pub use types::{AssetType, PixelType};
 pub use window::Window;
 pub use writer::DatasetWriter;
-
-/// Python module for aws.osml.io._io
-#[pymodule]
-fn _io(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add_class::<AssetType>()?;
-    m.add_class::<PixelType>()?;
-    m.add_class::<PyMetadataProvider>()?;
-    m.add_class::<PyBufferedMetadataProvider>()?;
-    m.add_class::<PyAssetProvider>()?;
-    m.add_class::<PyImageAssetProvider>()?;
-    m.add_class::<PyBufferedImageAssetProvider>()?;
-    m.add_class::<PyTextAssetProvider>()?;
-    m.add_class::<PyBufferedTextAssetProvider>()?;
-    m.add_class::<PyDataAssetProvider>()?;
-    m.add_class::<PyBufferedDataAssetProvider>()?;
-    m.add_class::<PyGraphicsAssetProvider>()?;
-    m.add_class::<PyDatasetReader>()?;
-    m.add_class::<PyDatasetWriter>()?;
-    m.add_class::<IO>()?;
-    // Parser bindings
-    m.add_class::<PyStructureRegistry>()?;
-    m.add_class::<PyStructureDefinition>()?;
-    // Codec decode bindings
-    #[cfg(feature = "openjpeg")]
-    m.add_function(wrap_pyfunction!(bindings::codecs::decode_jpeg2000, m)?)?;
-    #[cfg(feature = "libjpeg-turbo")]
-    m.add_function(wrap_pyfunction!(bindings::codecs::decode_jpeg, m)?)?;
-    m.add_function(wrap_pyfunction!(bindings::codecs::decode_jbp_block, m)?)?;
-    #[cfg(feature = "libtiff")]
-    m.add_function(wrap_pyfunction!(bindings::codecs::decode_tiff_tile, m)?)?;
-    m.add_function(wrap_pyfunction!(bindings::codecs::decode_dted_tile, m)?)?;
-    Ok(())
-}

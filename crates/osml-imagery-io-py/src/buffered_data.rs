@@ -3,10 +3,11 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::bindings::PyMetadataProvider;
-use crate::buffered::BufferedDataAssetProvider;
-use crate::traits::{AssetMetadata, DataAssetProvider};
-use crate::types::AssetType;
+use crate::error::to_py_err;
+use crate::PyAssetType;
+use crate::PyMetadataProvider;
+use osml_imagery_io::buffered::BufferedDataAssetProvider;
+use osml_imagery_io::{AssetMetadata, DataAssetProvider};
 
 /// Constructs data assets entirely in memory for DES segment writing.
 ///
@@ -151,14 +152,14 @@ impl PyBufferedDataAssetProvider {
 
     /// Asset category.
     #[getter]
-    fn asset_type(&self) -> AssetType {
-        AssetType::Data
+    fn asset_type(&self) -> PyAssetType {
+        PyAssetType::Data
     }
 
     /// Raw asset bytes as a ``BytesIO`` object.
     #[getter]
     fn raw_asset<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let bytes = self.inner.raw_asset()?;
+        let bytes = self.inner.raw_asset().map_err(to_py_err)?;
         let py_bytes = PyBytes::new(py, &bytes);
 
         let io_module = py.import("io")?;

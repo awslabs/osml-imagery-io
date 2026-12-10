@@ -10,10 +10,10 @@ use crate::jbp::error::JBPError;
 use crate::jbp::types::NitfFormat;
 
 /// NITF 2.1 magic number (first 9 bytes of file)
-pub const NITF21_MAGIC: &[u8; 9] = b"NITF02.10";
+pub(crate) use crate::format::NITF21_MAGIC;
 
 /// NSIF 1.0 magic number (first 9 bytes of file)
-pub const NSIF10_MAGIC: &[u8; 9] = b"NSIF01.00";
+pub(crate) use crate::format::NSIF10_MAGIC;
 
 /// Minimum file size required for magic number validation
 pub const MAGIC_SIZE: usize = 9;

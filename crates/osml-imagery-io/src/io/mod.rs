@@ -372,5 +372,16 @@ impl fmt::Debug for CreateOptions {
     }
 }
 
-#[cfg(test)]
+// Exercises every format, so it needs them all compiled in.
+#[cfg(all(
+    test,
+    feature = "tiff",
+    feature = "jpeg2000",
+    feature = "png",
+    feature = "dted",
+    feature = "nitf"
+))]
 mod tests;
+
+#[cfg(test)]
+mod feature_gate_tests;

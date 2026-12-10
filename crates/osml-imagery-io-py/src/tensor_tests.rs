@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use pyo3::types::PyModule;
 
 use super::*;
-use crate::tensor::dlpack::DLPACK_FLAG_BITMASK_IS_COPIED;
+use osml_imagery_io::tensor::dlpack::DLPACK_FLAG_BITMASK_IS_COPIED;
 
 const HELPERS: &CStr = c"
 import numpy as np
@@ -146,7 +146,7 @@ fn tensor_to_numpy_complex64_values() {
     let values: [f32; 4] = [1.0, -2.0, 0.5, 3.0];
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
     Python::attach(|py| {
-        let tensor = DlTensor::block_from_bytes([1, 1, 2], PixelType::Complex64, &bytes).unwrap();
+        let tensor = DlTensor::from_bytes([1, 1, 2], PixelType::Complex64, &bytes).unwrap();
         let arr = tensor_to_numpy(py, tensor).unwrap().into_bound(py);
         let shape: Vec<usize> = arr.getattr("shape").unwrap().extract().unwrap();
         assert_eq!(shape, vec![1, 1, 2]);

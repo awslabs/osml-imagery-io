@@ -252,7 +252,7 @@ impl DatasetWriterImpl for JPEGDatasetWriter {
 // Tests
 // =============================================================================
 
-#[cfg(all(test, feature = "libjpeg-turbo"))]
+#[cfg(all(test, feature = "jpeg"))]
 mod tests {
     use super::*;
     use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};

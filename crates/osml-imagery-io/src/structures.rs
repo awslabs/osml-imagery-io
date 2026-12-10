@@ -94,6 +94,21 @@ impl FieldDescription {
 }
 
 impl StructureDefinition {
+    /// The structure identifier (the `.ksy` `meta.id`).
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The human-readable title, if the definition has one.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// The number of top-level fields.
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
     /// The top-level field names, in definition order.
     pub fn field_names(&self) -> Vec<String> {
         self.fields.iter().map(|f| f.id.clone()).collect()

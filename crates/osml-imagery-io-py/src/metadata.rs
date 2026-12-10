@@ -8,7 +8,7 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
-use crate::traits::MetadataProvider;
+use osml_imagery_io::MetadataProvider;
 
 /// A read-only metadata provider implementing the ``collections.abc.Mapping`` protocol.
 ///

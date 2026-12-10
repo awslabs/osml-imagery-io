@@ -25,7 +25,7 @@ from pathlib import Path
 
 from aws.osml.io import StructureRegistry
 
-STRUCTURES_DIR = Path("data/structures")
+STRUCTURES_DIR = Path("crates/osml-imagery-io/structures")
 
 
 def _build_bandsb_header(count: int = 1) -> bytes:

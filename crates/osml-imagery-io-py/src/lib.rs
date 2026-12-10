@@ -42,6 +42,7 @@ pub mod reader;
 pub(crate) mod stream;
 pub(crate) mod tensor;
 pub mod text;
+pub(crate) mod types;
 pub mod writer;
 
 pub use asset::PyAssetProvider;
@@ -57,13 +58,105 @@ pub use metadata::PyMetadataProvider;
 pub use parser::{PyStructureDefinition, PyStructureRegistry};
 pub use reader::PyDatasetReader;
 pub use text::PyTextAssetProvider;
+pub use types::{PyAssetType, PyPixelType};
 pub use writer::PyDatasetWriter;
+
+use pyo3::prelude::*;
+
+/// Python module for aws.osml.io._io
+#[pymodule]
+fn _io(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_class::<PyAssetType>()?;
+    m.add_class::<PyPixelType>()?;
+    m.add_class::<PyMetadataProvider>()?;
+    m.add_class::<PyBufferedMetadataProvider>()?;
+    m.add_class::<PyAssetProvider>()?;
+    m.add_class::<PyImageAssetProvider>()?;
+    m.add_class::<PyBufferedImageAssetProvider>()?;
+    m.add_class::<PyTextAssetProvider>()?;
+    m.add_class::<PyBufferedTextAssetProvider>()?;
+    m.add_class::<PyDataAssetProvider>()?;
+    m.add_class::<PyBufferedDataAssetProvider>()?;
+    m.add_class::<PyGraphicsAssetProvider>()?;
+    m.add_class::<PyDatasetReader>()?;
+    m.add_class::<PyDatasetWriter>()?;
+    m.add_class::<IO>()?;
+    // Parser bindings
+    m.add_class::<PyStructureRegistry>()?;
+    m.add_class::<PyStructureDefinition>()?;
+    // Codec decode bindings
+    m.add_function(wrap_pyfunction!(codecs::decode_jpeg2000, m)?)?;
+    m.add_function(wrap_pyfunction!(codecs::decode_jpeg, m)?)?;
+    m.add_function(wrap_pyfunction!(codecs::decode_jbp_block, m)?)?;
+    m.add_function(wrap_pyfunction!(codecs::decode_tiff_tile, m)?)?;
+    m.add_function(wrap_pyfunction!(codecs::decode_dted_tile, m)?)?;
+    Ok(())
+}
 
 /// Test support shared by the binding test modules.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use osml_imagery_io::{
+        AssetProvider, BufferedImageAssetProvider, ByteSink, CreateOptions, DatasetWriter,
+        DlTensor, Format, MemoryImageConfig, PixelType, Role, SinkOutput,
+    };
     use pyo3::prelude::*;
     use pyo3::sync::PyOnceLock;
+
+    /// A `size`×`size` one-band `u8` image. With `filled: false` no block is
+    /// ever set, so reading it — and so encoding it — fails.
+    fn image(key: &str, size: u32, filled: bool) -> AssetProvider {
+        let config = MemoryImageConfig::new(size, size)
+            .with_block_size(size, size)
+            .with_pixel_type(PixelType::UInt8);
+        let provider = BufferedImageAssetProvider::new(key, config);
+        if filled {
+            let n = size as usize;
+            provider
+                .set_full_image(DlTensor::zeros([1, n, n], PixelType::UInt8))
+                .unwrap();
+        }
+        AssetProvider::from(provider)
+    }
+
+    /// A PNG writer over `sink` holding one 8×8 image. With `fails`, its
+    /// `close` fails while encoding, before anything reaches the sink.
+    pub(crate) fn png_writer(sink: ByteSink, fails: bool) -> DatasetWriter {
+        let mut writer = osml_imagery_io::create(sink, Format::Png).unwrap();
+        writer
+            .add_asset("image:0", image("image:0", 8, !fails), "", "", [Role::DATA])
+            .unwrap();
+        writer
+    }
+
+    /// Writes a PNG through `sink` and returns what the commit produced.
+    pub(crate) fn write_png(sink: ByteSink) -> Vec<SinkOutput> {
+        png_writer(sink, false).close().unwrap()
+    }
+
+    /// A NITF R-set writer: a 16×16 base image to `base`, its 8×8
+    /// `overview:1` to `r1`.
+    pub(crate) fn rset_writer(base: ByteSink, r1: ByteSink) -> DatasetWriter {
+        let mut writer = CreateOptions::new(Format::Nitf)
+            .sink_with_roles(base, ["data"])
+            .sink_with_roles(r1, ["overview:1"])
+            .create()
+            .unwrap();
+        writer
+            .add_asset("image:0", image("image:0", 16, true), "", "", [Role::DATA])
+            .unwrap();
+        writer
+            .add_asset(
+                "image:0:overview:1",
+                image("image:0:overview:1", 8, true),
+                "",
+                "",
+                [Role::OVERVIEW],
+            )
+            .unwrap();
+        writer
+    }
 
     /// Import `fsspec` exactly once per test process before a test uses it.
     ///
