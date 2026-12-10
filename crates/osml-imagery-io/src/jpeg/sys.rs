@@ -1135,65 +1135,13 @@ mod tests {
         );
     }
 
-    /// Baseline assertion test: verifies J2K and TIFF FFI struct sizes are
-    /// already correct and remain unchanged after the JPEG fix.
-    ///
-    /// **Validates: Requirements 3.4, 3.5**
-    ///
-    /// These structs are NOT affected by the JPEG_LIB_VERSION bug — they
-    /// should PASS on both unfixed and fixed code.
+    /// Baseline assertion test: verifies the TIFF FFI struct size is already
+    /// correct and remains unchanged after the JPEG fix. (The OpenJPEG structs
+    /// are checked by the generated layout assertions in osml-openjpeg-sys.)
     #[test]
-    #[cfg(all(feature = "jpeg2000", feature = "tiff"))]
-    fn test_j2k_tiff_ffi_struct_sizes() {
-        use crate::j2k::sys::{
-            opj_cparameters_t, opj_dparameters_t, opj_image_cmptparm_t, opj_image_comp_t,
-            opj_image_t, opj_poc_t,
-        };
+    #[cfg(feature = "tiff")]
+    fn test_tiff_ffi_struct_sizes() {
         use crate::tiff::sys::TIFFFieldInfo;
-
-        // --- J2K struct size assertions ---
-
-        assert_eq!(
-            std::mem::size_of::<opj_image_comp_t>(),
-            64,
-            "opj_image_comp_t size mismatch: expected 64, got {}",
-            std::mem::size_of::<opj_image_comp_t>()
-        );
-
-        assert_eq!(
-            std::mem::size_of::<opj_image_t>(),
-            48,
-            "opj_image_t size mismatch: expected 48, got {}",
-            std::mem::size_of::<opj_image_t>()
-        );
-
-        assert_eq!(
-            std::mem::size_of::<opj_image_cmptparm_t>(),
-            36,
-            "opj_image_cmptparm_t size mismatch: expected 36, got {}",
-            std::mem::size_of::<opj_image_cmptparm_t>()
-        );
-
-        assert_eq!(
-            std::mem::size_of::<opj_poc_t>(),
-            148,
-            "opj_poc_t size mismatch: expected 148, got {}",
-            std::mem::size_of::<opj_poc_t>()
-        );
-
-        assert_eq!(
-            std::mem::size_of::<opj_dparameters_t>(),
-            8252,
-            "opj_dparameters_t size mismatch: expected 8252, got {}",
-            std::mem::size_of::<opj_dparameters_t>()
-        );
-
-        assert_eq!(
-            std::mem::size_of::<opj_cparameters_t>(),
-            18720,
-            "opj_cparameters_t size mismatch: expected 18720, got {}",
-            std::mem::size_of::<opj_cparameters_t>()
-        );
 
         // --- TIFF struct size assertion ---
 

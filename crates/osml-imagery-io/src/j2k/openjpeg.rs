@@ -35,7 +35,7 @@ use crate::owned_buffer::OwnedBuffer;
 use super::codec::J2KCodecCapabilities;
 use super::codec::{J2KCodec, J2KDecodeParams, J2KDecodeResult, J2KEncodeParams, J2KEncodeState};
 use super::ffi::{OjpCodec, OjpImage, OjpStream};
-use super::sys::{self, opj_cparameters_t, opj_dparameters_t, OPJ_TRUE};
+use osml_openjpeg_sys::{self as sys, opj_cparameters_t, opj_dparameters_t, OPJ_TRUE};
 
 // =============================================================================
 // Helpers
@@ -130,7 +130,7 @@ pub struct OpenJpegCodec {
 /// codestream larger than one buffer fill to observe partial (range) reads.
 #[cfg(test)]
 pub(crate) fn stream_buffer_size() -> usize {
-    sys::OPJ_STREAM_DEFAULT_BUFFER_SIZE
+    super::ffi::STREAM_BUFFER_SIZE
 }
 
 impl OpenJpegCodec {

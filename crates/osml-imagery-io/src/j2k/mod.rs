@@ -66,10 +66,8 @@ pub use reader::J2KDatasetReader;
 #[cfg(feature = "jpeg2000")]
 pub use writer::J2KDatasetWriter;
 
-// OpenJPEG implementation (feature-gated)
-#[cfg(feature = "jpeg2000")]
-pub(crate) mod sys;
-
+// OpenJPEG implementation (feature-gated). The raw declarations live in
+// osml-openjpeg-sys; `ffi` holds the safe wrappers over them.
 #[cfg(feature = "jpeg2000")]
 pub(crate) mod ffi;
 

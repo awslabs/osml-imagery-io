@@ -87,6 +87,7 @@ if [[ ! -f "$PREFIX/openjpeg/lib/libopenjp2.a" ]]; then
     fetch_extract "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz"
     cmake -S "$BUILD_DIR/openjpeg-${OPENJPEG_VERSION}" -B "$BUILD_DIR/build-openjpeg" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX/openjpeg" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
         -DBUILD_SHARED_LIBS=OFF \
         -DBUILD_CODEC=OFF \
         -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA

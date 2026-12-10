@@ -75,6 +75,7 @@ jobs:
           fetch_extract "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz"
           cmake -S "openjpeg-${OPENJPEG_VERSION}" -B build-openjpeg \
             -DCMAKE_INSTALL_PREFIX="${PREFIX}/openjpeg" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_CODEC=OFF \
             -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
@@ -140,7 +141,9 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --features static,extension-module
         env:
-          DEP_OPENJP2_ROOT: ${{ runner.temp }}/deps/openjpeg
+          OSML_OPENJPEG_SYS_STATIC: "1"
+          OSML_OPENJPEG_SYS_LIB_DIR: ${{ runner.temp }}/deps/openjpeg/lib
+          OSML_OPENJPEG_SYS_INCLUDE_DIR: ${{ runner.temp }}/deps/openjpeg/include/openjpeg-2.5
           DEP_JPEG_ROOT: ${{ runner.temp }}/deps/jpeg
           DEP_TIFF_ROOT: ${{ runner.temp }}/deps/tiff
           DEP_DEFLATE_ROOT: ${{ runner.temp }}/deps/libdeflate
@@ -256,6 +259,7 @@ jobs:
             fetch_extract "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz"
             cmake -S "openjpeg-${OPENJPEG_VERSION}" -B build-openjpeg \
               -DCMAKE_INSTALL_PREFIX="${PREFIX}/openjpeg" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
               -DBUILD_SHARED_LIBS=OFF \
               -DBUILD_CODEC=OFF \
               -DCMAKE_BUILD_TYPE=Release $CMAKE_EXTRA
@@ -320,7 +324,9 @@ jobs:
             cmake --build build-tiff --config Release
             cmake --install build-tiff
 
-            export DEP_OPENJP2_ROOT="${PREFIX}/openjpeg"
+            export OSML_OPENJPEG_SYS_STATIC=1
+            export OSML_OPENJPEG_SYS_LIB_DIR="${PREFIX}/openjpeg/lib"
+            export OSML_OPENJPEG_SYS_INCLUDE_DIR="${PREFIX}/openjpeg/include/openjpeg-2.5"
             export DEP_JPEG_ROOT="${PREFIX}/jpeg"
             export DEP_TIFF_ROOT="${PREFIX}/tiff"
             export DEP_DEFLATE_ROOT="${PREFIX}/libdeflate"
@@ -331,7 +337,9 @@ jobs:
               export DEP_XZ_ROOT="${PREFIX}/xz"
             fi
         env:
-          DEP_OPENJP2_ROOT: /tmp/deps/openjpeg
+          OSML_OPENJPEG_SYS_STATIC: "1"
+          OSML_OPENJPEG_SYS_LIB_DIR: /tmp/deps/openjpeg/lib
+          OSML_OPENJPEG_SYS_INCLUDE_DIR: /tmp/deps/openjpeg/include/openjpeg-2.5
           DEP_JPEG_ROOT: /tmp/deps/jpeg
           DEP_TIFF_ROOT: /tmp/deps/tiff
           DEP_DEFLATE_ROOT: /tmp/deps/libdeflate

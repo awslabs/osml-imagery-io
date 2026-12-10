@@ -1,7 +1,7 @@
 //! Build script for the Python extension module.
 //!
-//! In `static` mode the core crate's build script force-loads libtiff and
-//! OpenJPEG (and on Linux, orders every archive) with `rustc-link-arg`, which
+//! In `static` mode the core crate's build script force-loads libtiff (and on
+//! Linux, orders its archives) with `rustc-link-arg`, which
 //! Cargo applies only to the core package's own targets. Core hands the same
 //! flags on as `links` metadata; this re-emits them for the extension module.
 
