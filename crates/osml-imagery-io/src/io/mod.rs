@@ -21,6 +21,8 @@ use crate::composite::{CompositeDatasetReader, CompositeDatasetWriter};
 use crate::error::{CodecError, Result};
 use crate::format::Format;
 use crate::owned_buffer::OwnedBuffer;
+#[cfg(feature = "nitf")]
+use crate::parser::StructureRegistry;
 use crate::reader::DatasetReader;
 use crate::role::Role;
 use crate::sink::{open_sink, ByteSink};
@@ -98,6 +100,7 @@ pub fn create(sink: impl Into<ByteSink>, format: Format) -> Result<DatasetWriter
 pub struct OpenOptions {
     format: Option<Format>,
     sources: Vec<(ByteSource, Option<Vec<Role>>)>,
+    structures: Structures,
 }
 
 impl OpenOptions {
@@ -109,6 +112,30 @@ impl OpenOptions {
     /// Read every file as `f` instead of detecting each file's format.
     pub fn format(mut self, f: Format) -> Self {
         self.format = Some(f);
+        self
+    }
+
+    /// Resolve NITF/NSIF header, TRE, and DES definitions through `registry`,
+    /// whose search paths and registered definitions take priority over the
+    /// built-ins. Without this, only the built-in definitions are used.
+    ///
+    /// One registry may be shared by many opens; it caches each definition it
+    /// parses, so sharing it also saves re-parsing.
+    ///
+    /// ```ignore
+    /// use std::sync::Arc;
+    /// use osml_imagery_io::{structures::StructureRegistry, OpenOptions};
+    ///
+    /// let mut registry = StructureRegistry::new();
+    /// registry.add_search_path("/path/to/my/structures");
+    /// let reader = OpenOptions::new()
+    ///     .structures(Arc::new(registry))
+    ///     .source("image.ntf")
+    ///     .open()?;
+    /// ```
+    #[cfg(feature = "nitf")]
+    pub fn structures(mut self, registry: Arc<StructureRegistry>) -> Self {
+        self.structures = Structures(Some(registry));
         self
     }
 
@@ -150,7 +177,11 @@ impl OpenOptions {
     /// or a second nameless file without roles, and `InvalidData` for an
     /// overview file without an image.
     pub fn open(self) -> Result<DatasetReader> {
-        let Self { format, sources } = self;
+        let Self {
+            format,
+            sources,
+            structures,
+        } = self;
         if sources.is_empty() {
             return Err(CodecError::InvalidInput(
                 "no source to open; add one with OpenOptions::source".to_string(),
@@ -169,15 +200,19 @@ impl OpenOptions {
 
         if count == 1 {
             let (format, buffer) = slots[0].resolve(format)?;
-            return Ok(DatasetReader::from_impl(reader_for(format, buffer)?));
+            return Ok(DatasetReader::from_impl(reader_for(
+                format,
+                buffer,
+                &structures,
+            )?));
         }
 
         let (base_format, base_buffer) = slots[routes.base].resolve(format)?;
-        let base = reader_for(base_format, base_buffer)?;
+        let base = reader_for(base_format, base_buffer, &structures)?;
         let mut overviews = Vec::with_capacity(routes.overviews.len());
         for &(level, idx) in &routes.overviews {
             let (overview_format, buffer) = slots[idx].resolve(format)?;
-            let reader = reader_for(overview_format, buffer)?;
+            let reader = reader_for(overview_format, buffer, &structures)?;
             let image = primary_image(reader.as_ref()).ok_or_else(|| {
                 CodecError::InvalidFormat(format!(
                     "R-set file {} does not contain an image asset",
@@ -197,7 +232,30 @@ impl fmt::Debug for OpenOptions {
         f.debug_struct("OpenOptions")
             .field("format", &self.format)
             .field("sources", &self.sources)
+            .field("structures", &self.structures.is_set())
             .finish()
+    }
+}
+
+/// The caller's structure registry for NITF/NSIF, if any. Empty when the
+/// `nitf` feature is off, so the dispatch signatures do not depend on it.
+#[derive(Default)]
+pub(crate) struct Structures(#[cfg(feature = "nitf")] Option<Arc<StructureRegistry>>);
+
+impl Structures {
+    fn is_set(&self) -> bool {
+        #[cfg(feature = "nitf")]
+        return self.0.is_some();
+        #[cfg(not(feature = "nitf"))]
+        false
+    }
+
+    /// The caller's registry, or a fresh one with the built-in definitions.
+    #[cfg(feature = "nitf")]
+    pub(crate) fn registry(&self) -> Arc<StructureRegistry> {
+        self.0
+            .clone()
+            .unwrap_or_else(|| Arc::new(StructureRegistry::new()))
     }
 }
 
@@ -252,6 +310,7 @@ pub struct CreateOptions {
     format: Format,
     sinks: Vec<(ByteSink, Option<Vec<Role>>)>,
     strict_encoding: bool,
+    structures: Structures,
 }
 
 impl CreateOptions {
@@ -261,6 +320,7 @@ impl CreateOptions {
             format,
             sinks: Vec::new(),
             strict_encoding: false,
+            structures: Structures::default(),
         }
     }
 
@@ -293,6 +353,15 @@ impl CreateOptions {
         self
     }
 
+    /// Encode NITF/NSIF headers, TREs, and DESs with the definitions `registry`
+    /// resolves, as [`OpenOptions::structures`] does for reading. Without
+    /// this, only the built-in definitions are used.
+    #[cfg(feature = "nitf")]
+    pub fn structures(mut self, registry: Arc<StructureRegistry>) -> Self {
+        self.structures = Structures(Some(registry));
+        self
+    }
+
     /// Opens every routed sink, in the order added, and creates the dataset.
     ///
     /// [`DatasetWriter::close`] commits the sinks in that order and returns one
@@ -309,6 +378,7 @@ impl CreateOptions {
             format,
             sinks,
             strict_encoding,
+            structures,
         } = self;
         format.ensure_supported()?;
         if sinks.is_empty() {
@@ -337,7 +407,7 @@ impl CreateOptions {
             }
             let (output, commit) = open_sink(sink).map_err(CodecError::Io)?;
             commits.push(commit);
-            let mut writer = writer_for(format, output)?;
+            let mut writer = writer_for(format, output, &structures)?;
             if strict_encoding {
                 writer.set_strict_encoding(true);
             }
@@ -368,6 +438,7 @@ impl fmt::Debug for CreateOptions {
             .field("format", &self.format)
             .field("sinks", &self.sinks)
             .field("strict_encoding", &self.strict_encoding)
+            .field("structures", &self.structures.is_set())
             .finish()
     }
 }

@@ -85,20 +85,14 @@ pub type toff_t = u64;
 pub type ttag_t = u32;
 pub type tdir_t = u32;
 pub type thandle_t = *mut ::core::ffi::c_void;
-pub type TIFFErrorHandler = ::core::option::Option<
+pub type TIFFErrorHandlerExtR = ::core::option::Option<
     unsafe extern "C" fn(
-        arg1: *const ::core::ffi::c_char,
-        arg2: *const ::core::ffi::c_char,
-        arg3: va_list,
-    ),
->;
-pub type TIFFErrorHandlerExt = ::core::option::Option<
-    unsafe extern "C" fn(
-        arg1: thandle_t,
+        arg1: *mut TIFF,
+        user_data: *mut ::core::ffi::c_void,
         arg2: *const ::core::ffi::c_char,
         arg3: *const ::core::ffi::c_char,
         arg4: va_list,
-    ),
+    ) -> ::core::ffi::c_int,
 >;
 pub type TIFFReadWriteProc = ::core::option::Option<
     unsafe extern "C" fn(
@@ -123,12 +117,26 @@ pub type TIFFMapFileProc = ::core::option::Option<
 pub type TIFFUnmapFileProc = ::core::option::Option<
     unsafe extern "C" fn(arg1: thandle_t, base: *mut ::core::ffi::c_void, size: toff_t),
 >;
-pub type TIFFExtendProc = ::core::option::Option<unsafe extern "C" fn(arg1: *mut TIFF)>;
 extern "C" {
     pub fn TIFFGetVersion() -> *const ::core::ffi::c_char;
 }
 extern "C" {
     pub fn TIFFIsCODECConfigured(arg1: u16) -> ::core::ffi::c_int;
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct _TIFFField {
+    _unused: [u8; 0],
+}
+pub type TIFFField = _TIFFField;
+extern "C" {
+    pub fn TIFFFieldWithTag(arg1: *mut TIFF, arg2: u32) -> *const TIFFField;
+}
+extern "C" {
+    pub fn TIFFFieldPassCount(arg1: *const TIFFField) -> ::core::ffi::c_int;
+}
+extern "C" {
+    pub fn TIFFFieldReadCount(arg1: *const TIFFField) -> ::core::ffi::c_int;
 }
 extern "C" {
     pub fn TIFFClose(tif: *mut TIFF);
@@ -163,20 +171,33 @@ extern "C" {
 extern "C" {
     pub fn TIFFWriteDirectory(arg1: *mut TIFF) -> ::core::ffi::c_int;
 }
-extern "C" {
-    pub fn TIFFSetErrorHandler(arg1: TIFFErrorHandler) -> TIFFErrorHandler;
+#[repr(C)]
+#[derive(Debug)]
+pub struct TIFFOpenOptions {
+    _unused: [u8; 0],
 }
 extern "C" {
-    pub fn TIFFSetErrorHandlerExt(arg1: TIFFErrorHandlerExt) -> TIFFErrorHandlerExt;
+    pub fn TIFFOpenOptionsAlloc() -> *mut TIFFOpenOptions;
 }
 extern "C" {
-    pub fn TIFFSetWarningHandler(arg1: TIFFErrorHandler) -> TIFFErrorHandler;
+    pub fn TIFFOpenOptionsFree(arg1: *mut TIFFOpenOptions);
 }
 extern "C" {
-    pub fn TIFFSetWarningHandlerExt(arg1: TIFFErrorHandlerExt) -> TIFFErrorHandlerExt;
+    pub fn TIFFOpenOptionsSetErrorHandlerExtR(
+        opts: *mut TIFFOpenOptions,
+        handler: TIFFErrorHandlerExtR,
+        errorhandler_user_data: *mut ::core::ffi::c_void,
+    );
 }
 extern "C" {
-    pub fn TIFFClientOpen(
+    pub fn TIFFOpenOptionsSetWarningHandlerExtR(
+        opts: *mut TIFFOpenOptions,
+        handler: TIFFErrorHandlerExtR,
+        warnhandler_user_data: *mut ::core::ffi::c_void,
+    );
+}
+extern "C" {
+    pub fn TIFFClientOpenExt(
         arg1: *const ::core::ffi::c_char,
         arg2: *const ::core::ffi::c_char,
         arg3: thandle_t,
@@ -187,10 +208,8 @@ extern "C" {
         arg8: TIFFSizeProc,
         arg9: TIFFMapFileProc,
         arg10: TIFFUnmapFileProc,
+        opts: *mut TIFFOpenOptions,
     ) -> *mut TIFF;
-}
-extern "C" {
-    pub fn TIFFSetTagExtender(arg1: TIFFExtendProc) -> TIFFExtendProc;
 }
 extern "C" {
     pub fn TIFFNumberOfTiles(arg1: *mut TIFF) -> u32;

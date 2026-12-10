@@ -88,15 +88,35 @@ pub struct JBPDatasetReader {
 }
 
 impl JBPDatasetReader {
-    /// Create a new reader from an `OwnedBuffer`.
+    /// Create a new reader from an `OwnedBuffer`, with the built-in structure
+    /// definitions.
+    #[cfg(test)]
     pub fn from_buffer(buffer: OwnedBuffer) -> Result<Self, CodecError> {
-        Self::from_buffer_with_options(buffer, JBPReaderOptions::default())
+        Self::from_buffer_with_registry(buffer, Arc::new(StructureRegistry::new()))
+    }
+
+    /// Create a new reader from an `OwnedBuffer` that resolves header, TRE,
+    /// and DES definitions through `registry`.
+    pub fn from_buffer_with_registry(
+        buffer: OwnedBuffer,
+        registry: Arc<StructureRegistry>,
+    ) -> Result<Self, CodecError> {
+        Self::open(buffer, JBPReaderOptions::default(), registry)
     }
 
     /// Create a new reader from an `OwnedBuffer` with custom options.
+    #[cfg(test)]
     pub fn from_buffer_with_options(
         buffer: OwnedBuffer,
         options: JBPReaderOptions,
+    ) -> Result<Self, CodecError> {
+        Self::open(buffer, options, Arc::new(StructureRegistry::new()))
+    }
+
+    fn open(
+        buffer: OwnedBuffer,
+        options: JBPReaderOptions,
+        registry: Arc<StructureRegistry>,
     ) -> Result<Self, CodecError> {
         let mut warnings = Vec::new();
 
@@ -123,10 +143,6 @@ impl JBPDatasetReader {
 
         // Validate magic number and detect format
         let format = validate_nitf_magic(probe_data)?;
-
-        // Create structure registry for all NITF structure definitions
-        // All definitions are loaded from KSY files in structures/
-        let registry = Arc::new(StructureRegistry::new());
 
         // Load file header structure definition from registry (KSY file)
         let file_header_definition =
@@ -2567,10 +2583,10 @@ mod tre_property_tests {
             prop_assert!(reader.is_ok(), "Reader creation should succeed");
             let reader = reader.unwrap();
 
-            // Verify registry is initialized
+            // Verify the registry resolves the built-in definitions
             prop_assert!(
-                !reader.registry.search_paths().is_empty(),
-                "Registry should be initialized"
+                reader.registry.get("tre_geolob").is_some(),
+                "Registry should resolve built-in definitions"
             );
 
             // Access all image segments - TRE extraction should not error

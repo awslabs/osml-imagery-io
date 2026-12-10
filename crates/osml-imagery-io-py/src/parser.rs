@@ -18,6 +18,27 @@ use osml_imagery_io::structures::{
     FieldDescription, StructureDefinition, StructureRegistry, WriteError,
 };
 
+// ==================== Environment ====================
+
+/// Environment variable listing extra structure search paths, separated like
+/// `PATH` (`:`; `;` on Windows). Read here, in the bindings, because the core
+/// crate reads no environment variables.
+const STRUCTURE_PATH_ENV: &str = "OSML_IO_STRUCTURE_PATH";
+
+/// A registry with the built-in definitions plus each existing directory in
+/// `OSML_IO_STRUCTURE_PATH`, in order (later paths take priority).
+pub(crate) fn env_structure_registry() -> StructureRegistry {
+    let mut registry = StructureRegistry::new();
+    if let Some(paths) = std::env::var_os(STRUCTURE_PATH_ENV) {
+        for path in std::env::split_paths(&paths) {
+            if path.exists() {
+                registry.add_search_path(path);
+            }
+        }
+    }
+    registry
+}
+
 // ==================== Error Conversion ====================
 
 /// The Python exception for a failed `StructureDefinition.encode`.
@@ -74,15 +95,15 @@ pub struct PyStructureRegistry {
 
 #[pymethods]
 impl PyStructureRegistry {
-    /// Create a new registry with default search paths.
+    /// Create a new registry with the built-in definitions.
     ///
-    /// Default search paths include the package data directory
-    /// (``data/structures/``) and any paths listed in the
-    /// ``OSML_IO_STRUCTURE_PATH`` environment variable.
+    /// Its search paths are the existing directories listed in the
+    /// ``OSML_IO_STRUCTURE_PATH`` environment variable (separated by ``:``,
+    /// or ``;`` on Windows), read when the registry is created.
     #[new]
     fn new() -> Self {
         Self {
-            inner: StructureRegistry::new(),
+            inner: env_structure_registry(),
         }
     }
 
