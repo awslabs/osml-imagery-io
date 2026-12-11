@@ -3,7 +3,7 @@
 **Transitional.** This crate is an implementation detail of
 [`osml-imagery-io`](https://crates.io/crates/osml-imagery-io). It is published
 only because a crates.io crate cannot depend on an unpublished one. It makes no
-stability promise of its own and will be replaced by
+stability promise of its own and may be replaced by
 [`turbojpeg-sys`](https://crates.io/crates/turbojpeg-sys) once that crate
 exposes the libjpeg API, which 12-bit decoding and libtiff need (today it
 covers the TurboJPEG API only). Depend on `osml-imagery-io`, not on this crate.
@@ -28,20 +28,42 @@ depends on it rather than linking a second copy.
 | `OSML_LIBJPEG_TURBO_SYS_INCLUDE_DIR` | Directory holding `turbojpeg.h`, `jpeglib.h`, and `jconfig.h` |
 | `OSML_LIBJPEG_TURBO_SYS_STATIC=1` | Links `libturbojpeg.a` and `libjpeg.a` (`turbojpeg-static.lib` and `jpeg-static.lib` on MSVC) statically; requires `_LIB_DIR` |
 
+When `DOCS_RS` is set (a docs.rs build), the build script links nothing and
+skips the version guard.
+
 The build fails unless the library is libjpeg-turbo 3.x with x ≥ 1. The
 version is read from `LIBJPEG_TURBO_VERSION` in `_INCLUDE_DIR/jconfig.h` when
 set, otherwise from `_LIB_DIR/pkgconfig/libturbojpeg.pc` or
 `pkg-config --modversion`. Several LTS distributions (Ubuntu 24.04, Debian 12)
 ship libjpeg-turbo 2.1, which is too old; install 3.1 separately there.
 
+The layout assertions in the declarations hold on 64-bit non-Windows targets.
+On Windows, libjpeg's `boolean` is one byte and `long` is four, so the libjpeg
+struct layouts differ from the committed ones.
+
+## Coexisting with another libjpeg-turbo `-sys` crate
+
 The `links` key is `osml_turbojpeg`, so this crate can coexist with another
 libjpeg-turbo `-sys` crate in one dependency graph. Dependents see
 `DEP_OSML_TURBOJPEG_VERSION`, `DEP_OSML_TURBOJPEG_STATIC` (`1` or `0`), and,
 when known, `DEP_OSML_TURBOJPEG_INCLUDE` and `DEP_OSML_TURBOJPEG_LIB_DIR`.
 
-The layout assertions in the declarations hold on 64-bit non-Windows targets.
-On Windows, libjpeg's `boolean` is one byte and `long` is four, so the libjpeg
-struct layouts differ from the committed ones.
+The distinct key opts out of Cargo's one-crate-per-native-library check. With
+dynamic linking that is harmless: both crates resolve to the same shared
+library. With static linking (this crate's `_STATIC=1`, or a `-sys` crate that
+links libjpeg-turbo statically), a binary can end up with two copies of the
+`tj*` and `jpeg_*` symbols: a link error or, worse, one copy silently winning.
+Link libjpeg-turbo dynamically in a graph that also contains `turbojpeg-sys`.
+
+We chose a distinct key over sharing `turbojpeg-sys`'s so that the common
+dynamic case works: a shared key would make Cargo reject any graph holding both
+crates, even when they link the same system library.
+
+## Supported targets
+
+64-bit Linux and macOS (`x86_64` and `aarch64`), the targets `osml-imagery-io`
+builds and tests on. Windows is not supported: the libjpeg layout assertions
+fail there (above).
 
 ## Regenerating the declarations
 
@@ -51,6 +73,9 @@ release installed by `scripts/build-static-deps.sh`. Do not edit it by hand.
 
 ## License
 
-Apache-2.0. libjpeg-turbo itself is under the IJG License, the Modified
-(3-clause) BSD License, and the zlib License, and is not distributed with this
-crate.
+Apache-2.0 (`LICENSE`, `NOTICE`). libjpeg-turbo itself is not distributed with
+this crate, but `src/lib.rs` is derived from libjpeg-turbo's headers: the libjpeg
+API headers are under the IJG License (`README.ijg`) and the TurboJPEG API header
+under the Modified (3-clause) BSD License, both described in
+`LICENSE-libjpeg-turbo.md`. This software is based in part on the work of the
+Independent JPEG Group.

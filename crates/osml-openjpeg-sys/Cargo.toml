@@ -4,12 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Transitional implementation detail of osml-imagery-io: raw OpenJPEG (libopenjp2) declarations, linked from the system. No stability promise; to be replaced by a third-party -sys crate."
+description = "Transitional implementation detail of osml-imagery-io: raw OpenJPEG (libopenjp2) declarations, linked from the system. No stability promise; may be replaced by openjpeg-sys. Depend on osml-imagery-io instead."
 readme = "README.md"
-keywords = ["openjpeg", "jpeg2000", "ffi", "sys"]
 categories = ["external-ffi-bindings"]
 links = "osml_openjp2"
 build = "build.rs"
+
+# No keywords: this crate is an implementation detail, and keywords would list it
+# beside the community -sys crates in search results.
+
+[package.metadata.docs.rs]
+# build.rs skips linking under DOCS_RS. The committed declarations' layout
+# assertions hold on the supported targets only (see README.md).
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
 name = "osml_openjpeg_sys"

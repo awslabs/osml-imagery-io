@@ -3,7 +3,7 @@
 **Transitional.** This crate is an implementation detail of
 [`osml-imagery-io`](https://crates.io/crates/osml-imagery-io). It is published
 only because a crates.io crate cannot depend on an unpublished one. It makes no
-stability promise of its own and will be replaced by
+stability promise of its own and may be replaced by
 [`openjpeg-sys`](https://crates.io/crates/openjpeg-sys) once that crate can link
 a system OpenJPEG (today it always compiles its bundled copy). Depend on
 `osml-imagery-io`, not on this crate.
@@ -22,13 +22,35 @@ compiles no C, and consumers never run bindgen.
 | `OSML_OPENJPEG_SYS_INCLUDE_DIR` | Directory holding `openjpeg.h` and `opj_config.h` (e.g. `<prefix>/include/openjpeg-2.5`) |
 | `OSML_OPENJPEG_SYS_STATIC=1` | Links `libopenjp2.a` (`openjp2.lib` on MSVC) statically; requires `_LIB_DIR` |
 
+When `DOCS_RS` is set (a docs.rs build), the build script links nothing and
+skips the version guard.
+
 The build fails unless the library is OpenJPEG 2.x with x ≥ 5. The version is
 read from `_INCLUDE_DIR/opj_config.h` when set, otherwise from
 `_LIB_DIR/pkgconfig/libopenjp2.pc` or `pkg-config --modversion`.
 
+## Coexisting with another OpenJPEG `-sys` crate
+
 The `links` key is `osml_openjp2`, so this crate can coexist with another
 OpenJPEG `-sys` crate in one dependency graph. Dependents see
 `DEP_OSML_OPENJP2_VERSION` and, when known, `DEP_OSML_OPENJP2_INCLUDE`.
+
+The distinct key opts out of Cargo's one-crate-per-native-library check. With
+dynamic linking that is harmless: both crates resolve to the same shared
+library. With static linking (this crate's `_STATIC=1`, or `openjpeg-sys`,
+which always compiles and links its bundled copy statically), a binary can end
+up with two copies of the `opj_*` symbols: a link error or, worse, one copy
+silently winning. Link OpenJPEG dynamically, and do not combine this crate with
+`openjpeg-sys`'s bundled build.
+
+We chose a distinct key over sharing `openjpeg-sys`'s so that the common dynamic
+case works: a shared key would make Cargo reject any graph holding both crates,
+even when they link the same system library.
+
+## Supported targets
+
+64-bit Linux and macOS (`x86_64` and `aarch64`), the targets `osml-imagery-io`
+builds and tests on. Windows is not supported yet.
 
 ## Regenerating the declarations
 
@@ -38,5 +60,7 @@ installed by `scripts/build-static-deps.sh`. Do not edit it by hand.
 
 ## License
 
-Apache-2.0. OpenJPEG itself is BSD-2-Clause and is not distributed with this
-crate.
+Apache-2.0 (`LICENSE`, `NOTICE`). OpenJPEG itself is not distributed with this
+crate, but `src/lib.rs` is derived from OpenJPEG's headers, which are under the
+2-clause BSD License; their copyright notice and license are in
+`LICENSE-openjpeg`.

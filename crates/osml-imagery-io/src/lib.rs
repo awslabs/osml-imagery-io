@@ -3,6 +3,10 @@
 //! This crate provides Rust implementations of image format decoders and encoders
 //! for geospatial imagery formats including NITF and GeoTIFF.
 
+// docs.rs builds with `--cfg docsrs` (see `[package.metadata.docs.rs]`) to label
+// feature-gated items.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 // Format implementations are private: consumers reach them only through
 // `open` / `create`, the provider traits, and `codec::decode_tile`. These
 // modules were public before 0.3.0, so they still carry API that nothing in
@@ -36,6 +40,7 @@ mod role;
 mod sink;
 mod source;
 #[cfg(feature = "nitf")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nitf")))]
 pub mod structures;
 pub mod tensor;
 #[cfg(feature = "tiff")]
