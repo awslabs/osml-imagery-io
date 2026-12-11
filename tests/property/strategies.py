@@ -11,7 +11,7 @@ This module provides reusable strategies for generating:
 - NITF metadata key-value pairs
 """
 
-from typing import Set, Tuple
+from typing import Sequence, Set, Tuple
 
 import numpy as np
 from aws.osml.io import PixelType
@@ -647,6 +647,7 @@ def masked_image(
     max_size: int = 128,
     min_bands: int = 1,
     max_bands: int = 3,
+    ic_values: Sequence[str] = ("NM", "M8", "M3"),
 ) -> Tuple[np.ndarray, PixelType, int, int, int, int, int, Set[Tuple[int, int]], str]:
     """Composite strategy for generating masked images with metadata.
 
@@ -664,6 +665,9 @@ def masked_image(
         max_size: Maximum dimension size (default 128)
         min_bands: Minimum band count (default 1)
         max_bands: Maximum band count (default 3)
+        ic_values: IC codes to draw from (default all three). Restrict this rather
+            than filtering with ``assume()``, which discards most inputs and trips
+            Hypothesis's ``filter_too_much`` health check.
 
     Returns:
         Tuple of (array, pixel_type, num_bands, num_rows, num_cols,
@@ -680,7 +684,7 @@ def masked_image(
     """
     # Choose IC value first, as it affects pixel type and dimension constraints
     # NM = uncompressed with mask, M8 = JPEG 2000 with mask, M3 = JPEG DCT with mask
-    ic_value = draw(st.sampled_from(["NM", "M8", "M3"]))
+    ic_value = draw(st.sampled_from(list(ic_values)))
 
     # M3 (JPEG DCT) only supports 8-bit and standard JPEG band counts (1 or 3).
     # 2-band JPEG is not a valid configuration.

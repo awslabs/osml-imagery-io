@@ -7,7 +7,8 @@ Consolidates all masking tests into three property-focused classes:
 - TestPadPixelPreservation — pad pixel value accessible after roundtrip
 
 The ``masked_image`` strategy generates IC=NM, M8, and M3, so every test
-method covers all three compression modes unless filtered with ``assume()``.
+method covers all three compression modes unless restricted with its ``ic_values``
+argument.
 """
 
 import numpy as np
@@ -47,11 +48,6 @@ def _masking_hints(ic_value, block_height, block_width, num_rows, num_cols, num_
         if num_bands == 3:
             hints["IMODE"] = "P"
     return hints
-
-
-def _is_lossless(ic_value: str) -> bool:
-    """Return True if the IC code uses lossless compression."""
-    return ic_value in _LOSSLESS_IC
 
 
 # ============================================================================
@@ -109,7 +105,7 @@ class TestMaskedBlockDataCorrectness:
     Lossy IC codes (M3, M8) require PSNR >= MIN_PSNR_DB.
     """
 
-    @given(masked_image(min_size=32, max_size=64, min_bands=1, max_bands=3))
+    @given(masked_image(min_size=32, max_size=64, min_bands=1, max_bands=3, ic_values=sorted(_LOSSLESS_IC)))
     @pbt_settings
     def test_lossless_masked_block_data(self, image_tuple):
         """For lossless masked IC codes (NM), provided blocks match exactly."""
@@ -117,7 +113,6 @@ class TestMaskedBlockDataCorrectness:
          block_height, block_width, provided_blocks, ic_value) = image_tuple
 
         assume(len(provided_blocks) > 0)
-        assume(_is_lossless(ic_value))
 
         hints = _masking_hints(ic_value, block_height, block_width, num_rows, num_cols, num_bands)
         path = write_masked_jbp(
@@ -158,7 +153,7 @@ class TestMaskedBlockDataCorrectness:
             if path.exists():
                 path.unlink()
 
-    @given(masked_image(min_size=64, max_size=128, min_bands=1, max_bands=3))
+    @given(masked_image(min_size=64, max_size=128, min_bands=1, max_bands=3, ic_values=sorted(_LOSSY_IC)))
     @pbt_settings
     def test_lossy_masked_block_data(self, image_tuple):
         """For lossy masked IC codes (M3, M8), provided blocks meet quality bounds."""
@@ -166,7 +161,6 @@ class TestMaskedBlockDataCorrectness:
          block_height, block_width, provided_blocks, ic_value) = image_tuple
 
         assume(len(provided_blocks) > 0)
-        assume(not _is_lossless(ic_value))
 
         hints = _masking_hints(ic_value, block_height, block_width, num_rows, num_cols, num_bands)
         path = write_masked_jbp(
@@ -179,6 +173,7 @@ class TestMaskedBlockDataCorrectness:
             reader = IO.open([str(path)], "r")
             asset = reader.get_asset("image:0")
 
+            image_range = float(array.max()) - float(array.min())
             for block_row, block_col in provided_blocks:
                 assert asset.has_block(block_row, block_col, 0), (
                     f"has_block({block_row}, {block_col}) should be True"
@@ -196,7 +191,9 @@ class TestMaskedBlockDataCorrectness:
                     f"Block ({block_row}, {block_col}) shape mismatch"
                 )
 
-                psnr = calculate_psnr(original_block, decoded_block, use_actual_range=True)
+                # Peak = the whole image's range, not the block's: a smooth block
+                # spanning ~25 DN scores < 28 dB on ~1 DN RMS error otherwise.
+                psnr = calculate_psnr(original_block, decoded_block, data_range=image_range)
                 assert psnr >= MIN_PSNR_DB, (
                     f"Block ({block_row}, {block_col}) PSNR {psnr:.2f} dB "
                     f"below threshold {MIN_PSNR_DB} dB (IC={ic_value})"
