@@ -16,16 +16,16 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/awslabs/osml-imagery-io"
 
 [workspace.dependencies]
-osml-imagery-io = { path = "crates/osml-imagery-io", version = "0.2.2", default-features = false }
-osml-openjpeg-sys = { path = "crates/osml-openjpeg-sys", version = "0.2.2" }
-osml-libjpeg-turbo-sys = { path = "crates/osml-libjpeg-turbo-sys", version = "0.2.2" }
-osml-libtiff-sys = { path = "crates/osml-libtiff-sys", version = "0.2.2" }
+osml-imagery-io = { path = "crates/osml-imagery-io", version = "=0.3.0", default-features = false }
+osml-openjpeg-sys = { path = "crates/osml-openjpeg-sys", version = "=0.3.0" }
+osml-libjpeg-turbo-sys = { path = "crates/osml-libjpeg-turbo-sys", version = "=0.3.0" }
+osml-libtiff-sys = { path = "crates/osml-libtiff-sys", version = "=0.3.0" }
 pyo3 = { version = "0.29", features = ["abi3-py39"] }
 numpy = "0.29"
 serde = { version = "1", features = ["derive"] }

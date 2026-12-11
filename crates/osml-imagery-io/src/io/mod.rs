@@ -134,6 +134,7 @@ impl OpenOptions {
     ///     .open()?;
     /// ```
     #[cfg(feature = "nitf")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "nitf")))]
     pub fn structures(mut self, registry: Arc<StructureRegistry>) -> Self {
         self.structures = Structures(Some(registry));
         self
@@ -357,6 +358,7 @@ impl CreateOptions {
     /// resolves, as [`OpenOptions::structures`] does for reading. Without
     /// this, only the built-in definitions are used.
     #[cfg(feature = "nitf")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "nitf")))]
     pub fn structures(mut self, registry: Arc<StructureRegistry>) -> Self {
         self.structures = Structures(Some(registry));
         self

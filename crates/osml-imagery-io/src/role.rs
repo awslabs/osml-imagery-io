@@ -33,7 +33,8 @@ impl Role {
     pub const METADATA: Role = Role(Cow::Borrowed("metadata"));
 
     /// A role from any string. Never fails; `overview:N` is validated only
-    /// where it routes a file ([`Role::routing`]).
+    /// where it routes a file, when [`OpenOptions::open`](crate::OpenOptions::open)
+    /// or [`CreateOptions::create`](crate::CreateOptions::create) assigns it.
     pub fn new(s: impl Into<String>) -> Self {
         Role(Cow::Owned(s.into()))
     }

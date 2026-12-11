@@ -45,6 +45,14 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+
+    // docs.rs only documents the crate, in an image that may lack the library or
+    // carry one older than the version guard allows. Documentation links nothing,
+    // so skip finding the library (and the guard) there.
+    if std::env::var_os("DOCS_RS").is_some() {
+        return;
+    }
 
     let settings = Settings::from_env(|name| std::env::var(name).ok());
     match resolve(&settings) {

@@ -3,7 +3,7 @@
 **Transitional.** This crate is an implementation detail of
 [`osml-imagery-io`](https://crates.io/crates/osml-imagery-io). It is published
 only because a crates.io crate cannot depend on an unpublished one. It makes no
-stability promise of its own and will be replaced by
+stability promise of its own and may be replaced by
 [`libtiff-sys`](https://crates.io/crates/libtiff-sys) once that crate builds
 with deflate (through libdeflate), zstd, LZMA, and LERC, and with JPEG through
 libjpeg-turbo (today it turns those codecs off and gets JPEG only through
@@ -38,21 +38,43 @@ dynamic linking. Static linking on MSVC is not supported yet.
 libjpeg-turbo's own switches (`OSML_LIBJPEG_TURBO_SYS_*`) decide how libjpeg
 is linked; a static libtiff needs a static libjpeg-turbo.
 
+When `DOCS_RS` is set (a docs.rs build), the build script links nothing and
+skips the version guard.
+
 The build fails unless the library is libtiff 4.x with x ≥ 7. The version is
 read from the `TIFFLIB_*_VERSION` macros in `_INCLUDE_DIR/tiffvers.h` when
 set, otherwise from `pkgconfig/libtiff-4.pc` under a `_LIB_DIR` entry or
 `pkg-config --modversion`. Several LTS distributions (Ubuntu 24.04, Debian 12)
 ship an older libtiff; install 4.7 separately there.
 
+The layout assertions in the declarations hold on 64-bit targets. libtiff's
+error and warning handler types take a `va_list`, which the declarations spell
+as an opaque pointer: that is how every supported 64-bit ABI passes a
+`va_list` argument.
+
+## Coexisting with another libtiff `-sys` crate
+
 The `links` key is `osml_tiff`, so this crate can coexist with another libtiff
 `-sys` crate in one dependency graph. Dependents see `DEP_OSML_TIFF_VERSION`,
 `DEP_OSML_TIFF_STATIC` (`1` or `0`), and, when known, `DEP_OSML_TIFF_INCLUDE`
 and `DEP_OSML_TIFF_LIB_DIR`.
 
-The layout assertions in the declarations hold on 64-bit targets. libtiff's
-error and warning handler types take a `va_list`, which the declarations spell
-as an opaque pointer: that is how every supported 64-bit ABI passes a
-`va_list` argument.
+The distinct key opts out of Cargo's one-crate-per-native-library check. With
+dynamic linking that is harmless: both crates resolve to the same shared
+library. With static linking (this crate's `_STATIC=1`, or a `-sys` crate that
+compiles and links libtiff statically), a binary can end up with two copies of
+the `TIFF*` symbols: a link error or, worse, one copy silently winning. Link
+libtiff dynamically in a graph that also contains `libtiff-sys`.
+
+We chose a distinct key over sharing `libtiff-sys`'s so that the common dynamic
+case works: a shared key would make Cargo reject any graph holding both crates,
+even when they link the same system library.
+
+## Supported targets
+
+64-bit Linux and macOS (`x86_64` and `aarch64`), the targets `osml-imagery-io`
+builds and tests on. Windows is not supported yet: static linking on MSVC is not
+implemented, and libjpeg-turbo's declarations do not hold there.
 
 ## Regenerating the declarations
 
@@ -62,5 +84,6 @@ installed by `scripts/build-static-deps.sh`. Do not edit it by hand.
 
 ## License
 
-Apache-2.0. libtiff itself is under the libtiff license (a BSD-style
-permissive license) and is not distributed with this crate.
+Apache-2.0 (`LICENSE`, `NOTICE`). libtiff itself is not distributed with this
+crate, but `src/lib.rs` is derived from libtiff's headers, which are under the
+LibTIFF license; its copyright notice and license are in `LICENSE-libtiff.md`.

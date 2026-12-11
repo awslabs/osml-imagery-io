@@ -2,8 +2,10 @@
 
 ## How to Cut a Release
 
-1. Update the version in both `Cargo.toml` and `pyproject.toml` (they must match).
-   `Cargo.lock` is gitignored and regenerates on the next `cargo` invocation, so it
+1. Update `[workspace.package] version` in the root `Cargo.toml`, and the `=X.Y.Z`
+   pins on the workspace crates in `[workspace.dependencies]` to match. Every crate
+   and the wheel take their version from it (`pyproject.toml` declares the version
+   `dynamic`, so maturin reads it from the bindings crate). `Cargo.lock` is gitignored and regenerates on the next `cargo` invocation, so it
    is not part of the commit.
 2. Commit the version bump.
 3. Tag the commit with a `v` prefix and push the tag:
