@@ -15,7 +15,12 @@ MIN_PSNR_DB = 28.0
 MIN_SSIM = 0.95
 
 
-def calculate_psnr(original: np.ndarray, decoded: np.ndarray, use_actual_range: bool = False) -> float:
+def calculate_psnr(
+    original: np.ndarray,
+    decoded: np.ndarray,
+    use_actual_range: bool = False,
+    data_range: float | None = None,
+) -> float:
     """Calculate Peak Signal-to-Noise Ratio in dB.
 
     PSNR measures the ratio between the maximum possible signal power
@@ -27,6 +32,10 @@ def calculate_psnr(original: np.ndarray, decoded: np.ndarray, use_actual_range: 
         use_actual_range: If True, use the actual data range (max - min) instead of
                          dtype range. This is more appropriate for images that don't
                          use the full dynamic range of the dtype.
+        data_range: Explicit peak signal value; overrides ``use_actual_range``. Pass
+                   the whole image's range when scoring one block of it, since a
+                   block's own range can be a few DN and would turn sub-DN noise
+                   into a low PSNR.
 
     Returns:
         PSNR value in decibels (dB). Returns float('inf') for identical images.
@@ -46,7 +55,9 @@ def calculate_psnr(original: np.ndarray, decoded: np.ndarray, use_actual_range: 
         return float('inf')
 
     # Determine max pixel value for PSNR calculation
-    if use_actual_range:
+    if data_range is not None and data_range > 0:
+        max_pixel = float(data_range)
+    elif use_actual_range:
         # Use actual data range (max - min) for images with limited dynamic range
         # This gives a more meaningful PSNR for images that don't use the full dtype range
         data_max = float(np.max(original))
