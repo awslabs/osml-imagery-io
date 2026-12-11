@@ -470,7 +470,8 @@ types:
           4-byte unsigned integer (UINT32), range 0 to 2^32-1.
 
       - id: DT_VALUES
-        size: dt_size
+        type: bytes
+        size: DT_SIZE
         repeat: expr
         repeat-expr: NUMBER_DT
         if: NUMBER_DT > 0

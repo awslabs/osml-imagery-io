@@ -145,6 +145,7 @@ seq:
       Range: 0 to NUMBER_FRAMES - 1 (0 for single-frame segments).
 
   - id: DT
+    type: bytes
     size: DT_SIZE
     repeat: expr
     repeat-expr: NUMBER_DT
