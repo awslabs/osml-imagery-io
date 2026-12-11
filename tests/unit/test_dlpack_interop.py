@@ -10,7 +10,7 @@ capsule shapes other producers emit, so no path depends on an optional library:
 
 - ``Versioned``: forwards ``max_version`` (numpy >= 2.1, torch >= 2.4) and returns a
   ``dltensor_versioned`` capsule.
-- ``LegacyOnly``: rejects ``max_version`` (numpy 2.0 on Python 3.9, older torch) and
+- ``LegacyOnly``: rejects ``max_version`` (numpy < 2.1, older torch) and
   returns a legacy ``dltensor`` capsule.
 - ``FakeDevice``: reports a CUDA device and serves the host-copy request
   ``__dlpack__(dl_device=(kDLCPU, 0), copy=True)``, as torch does for a CUDA tensor.
@@ -26,6 +26,14 @@ FIXTURE = Path("data/unit/nitf21-8x8-2band-complex64-nc.ntf")
 
 KDL_CPU = 1
 KDL_CUDA = 2
+
+# ``Versioned`` and ``FakeDevice`` forward ``max_version``/``dl_device``/``copy`` to
+# numpy's own ``__dlpack__``, which accepts them only from numpy 2.1. The legacy-capsule
+# fallback those producers would exercise on older numpy is covered by ``LegacyOnly``.
+_NUMPY_VERSIONED_DLPACK = tuple(int(p) for p in np.__version__.split(".")[:2]) >= (2, 1)
+requires_numpy_versioned_dlpack = pytest.mark.skipif(
+    not _NUMPY_VERSIONED_DLPACK, reason="numpy < 2.1: __dlpack__ does not accept max_version"
+)
 
 
 class Versioned:
@@ -201,6 +209,7 @@ def test_set_block_accepts_read_only_and_byteswapped_arrays():
     assert np.array_equal(provider.get_block(0, 1), swapped)
 
 
+@requires_numpy_versioned_dlpack
 def test_set_block_versioned_capsule():
     provider = make_provider()
     producer = Versioned(chw())
@@ -217,6 +226,7 @@ def test_set_block_legacy_capsule():
     assert np.array_equal(provider.get_block(0, 0), chw())
 
 
+@requires_numpy_versioned_dlpack
 def test_set_block_device_producer_gets_host_copy_request():
     provider = make_provider()
     producer = FakeDevice(chw())
