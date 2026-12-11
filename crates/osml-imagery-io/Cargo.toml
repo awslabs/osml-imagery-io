@@ -41,12 +41,12 @@ png = ["dep:png"]
 # DTED reader and writer.
 dted = []
 # NITF/NSIF container and the embedded .ksy structure definitions.
-nitf = ["dep:serde", "dep:serde_yaml"]
+nitf = ["dep:serde", "dep:serde-saphyr"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
-serde_yaml = { workspace = true, optional = true }
+serde-saphyr = { workspace = true, optional = true }
 thiserror.workspace = true
 memmap2.workspace = true
 png = { workspace = true, optional = true }
