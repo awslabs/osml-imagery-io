@@ -11,7 +11,7 @@
 #   source /path/to/osml-imagery-io/scripts/setup-dev-env.sh
 #
 # Prerequisites:
-#   - Python 3.9+ with a virtual environment activated (venv or conda)
+#   - Python 3.11+ with a virtual environment activated (venv or conda)
 #   - Rust toolchain installed
 
 # Only set -e when run as a script, not when sourced into an interactive shell
@@ -31,7 +31,7 @@ echo_error() { echo -e "${RED}✗${NC} $1"; }
 
 # Check for Python
 if ! command -v python3 &> /dev/null; then
-    echo_error "python3 not found. Please install Python 3.9+ first."
+    echo_error "python3 not found. Please install Python 3.11+ first."
     return 1 2>/dev/null || exit 1
 fi
 
@@ -40,8 +40,8 @@ PYTHON_VERSION=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.v
 PYTHON_MAJOR=$(echo $PYTHON_VERSION | cut -d. -f1)
 PYTHON_MINOR=$(echo $PYTHON_VERSION | cut -d. -f2)
 
-if [ "$PYTHON_MAJOR" -lt 3 ] || ([ "$PYTHON_MAJOR" -eq 3 ] && [ "$PYTHON_MINOR" -lt 9 ]); then
-    echo_error "Python 3.9+ required, found $PYTHON_VERSION"
+if [ "$PYTHON_MAJOR" -lt 3 ] || ([ "$PYTHON_MAJOR" -eq 3 ] && [ "$PYTHON_MINOR" -lt 11 ]); then
+    echo_error "Python 3.11+ required, found $PYTHON_VERSION"
     return 1 2>/dev/null || exit 1
 fi
 

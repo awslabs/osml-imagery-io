@@ -49,7 +49,7 @@ same feature set locally for the host platform.
    dependency order: OpenJPEG, libjpeg-turbo, libdeflate, zstd, LERC, then libtiff.
    libtiff is built last because it links the four preceding it for JPEG, Deflate, Zstd,
    and LERC tile compression.
-2. Builds abi3 wheels (Python 3.9+ stable ABI) for four platforms using `maturin` with the `static` feature flag.
+2. Builds abi3 wheels (Python 3.11+ stable ABI) for four platforms using `maturin`, with the C libraries linked statically through the `-sys` crates' `OSML_*_SYS_STATIC` switches.
 3. Builds an sdist (source distribution) as a fallback for platforms without pre-compiled wheels.
 4. Publishes all wheels and the sdist to PyPI via OIDC trusted publishing.
 
