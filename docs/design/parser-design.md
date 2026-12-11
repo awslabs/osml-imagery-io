@@ -137,7 +137,7 @@ classDiagram
 
 - **`StructureRegistry`** is the top-level manager that loads and caches `StructureDefinition`s from KSY (Kaitai Struct YAML) files on disk, delegating parsing to `DefinitionLoader`. It supports multiple search paths with last-wins priority, runtime registration of definitions, and lazy loading with caching.
 
-- **`DefinitionLoader`** deserializes KSY YAML into intermediate `Raw*` structs via `serde_yaml`, then converts them to the final `StructureDefinition` type. All methods are static — the loader is stateless.
+- **`DefinitionLoader`** deserializes KSY YAML into intermediate `Raw*` structs via `serde-saphyr`, then converts them to the final `StructureDefinition` type. All methods are static — the loader is stateless.
 
 - **`StructureDefinition`** / **`FieldDefinition`** form the schema layer — a declarative description of a binary format's fields, types, sizes, conditions, and repeats. Definitions can contain nested type definitions and enum mappings.
 
@@ -153,7 +153,7 @@ classDiagram
 
 ### 1. Structure Definitions
 
-Structure definitions are loaded from YAML files using `serde_yaml`. The `DefinitionLoader` deserializes into intermediate `Raw*` structs, then converts to the final `StructureDefinition` type.
+Structure definitions are loaded from YAML files using `serde-saphyr`, a safe-Rust YAML parser. The `DefinitionLoader` deserializes into intermediate `Raw*` structs, then converts to the final `StructureDefinition` type.
 
 ```rust
 // Loading a definition
@@ -486,7 +486,7 @@ ExpressionError // Expression errors (syntax, unknown field, type error, divisio
 
 | Crate | Purpose |
 |-------|---------|
-| `serde_yaml` | YAML deserialization for KSY files |
+| `serde-saphyr` | YAML deserialization for KSY files (safe Rust) |
 | `serde` | Derive macros for deserialization |
 | `thiserror` | Error type derivation |
 

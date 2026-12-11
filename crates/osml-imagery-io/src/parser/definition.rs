@@ -28,7 +28,7 @@ impl DefinitionLoader {
 
     /// Parse a KSY definition from a string.
     pub fn load_str(yaml: &str) -> Result<StructureDefinition, LoadError> {
-        let raw: RawKsyFile = serde_yaml::from_str(yaml).map_err(|e| LoadError::YamlError {
+        let raw: RawKsyFile = serde_saphyr::from_str(yaml).map_err(|e| LoadError::YamlError {
             message: e.to_string(),
         })?;
         Self::convert_raw_ksy(raw)
@@ -752,7 +752,7 @@ struct RawFieldDefinition {
     repeat_until: Option<String>,
     doc: Option<String>,
     #[allow(dead_code)]
-    contents: Option<serde_yaml::Value>,
+    contents: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
