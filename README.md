@@ -16,10 +16,23 @@ with the latest ML frameworks and data science environments.
 
 ## Why This Library
 
-- **`pip install` and go** — self-contained wheels with a Rust core and bundled codecs.
-  No system libraries, no C toolchain, no conda. Minimal dependencies also mean a
-  smaller attack surface and fewer packages to patch — a real consideration for
-  production and security-sensitive deployments.
+This library has the narrow focus of getting pixels from geospatial imagery formats into a NumPy array or DLPack tensors as efficiently as possible.
+
+- **Easy to install and embed** — `pip install osml-imagery-io` gets a self-contained
+  wheel: a Rust core with the codecs statically linked, and no system libraries, C
+  toolchain, or conda. Rust projects depend on the
+  [`osml-imagery-io`](crates/osml-imagery-io/README.md) crate. Pixels leave as NumPy 
+  arrays or DLPack tensors, which PyTorch, JAX, and other frameworks take without a 
+  copy. A small dependency footprint means a smaller attack surface and fewer 
+  packages to patch.
+
+- **Bring your own I/O** — the library reads and writes formats; it does not ship its
+  own I/O stack. Bytes come from whatever the host already uses: a path, memory, a
+  Python file-like object or [fsspec](https://filesystem-spec.readthedocs.io/)
+  filesystem (S3, GCS, Azure, HTTP, ...), or, in Rust, anything implementing the small
+  `RangeReader` and `StreamWriter` traits. The intent is to embed cleanly in a variety
+  of systems that need to access imagery: packaged ML models, data pipelines, query engines, 
+  tile services, and distributed serverless operations. 
 
 - **Specification-compliant NITF read/write** — supports all four IMODE interleave
   modes (B, P, R, S) and compression types including uncompressed, JPEG 2000, HTJ2K,
@@ -28,25 +41,30 @@ with the latest ML frameworks and data science environments.
   and Data Extension Segments are first-class objects you can read, create, and modify.
   SICD and SIDD SAR data are supported through the NITF implementation.
 
-- **Cloud-native tile access that works with compressed data** — existing Zarr codecs
-  cannot decode compressed tiles from TIFF or JPEG 2000 files because they lack support
-  for format-specific context like TIFF predictor metadata and JPEG 2000 multi-tile-part
-  reassembly. This library provides custom Zarr v3 codecs that solve these problems,
-  along with VirtualiZarr parsers and a scatter-gather filesystem for non-contiguous
-  byte ranges — making the promise of virtual Zarr access work with real compressed
-  geospatial imagery.
-
-- **Simple when you want it, deep when you need it** — `imread` / `imsave` / `tiles`
-  for common tasks; full low-level API for format-specific control over segments,
-  metadata, tiling, masks, and compression parameters.
+- **Cloud-native tile access that works with compressed data** — the library reports
+  where each tile's bytes are in a file and decodes a tile from those bytes alone, so
+  tiles can be fetched and decoded by whatever system holds them. On top of that it
+  ships the pieces virtual Zarr needs for real geospatial files: existing Zarr codecs
+  cannot decode compressed tiles from TIFF or JPEG 2000 because they lack format context
+  such as TIFF predictor metadata and JPEG 2000 multi-tile-part reassembly. This library
+  provides Zarr v3 codecs that handle it, VirtualiZarr parsers that index NITF, TIFF, and
+  JPEG 2000 files, and a scatter-gather filesystem for tiles split across non-contiguous
+  byte ranges.
 
 ## What This Library is Not
 
-This is not a library of image operations or photogrammetry routines — there are no
-orthorectification pipelines, pan-sharpening filters, or coordinate transforms here.
-The goal is to get pixels from geospatial imagery formats into a NumPy array as
-efficiently as possible so you can feed them into your ML framework, image processing
-toolkit, or analysis pipeline of choice.
+This is not a replacement for [GDAL](https://gdal.org/). GDAL is a vertically
+integrated geospatial stack: drivers for a very wide range of raster and vector formats,
+its own virtual file system layer for remote and compressed sources, and processing
+such as reprojection, warping, and format translation, all in one library. 
+
+osml-imagery-io deliberately takes a horizontal slice of that architecture: format
+structure, metadata, and pixel decode and encode for the imagery formats it supports. The
+I/O below it belongs to the host application, and the processing above it belongs to
+whatever framework consumes the pixels. 
+
+If you need image operations or photogrammetry routines see the sibling [osml-imagery-toolkit](https://github.com/awslabs/osml-imagery-toolkit) project which has a new V2 branch
+based on osml-imagery-io.
 
 ## Quick Start
 
@@ -213,6 +231,17 @@ tile = root["0/data"][0:3, 768:1024, 1024:1280]
 See the [Cloud Imagery Access guide](https://awslabs.github.io/osml-imagery-io/user-guide/zarr-codecs.html) for the full
 workflow.
 
+## Using from Rust
+
+The Rust core is published as the [`osml-imagery-io`](crates/osml-imagery-io/README.md)
+crate for engines and services that embed it directly. It reads from any
+`RangeReader` (for example an object-store client), writes to any `StreamWriter`, and
+returns pixels as `DlTensor`, a DLPack tensor that converts to other array types
+without copying. One cargo feature per format keeps unneeded parsers and codecs out of
+the build. Unlike the wheel, the crate links libtiff, OpenJPEG, and libjpeg-turbo from
+the system. See the [crate README](crates/osml-imagery-io/README.md) and the
+[Rust crate design](https://awslabs.github.io/osml-imagery-io/design/rust-crate-api.html).
+
 ## Documentation
 
 Full documentation is published at **[awslabs.github.io/osml-imagery-io](https://awslabs.github.io/osml-imagery-io/)**.
@@ -233,7 +262,8 @@ pytest
 cargo test
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workspace layout, the full set of
+checks, benchmarks, fuzzing, and the Python support policy.
 
 ## Security
 

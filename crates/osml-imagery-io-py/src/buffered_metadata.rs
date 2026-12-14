@@ -144,7 +144,7 @@ impl PyBufferedMetadataProvider {
         &self.inner
     }
 
-    /// Returns the inner provider as an Arc<dyn MetadataProvider>.
+    /// Returns the inner provider as an `Arc<dyn MetadataProvider>`.
     pub fn as_metadata_provider(&self) -> Arc<dyn MetadataProvider> {
         self.inner.clone()
     }

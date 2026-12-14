@@ -1,321 +1,220 @@
 # Native Library FFI Design
 
-This document describes how osml-imagery-io binds to native C libraries, the
-relationship between library versions and FFI struct layouts, and the procedures
-for verifying and updating these bindings.
+This document describes how osml-imagery-io binds to its native C libraries: which
+crates hold the declarations, how those declarations are generated and kept in step
+with the C headers, how a build decides between dynamic and static linking, and the
+procedure for moving to a new library version.
 
 ## Overview
 
-The project links against three native C libraries for image codec support:
-
-| Library | Purpose | Linking | Rust module |
-|---------|---------|---------|-------------|
-| OpenJPEG (libopenjp2) | JPEG 2000 encode/decode | Dynamic (dev), Static (release) | `crates/osml-imagery-io/src/j2k/` |
-| libjpeg-turbo | JPEG encode/decode | Dynamic (dev), Static (release) | `crates/osml-imagery-io/src/jpeg/` |
-| libtiff | TIFF read/write | Dynamic (dev), Static (release) | `crates/osml-imagery-io/src/tiff/` |
-
-Each library has a `sys.rs` module containing raw `#[repr(C)]` struct definitions and
-`extern "C"` function declarations. These must exactly match the C headers for the
-linked library version. A `ffi.rs` module provides safe Rust wrappers over the raw
-bindings.
-
-## Why Custom FFI Bindings
-
-We use hand-written FFI bindings rather than `-sys` crates for two reasons:
-
-1. **License compliance.** Some `-sys` crates (e.g., `openjpeg-sys`, `openjpeg2-sys`)
-   have licenses incompatible with this project's requirements. Custom bindings avoid
-   transitive license contamination.
-
-2. **Control over linking.** The release workflow compiles C libraries from source and
-   statically links them. This requires precise control over link directives, search
-   paths, and force-load flags that `-sys` crates don't provide.
-
-The tradeoff is that we own the correctness of the struct definitions. There is no
-bindgen or automated tool keeping them in sync with the C headers.
-
-## Pinned Library Versions
-
-Each C library is pinned to a specific version. The pinned versions appear in two
-places:
-
-1. **`environment.yml`** — conda packages for local development (dynamic linking).
-2. **`.github/workflows/release.yml`** — source archive versions for CI release builds
-   (static linking).
-
-These must be kept in sync. If the conda environment has a different version than the
-release workflow, the FFI structs may match one but not the other.
-
-### Current Pinned Versions
-
-| Library | Version | ABI Notes |
-|---------|---------|-----------|
-| OpenJPEG | 2.5.3 | Stable public API. Struct layouts have been stable across 2.x releases but must be verified on major bumps. |
-| libjpeg-turbo | 3.1.0 | `JPEG_LIB_VERSION = 80`. The ABI version controls which fields exist in `jpeg_compress_struct` and `jpeg_decompress_struct`. See below. |
-| libtiff | 4.7.0 | Uses opaque `TIFF*` handles. Only `TIFFFieldInfo` is a public `#[repr(C)]` struct. Low risk of layout changes. |
-
-## The libjpeg ABI Version Problem
-
-libjpeg-turbo has **three separate version numbers** that measure different things.
-Understanding the distinction is critical for FFI correctness.
-
-### 1. libjpeg-turbo release version (e.g., 3.1.0)
-
-This is the project's own version, following semantic versioning. Major version bumps
-(2.x → 3.0) can include breaking changes to the TurboJPEG API. Minor and patch
-releases within a major version are backward compatible. This is the version pinned
-in `release.yml` and `environment.yml`.
-
-Bumping this version (e.g., 3.0.0 → 3.1.0) does **not** change struct layouts.
-
-### 2. `JPEG_LIB_VERSION` — the emulated ABI version (62, 70, or 80)
-
-This is the ABI version of the **original IJG libjpeg** that libjpeg-turbo pretends
-to be. It is a **compile-time choice** made by whoever builds the library, controlled
-by CMake flags:
-
-| Build flag | `JPEG_LIB_VERSION` | Emulates |
-|------------|-------------------|----------|
-| (default) | 62 | IJG libjpeg v6b (1998) |
-| `-DWITH_JPEG7=1` | 70 | IJG libjpeg v7 (2009) |
-| `-DWITH_JPEG8=1` | 80 | IJG libjpeg v8 (2010) |
-
-The numbers 62, 70, 80 are not semver — they are opaque integers from the original
-IJG libjpeg project. Each value defines a different struct layout for
-`jpeg_compress_struct` and `jpeg_decompress_struct`, with fields inserted in the
-middle (not appended), so every field after the insertion point shifts.
-
-This value does **not** change when you bump libjpeg-turbo from 3.0 to 3.1. It only
-changes if the builder passes a different `-DWITH_JPEG*` flag. This means:
-
-- Bumping libjpeg-turbo 3.0 → 3.1 with the same build flags: **safe**, no struct
-  layout changes.
-- Switching from a package built without `-DWITH_JPEG8` to one built with it (or
-  vice versa): **breaks struct layouts**, even at the same libjpeg-turbo version.
-
-The dangerous scenario is not a version bump — it's a change in how the library is
-**built**. This can happen silently if a conda-forge recipe changes its build flags.
-
-### 3. Shared library SO version (e.g., libjpeg.so.62, libjpeg.so.8)
-
-The dynamic linker's ABI version, derived from `JPEG_LIB_VERSION`. It prevents
-loading a library with the wrong struct layout at runtime. With static linking (our
-release builds), this protection does not exist.
-
-### What about libjpeg v9?
-
-IJG libjpeg v9 added another field (`color_transform`) to the compress struct,
-making it ABI-incompatible with v8. libjpeg-turbo does not emulate v9 because the
-feature it supports (lossless SmartScale) has not seen sufficient adoption. There is
-no `-DWITH_JPEG9` flag.
-
-### Our configuration
-
-Our conda environment and release builds use libjpeg-turbo with `-DWITH_JPEG8=1`,
-giving `JPEG_LIB_VERSION = 80`. The Rust `sys.rs` constant and struct definitions
-must match this.
-
-### 12-bit JPEG is orthogonal
-
-12-bit sample precision is a separate feature, not related to `JPEG_LIB_VERSION`.
-The same `jpeg_compress_struct` and `jpeg_decompress_struct` are used for 8-bit and
-12-bit operations — the `data_precision` field inside the struct controls the bit
-depth. libjpeg-turbo 2.2+ provides separate symbol names for different precisions
-(`jpeg_read_scanlines` for 8-bit, `jpeg12_read_scanlines` for 12-bit) but the struct
-layout is identical regardless of precision.
-
-## FFI Surface Area by Library
-
-### OpenJPEG (`crates/osml-imagery-io/src/j2k/sys.rs`)
-
-Six `#[repr(C)]` structs cross the FFI boundary:
-
-- `opj_image_comp_t` (64 bytes) — image component data
-- `opj_image_t` (48 bytes) — image container
-- `opj_image_cmptparm_t` (36 bytes) — component creation parameters
-- `opj_poc_t` (148 bytes) — progression order change
-- `opj_dparameters_t` (8,252 bytes) — decompression parameters
-- `opj_cparameters_t` (18,720 bytes) — compression parameters
-
-The codec, stream, and codestream info/index types are opaque (zero-sized).
-
-**Risk level: High.** The parameter structs are large and allocated on the Rust side,
-then passed to `opj_set_default_encoder_parameters` / `opj_set_default_decoder_parameters`
-which write the full struct. A size mismatch causes stack corruption — this was the root
-cause of a segfault in the statically linked J2K encode path, where the vendored
-OpenJPEG headers disagreed with the struct sizes assumed by `crates/osml-imagery-io/src/j2k/ffi.rs`.
-
-### libjpeg-turbo (`crates/osml-imagery-io/src/jpeg/sys.rs`)
-
-Two API surfaces:
-
-1. **TurboJPEG API** — uses opaque `tjhandle` (`*mut c_void`). No struct layout risk.
-   This is what the codebase currently uses for all 8-bit JPEG operations.
-
-2. **libjpeg API** — uses `jpeg_compress_struct` (584 bytes at version 80) and
-   `jpeg_decompress_struct` (656 bytes at version 80). These are allocated on the Rust
-   side and passed to `jpeg_CreateCompress` / `jpeg_CreateDecompress`. Currently unused
-   (12-bit JPEG is stubbed out) but the struct definitions exist and must be correct
-   for when 12-bit support is implemented.
-
-Supporting structs (`JQUANT_TBL`, `JHUFF_TBL`, `jpeg_component_info`, `jpeg_error_mgr`,
-`jpeg_destination_mgr`, `jpeg_source_mgr`) are embedded in or pointed to by the main
-structs and must also be correct.
-
-**Risk level: Medium.** Currently dormant because only TurboJPEG is used. Becomes high
-when 12-bit JPEG support is enabled.
-
-### libtiff (`crates/osml-imagery-io/src/tiff/sys.rs`)
-
-One `#[repr(C)]` struct: `TIFFFieldInfo` (24 bytes), used for custom tag registration.
-
-All other libtiff interaction uses opaque `*mut c_void` handles and variadic
-`TIFFGetField` / `TIFFSetField` calls.
-
-**Risk level: Low.** Small struct, stable layout, minimal surface area.
-
-## Compile-Time Size Assertions
-
-Every `#[repr(C)]` struct in a `sys.rs` file must have a compile-time size assertion:
-
-```rust
-// Compile-time verification that Rust struct sizes match C struct sizes.
-// If any of these fail, the struct definition is out of sync with the C header.
-const _: () = assert!(std::mem::size_of::<opj_poc_t>() == 148);
-const _: () = assert!(std::mem::size_of::<opj_cparameters_t>() == 18720);
-const _: () = assert!(std::mem::size_of::<opj_dparameters_t>() == 8252);
-// ... etc
-```
-
-These assertions are zero-cost (evaluated at compile time) and will cause a build
-failure if a struct definition drifts from the expected size. They do not verify field
-offsets, but a size mismatch is a strong signal that something is wrong.
-
-## Verification Procedure
-
-When adding or modifying FFI struct definitions, or when updating a C library version:
-
-### 1. Write a C verification program
-
-For each library, write a small C program that prints `sizeof()` and `offsetof()` for
-every struct and every field. Compile it against the actual installed headers:
-
-```c
-#include <stdio.h>
-#include <stddef.h>
-#include <openjpeg-2.5/openjpeg.h>  // or jpeglib.h, tiffio.h
-
-#define PRINT_SIZEOF(type) printf("sizeof(%s) = %zu\n", #type, sizeof(type))
-#define PRINT_OFFSET(type, field) printf("  offsetof(%s, %s) = %zu\n", \
-    #type, #field, offsetof(type, field))
-
-int main(void) {
-    PRINT_SIZEOF(opj_cparameters_t);
-    PRINT_OFFSET(opj_cparameters_t, tile_size_on);
-    // ... all fields
-}
-```
-
-### 2. Write a Rust verification program
-
-Write an equivalent Rust program that prints `std::mem::size_of` and field offsets
-using `std::ptr::addr_of!` on a null pointer:
-
-```rust
-macro_rules! print_offset {
-    ($t:ty, $field:ident) => {
-        let base = std::ptr::null::<$t>();
-        let offset = unsafe { std::ptr::addr_of!((*base).$field) } as usize;
-        println!("  offsetof({}, {}) = {}", stringify!($t), stringify!($field), offset);
-    };
-}
-```
-
-### 3. Compare outputs
-
-Every `sizeof` and `offsetof` value must match exactly between C and Rust. Any
-discrepancy indicates a missing field, wrong field type, or wrong field order.
-
-### 4. Update compile-time assertions
-
-After fixing any mismatches, update the `const _: () = assert!(...)` lines to reflect
-the correct sizes.
-
-## Process for Updating a C Library Version
-
-Updating a pinned C library version is **not** a simple dependency bump. It requires
-verifying that the FFI contract is preserved. Follow this procedure:
-
-### 1. Read the changelog
-
-Check the library's release notes for:
-- Struct layout changes (added/removed/reordered fields)
-- ABI version bumps
-- Removed or renamed API functions
-- New required dependencies
-
-### 2. Update the version in both places
-
-- `environment.yml` (conda, for local development)
-- `.github/workflows/release.yml` (source build, for release wheels)
-
-### 3. Rebuild the conda environment
+Three C libraries provide the compressed codecs:
+
+| Library | Purpose | `-sys` crate | `links` key | Core feature | Safe wrapper |
+|---------|---------|--------------|-------------|--------------|--------------|
+| OpenJPEG (`libopenjp2`) ≥ 2.5 | JPEG 2000 encode/decode | `osml-openjpeg-sys` | `osml_openjp2` | `jpeg2000` | `crates/osml-imagery-io/src/j2k/ffi.rs` |
+| libjpeg-turbo ≥ 3.1 (`libturbojpeg` + `libjpeg`) | JPEG encode/decode, 8- and 12-bit | `osml-libjpeg-turbo-sys` | `osml_turbojpeg` | `jpeg` | `crates/osml-imagery-io/src/jpeg/ffi.rs` |
+| libtiff (`libtiff-4`) ≥ 4.7 | TIFF container and tile codecs | `osml-libtiff-sys` | `osml_tiff` | `tiff` | `crates/osml-imagery-io/src/tiff/ffi.rs` |
+
+The work is split in two:
+
+- **A `-sys` crate per library** holds the raw declarations (`extern "C"` functions,
+  `#[repr(C)]` structs, constants) in `src/lib.rs` and a `build.rs` that finds and links
+  the library. It contains no C source and compiles none.
+- **Core's `ffi.rs` modules** hold the hand-written safe wrappers. Core never re-exports a
+  `-sys` type or names one in a public signature, so a `-sys` crate can be replaced
+  without a semver break in core.
+
+The `-sys` crates are published only because a crates.io crate cannot depend on an
+unpublished one. They are transitional implementation details of osml-imagery-io:
+consumers depend on `osml-imagery-io` alone. Each is to be replaced by the ecosystem crate
+for its library once that crate can fill the role. Today none can: `openjpeg-sys`
+always compiles its bundled copy (no system linking); `turbojpeg-sys` covers the
+TurboJPEG API only, while 12-bit decode and libtiff need the libjpeg API; `libtiff-sys`
+builds without deflate, zstd, LERC, or lzma and gets JPEG only through mozjpeg.
+
+## Generated Declarations
+
+Each `-sys` crate's `src/lib.rs` is generated by bindgen, offline, and committed:
 
 ```bash
-conda env update -f environment.yml
+scripts/build-static-deps.sh                     # once: pinned releases into target/deps/
+scripts/generate-ffi-bindings.sh all             # regenerate every crate
+scripts/generate-ffi-bindings.sh --check all     # fail if regeneration differs (CI)
 ```
 
-### 4. Run the verification procedure
+- **Headers come from the pinned releases.** The script reads the install tree that
+  `scripts/build-static-deps.sh` produces (`target/deps/<lib>/include`), which holds the
+  configure-generated headers (`opj_config.h`, `jconfig.h`, `tiffconf.h`) of exactly the
+  pinned versions. Headers are never committed. `OSML_FFI_DEPS_DIR` overrides the tree.
+- **bindgen is pinned** (`BINDGEN_VERSION` in the script, checked at run time), because
+  output is byte-stable only for a fixed bindgen version. It needs libclang and rustfmt.
+- **Allowlists name what core calls.** Each crate's allowlist lists the functions and
+  constants core's wrappers use; bindgen adds the types those functions mention. Adding a
+  call in core means adding it to the allowlist and regenerating.
+- **Consumers never run bindgen** and need no libclang.
+- **CI reruns the script with `--check`** and fails on any diff, so the committed
+  declarations always match the pinned headers.
 
-Follow the steps in "Verification Procedure" above for the updated library. Compare
-struct sizes and field offsets against the Rust definitions.
+**Layout assertions.** bindgen emits compile-time assertions of every struct's size,
+alignment, and field offsets. A declaration that disagrees with the header it was
+generated from cannot compile. This removes the bug class behind both historical bugs
+below, which came from hand-written struct layouts that disagreed with the C headers.
 
-### 5. Fix any mismatches
+## Linking
 
-Update the `#[repr(C)]` struct definitions in `sys.rs` to match the new headers.
-Update compile-time size assertions.
+Each `-sys` crate's `build.rs` decides how to link from its own environment variables,
+read only by the build script (core itself reads no environment variables at run time).
+`<LIB>` is `OPENJPEG`, `LIBJPEG_TURBO`, or `LIBTIFF`:
 
-### 6. Run the full test suite
+| Variables | Behavior |
+|-----------|----------|
+| *(none)* | Find the library with pkg-config (`libopenjp2`; `libturbojpeg` + `libjpeg`; `libtiff-4`) and link it dynamically |
+| `OSML_<LIB>_SYS_LIB_DIR`, `OSML_<LIB>_SYS_INCLUDE_DIR` | Link from these directories instead of pkg-config, dynamically |
+| `OSML_<LIB>_SYS_STATIC=1` | Link static archives from `OSML_<LIB>_SYS_LIB_DIR` (required); pkg-config is not consulted |
 
-```bash
-cargo test
-maturin develop
-pytest
-```
+The switches are environment variables rather than cargo features because features
+unify across a dependency graph: any crate could force static linking on the whole
+application. Only the final binary sees the whole link graph, so only it decides.
 
-### 7. Test the static build
+- **Dynamic by default.** A Rust consumer installs the libraries' development packages
+  and shares one distro-patched copy with everything else in the process. Local
+  development uses the conda environment's copies the same way.
+- **libjpeg has one owner.** `osml-libtiff-sys` depends on `osml-libjpeg-turbo-sys`,
+  which alone links `libjpeg` and `libturbojpeg`, so a static build never carries two
+  copies of libjpeg. Cargo orders a crate's link arguments before its dependencies',
+  which puts libtiff ahead of the libjpeg it calls.
+- **Static libtiff brings its codec libraries.** With `OSML_LIBTIFF_SYS_STATIC=1`,
+  `osml-libtiff-sys` also links libdeflate, zstd, LERC, liblzma, and zlib after libtiff,
+  in dependency order (GNU ld does not rescan an archive it has passed).
+  `OSML_LIBTIFF_SYS_LIB_DIR` may be a path list for this.
+- **Unique `links` keys** let a consumer also depend on a third-party crate for the same
+  library. When both link the system library dynamically, they resolve to one copy. If
+  one of them links its own static copy, the binary carries two; that is the
+  application's choice.
+- **docs.rs.** When `DOCS_RS` is set, each `build.rs` returns before resolving the
+  library, so documentation builds need no C libraries.
 
-If possible, test a static release build to catch optimization-sensitive issues:
+### The release wheel
 
-```bash
-# See release.yml for the full static build procedure
-maturin build --release --features static
-```
+The wheel is one application that chooses static linking.
+`scripts/build-static-deps.sh` builds the pinned upstream releases into `target/deps/`,
+and `scripts/build-wheel.sh` (and `.github/workflows/release.yml`) set every
+`OSML_<LIB>_SYS_STATIC=1` and `_LIB_DIR` / `_INCLUDE_DIR` at it. libtiff is configured
+with JPEG through the same libjpeg-turbo, deflate through libdeflate, zstd, LZMA, and
+LERC, with JBIG and WebP off; a test asserts this through `TIFFIsCODECConfigured`.
 
-### Special considerations for libjpeg-turbo
+`scripts/check-wheel-symbols.sh` verifies the result: no symbol of a bundled library is
+left unresolved, the libtiff codec init functions are present, no bundled library
+appears as a dynamic dependency, and the extension module exports only `PyInit_*`, so
+its static copies cannot interpose on other copies loaded into the Python process.
 
-When updating libjpeg-turbo, the release version bump itself (e.g., 3.0 → 3.1) is
-unlikely to change struct layouts. The real risk is a change in the **emulated ABI
-version** (`JPEG_LIB_VERSION`), which is controlled by build flags, not by the
-libjpeg-turbo version number. Check:
+## Version Guards
 
-- What `JPEG_LIB_VERSION` the new package reports (check `jconfig.h` after install)
-- Whether the conda-forge recipe or release workflow CMake flags changed the
-  `-DWITH_JPEG8` setting
-- That the `JPEG_LIB_VERSION` constant in `sys.rs` matches the library's value
-- That the struct definitions include all fields for the active ABI version
+Each `build.rs` reads the version of the library it found and requires the pinned
+major version with at least the pinned minor:
 
-A mismatch between the `JPEG_LIB_VERSION` in `sys.rs` and the library's compiled
-value will cause `jpeg_CreateCompress` / `jpeg_CreateDecompress` to reject the call
-(best case) or silently corrupt memory (worst case).
+| Crate | Accepts | Version read from |
+|-------|---------|-------------------|
+| `osml-openjpeg-sys` | 2.x, x ≥ 5 | `opj_config.h` under `_INCLUDE_DIR`, or pkg-config |
+| `osml-libjpeg-turbo-sys` | 3.x, x ≥ 1 | `jconfig.h` (`LIBJPEG_TURBO_VERSION`) under `_INCLUDE_DIR`, or pkg-config |
+| `osml-libtiff-sys` | 4.x, x ≥ 7 | `tiffvers.h` under `_INCLUDE_DIR`, or pkg-config |
+
+Any other version fails the build with a message naming the version found and the
+version required, rather than linking against a layout the declarations were not
+generated for. A build that cannot determine the version also fails. A newer minor is
+accepted because the declarations use only what the pinned headers contain, and these
+libraries keep their public declarations stable within a major version.
+
+Several LTS distributions (Ubuntu 24.04, Debian 12) ship libjpeg-turbo 2.1 and libtiff
+older than 4.7, so the guard fails there until newer versions are installed.
+`scripts/build-shared-deps.sh [PREFIX]` builds shared copies of the pinned
+libjpeg-turbo, LERC, and libtiff for such systems; CI uses it.
+
+## The libjpeg ABI Version
+
+The version guard checks libjpeg-turbo's release version. The libjpeg API has a second
+version that the guard does not see.
+
+libjpeg-turbo has **three separate version numbers**:
+
+1. **The release version** (e.g. 3.1.0), which the version guard checks. Releases within
+   a major version do not change struct layouts.
+2. **`JPEG_LIB_VERSION`**, the ABI version of the original IJG libjpeg that
+   libjpeg-turbo emulates: 62 (libjpeg 6b, the default), 70 (`-DWITH_JPEG7=1`), or 80
+   (`-DWITH_JPEG8=1`). It is a **build-time choice** of whoever compiles the library, not
+   a property of the release. Each value gives `jpeg_compress_struct` and
+   `jpeg_decompress_struct` a different layout, with fields inserted in the middle.
+3. **The shared-library SO version** (`libjpeg.so.62`, `libjpeg.so.8`), derived from
+   `JPEG_LIB_VERSION`. It keeps the dynamic loader from mixing layouts; static linking
+   has no such protection.
+
+The pinned builds (`build-static-deps.sh`, `build-shared-deps.sh`, `release.yml`) pass
+`-DWITH_JPEG8=1`, and the generated declarations carry `JPEG_LIB_VERSION = 80`. A system
+libjpeg-turbo built with another value passes the version guard but has different
+struct layouts. `jpeg_CreateCompress` / `jpeg_CreateDecompress` take the caller's
+`JPEG_LIB_VERSION` and struct size and reject a mismatch, so the libjpeg API fails
+loudly rather than corrupting memory. `scripts/setup-dev-env.sh` checks the value in
+the development environment's `jconfig.h`.
+
+12-bit precision is orthogonal: libjpeg-turbo 3.x provides separate entry points
+(`jpeg12_read_scanlines`) over the same structs, selected by `data_precision`.
+
+IJG libjpeg v9 added another compress-struct field; libjpeg-turbo does not emulate v9.
+
+## FFI Surface by Library
+
+- **OpenJPEG.** Codec, stream, and codestream-info types are opaque. The parameter
+  structs (`opj_cparameters_t`, `opj_dparameters_t`, and the `opj_poc_t` they embed) are
+  large and allocated on the Rust side, then filled by
+  `opj_set_default_{encoder,decoder}_parameters`, which write the whole struct. A size
+  mismatch here corrupts the stack, which is why the generated layout assertions matter
+  most for this library. Messages reach errors through the handler's `client_data`, per
+  codec, never through global state.
+- **libjpeg-turbo.** The TurboJPEG API (`tj3*`) uses an opaque handle and serves 8-bit
+  JPEG. The libjpeg API (`jpeg_compress_struct`, `jpeg_decompress_struct`, and the
+  tables and managers they point to) is declared for 12-bit JPEG (the `jpeg-12bit`
+  feature, unfinished) and is what libtiff's JPEG codec uses.
+- **libtiff.** Handles are opaque. Files open through `TIFFOpenOptions` and
+  `TIFFClientOpenExt` with per-handle error and warning handlers, so the process-global
+  handlers are never set. GeoTIFF tags are merged per handle after every directory
+  change instead of through the global tag extender. `TIFFGetField` / `TIFFSetField` are
+  variadic and are wrapped per tag type.
+
+## Updating a C Library Version
+
+1. **Read the changelog** for removed or changed declarations, new required
+   dependencies, and, for libjpeg-turbo, changes to the `JPEG_LIB_VERSION` build flags.
+2. **Bump the pin everywhere it appears:** `scripts/build-static-deps.sh`,
+   `scripts/build-shared-deps.sh`, `scripts/generate-ffi-bindings.sh`,
+   and `.github/workflows/release.yml` (plus the minimum in `environment.yml` where it
+   names the library). Raising a minimum (not just
+   the patch) also means raising `MIN_MINOR` (or the major) in the `-sys` crate's
+   `build.rs`, its README, and the version table above.
+3. **Rebuild the pinned headers and regenerate:**
+   ```bash
+   scripts/build-static-deps.sh
+   scripts/generate-ffi-bindings.sh all
+   ```
+4. **Review the diff** of each `src/lib.rs`. Changed signatures or layouts of anything
+   core calls need matching changes in core's `ffi.rs`. A layout assertion failure means
+   a struct changed.
+5. **Refresh the bundled license texts** from the new release tarball: the `-sys`
+   crate's `LICENSE-*` copies and the wheel's third-party license files.
+6. **Run the full suite**: `cargo test`, `maturin develop`, `pytest`, and the wheel build
+   (`scripts/build-wheel.sh`, then `scripts/check-wheel-symbols.sh`).
+7. **Release the `-sys` crate together with core**; core pins each `-sys` crate at
+   exactly the workspace version.
 
 ## Historical Bugs
 
+Both bugs predate the generated declarations; each was a hand-written struct that
+disagreed with the C header.
+
 | Bug | Library | Root cause | Impact |
 |-----|---------|------------|--------|
-| J2K encode segfault | OpenJPEG | `opj_poc_t` was 80 bytes in Rust vs 148 in C. Cascaded into `opj_cparameters_t` being 2,176 bytes too small. | Stack corruption, segfault in static release builds. |
-| JPEG struct mismatch | libjpeg-turbo | Structs written for `JPEG_LIB_VERSION = 62` but library is version 80. `jpeg_compress_struct` is 64 bytes too small. | Currently dormant (TurboJPEG API used). Will cause corruption when 12-bit JPEG is enabled. |
+| J2K encode segfault | OpenJPEG | `opj_poc_t` was 80 bytes in Rust vs 148 in C, making `opj_cparameters_t` 2,176 bytes too small. | Stack corruption and a segfault in static release builds. |
+| JPEG struct mismatch | libjpeg-turbo | Structs written for `JPEG_LIB_VERSION = 62` against a library built at 80; `jpeg_compress_struct` was 64 bytes too small. | Dormant (only TurboJPEG was called); caught by manual verification. |
 
-Both bugs were caused by Rust struct definitions that did not match the actual C
-headers. The J2K bug was caught by a segfault in the static build. The JPEG bug was
-caught by proactive verification before it caused runtime failures.
+Generated declarations with layout assertions make both impossible to reintroduce
+silently: a mismatched layout fails to compile, and the declarations come only from the
+pinned headers.

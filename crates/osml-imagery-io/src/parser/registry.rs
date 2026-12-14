@@ -52,14 +52,14 @@ fn parse_builtin(name: &str) -> Option<Arc<StructureDefinition>> {
 ///
 /// # Example
 ///
-/// ```ignore
-/// use _io::parser::StructureRegistry;
+/// ```no_run
+/// use osml_imagery_io::structures::StructureRegistry;
 ///
 /// let mut registry = StructureRegistry::new();
 /// registry.add_search_path("/custom/structures");
 ///
 /// if let Some(def) = registry.get("nitf_02.10_file_header") {
-///     println!("Found definition: {}", def.id);
+///     println!("Found definition: {}", def.id());
 /// }
 ///
 /// for name in registry.list() {

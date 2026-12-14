@@ -81,13 +81,17 @@ pub trait AssetMetadata: Send + Sync {
 ///
 /// # Examples
 ///
-/// ```ignore
+/// ```no_run
+/// # use osml_imagery_io::AssetProvider;
+/// # fn f(provider: AssetProvider) {
 /// match &provider {
 ///     AssetProvider::Image(img) => { /* use img as &Arc<dyn ImageAssetProvider> */ }
 ///     AssetProvider::Text(txt) => { /* use txt as &Arc<dyn TextAssetProvider> */ }
 ///     AssetProvider::Data(data) => { /* use data as &Arc<dyn DataAssetProvider> */ }
 ///     AssetProvider::Graphics(gfx) => { /* use gfx as &Arc<dyn GraphicsAssetProvider> */ }
+///     _ => { /* `AssetProvider` is non-exhaustive: later versions may add variants */ }
 /// }
+/// # }
 /// ```
 ///
 /// `#[non_exhaustive]`: a future asset kind is not a breaking change, so a

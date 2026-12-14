@@ -149,20 +149,21 @@ impl MetadataProvider for EmptyMetadataProvider {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```no_run
 /// use osml_imagery_io::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
-/// use osml_imagery_io::types::PixelType;
+/// use osml_imagery_io::{DlTensor, PixelType};
 ///
 /// let config = MemoryImageConfig::new(512, 512)
 ///     .with_bands(3)
 ///     .with_block_size(256, 256)
 ///     .with_pixel_type(PixelType::UInt8);
 ///
-/// let mut provider = BufferedImageAssetProvider::new("image_0", config);
+/// let provider = BufferedImageAssetProvider::new("image_0", config);
 ///
 /// // Set block data
-/// let block_data = vec![128u8; 256 * 256 * 3];
-/// provider.set_block(0, 0, &block_data)?;
+/// let block = DlTensor::from_vec([3, 256, 256], vec![128u8; 3 * 256 * 256])?;
+/// provider.set_block(0, 0, block)?;
+/// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 pub struct BufferedImageAssetProvider {
     /// Unique key identifying this asset
@@ -232,9 +233,10 @@ impl BufferedImageAssetProvider {
     ///
     /// # Example
     ///
-    /// ```ignore
+    /// ```no_run
     /// use osml_imagery_io::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
     /// use osml_imagery_io::BufferedMetadataProvider;
+    /// use std::sync::Arc;
     ///
     /// let metadata = BufferedMetadataProvider::new();
     /// metadata.set("imode", serde_json::json!("P"));

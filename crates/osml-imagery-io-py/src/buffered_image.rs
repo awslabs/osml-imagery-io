@@ -77,7 +77,7 @@ impl PyBufferedImageAssetProvider {
         &self.inner
     }
 
-    /// Returns the inner provider as an Arc<dyn ImageAssetProvider>.
+    /// Returns the inner provider as an `Arc<dyn ImageAssetProvider>`.
     pub fn as_image_provider(&self) -> Arc<dyn ImageAssetProvider> {
         self.inner.clone()
     }

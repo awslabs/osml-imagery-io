@@ -80,7 +80,7 @@ pub trait StreamWriter: Write + Send {
 /// [`ByteSink::writer`], or convert from a path (`&str`, `String`, `&Path`,
 /// `PathBuf`).
 ///
-/// ```ignore
+/// ```no_run
 /// use osml_imagery_io::ByteSink;
 ///
 /// let to_file = ByteSink::from("out.ntf");

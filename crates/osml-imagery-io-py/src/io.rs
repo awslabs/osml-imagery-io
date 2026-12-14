@@ -8,7 +8,7 @@
 //! | Python | Core |
 //! |---|---|
 //! | `str` path, `file://` | [`ByteSource::path`] / [`ByteSink::path`] |
-//! | remote URL, `filesystem=` | fsspec handle → [`PyReadStream`] (`ByteSource::ranged`) or owning [`PyWriteStream`] (`ByteSink::writer`), named with the URL |
+//! | remote URL, `filesystem=` | fsspec handle → `PyReadStream` (`ByteSource::ranged`) or owning `PyWriteStream` (`ByteSink::writer`), named with the URL |
 //! | `BinaryIO` | seekable with known size → `ByteSource::ranged`; otherwise read fully → `ByteSource::bytes` |
 //! | `list[...]` + `roles=` | repeated `source_with_roles` / `sink_with_roles` |
 //! | `format=` | [`Format::from_str`](std::str::FromStr) |

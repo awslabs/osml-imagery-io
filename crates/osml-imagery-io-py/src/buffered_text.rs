@@ -63,7 +63,7 @@ impl PyBufferedTextAssetProvider {
         &self.inner
     }
 
-    /// Returns the inner provider as an Arc<dyn TextAssetProvider>.
+    /// Returns the inner provider as an `Arc<dyn TextAssetProvider>`.
     pub fn as_text_provider(&self) -> Arc<dyn TextAssetProvider> {
         self.inner.clone()
     }

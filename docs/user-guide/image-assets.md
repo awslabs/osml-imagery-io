@@ -160,6 +160,57 @@ separate images at reduced resolutions, exposed as distinct assets within the da
 See [Image Pyramids](datasets-and-io.md#image-pyramids) for how the library handles
 embedded overviews (COG) and multi-file pyramids (R-sets).
 
+## Reading Arbitrary Windows
+
+`read_window()` reads any pixel rectangle, whatever the block grid. It decodes only the
+blocks the window overlaps and returns an array of exactly `(bands, height, width)`.
+The window is `(x, y, width, height)`, where `x` and `y` are the column and row of the
+top-left pixel, and it may extend past the image edge:
+
+```python
+with IO.open("image.ntf", "r") as dataset:
+    image = dataset.get_asset("image:0")
+
+    # A 512x512 chip at column 1000, row 2000, padding past the edge with 0
+    chip = image.read_window((1000, 2000, 512, 512), fill_value=0)
+
+    # Two bands at the first reduced resolution level
+    preview = image.read_window((0, 0, 1024, 1024), resolution_level=1, bands=[0, 2])
+```
+
+Pixels outside the image, and pixels in masked blocks (where `has_block()` is `False`),
+take `fill_value`. It defaults to the image's `pad_pixel_value` and is cast to the pixel
+type, saturating. At a reduced resolution level the window is in that level's pixels:
+image and block dimensions halve per level, rounding up.
+
+`imread(window=...)` is built on `read_window()`, with `fill_value=0`. Use
+`read_window()` directly when you already have the dataset open, need a fill value other
+than 0, or read many windows from one image. Imposed grids and overlapping tiles are
+arithmetic over `read_window()`, which is how `tiles()` works.
+
+## Locating Tile Bytes
+
+`tile_index()` reports where each chunk's bytes are in the source file, without reading
+them. Virtual-Zarr indexes, caller-side fetching, and other tools that read compressed
+tiles themselves start from it:
+
+```python
+index = image.tile_index()   # None for in-memory images and masked NITF blocks
+for (row, col, band), ranges in index.items():
+    # ranges: [(byte_offset, byte_length), ...]; append the bytes in order
+    print(row, col, band, ranges)
+```
+
+`band` is `None` when each chunk holds every band (chunky TIFF, JPEG 2000, NITF
+`IMODE` B, P, and R) and the zero-based band index when each band is stored separately
+(planar TIFF, NITF `IMODE=S`); one image never mixes the two. A chunk has several
+ranges only when it is split into fragments, such as JPEG 2000 tile-parts scattered
+through the file. The older `tile_byte_ranges()` returns the same ranges keyed by
+`(row, col)`, with the band axis implicit.
+
+The [VirtualiZarr parsers](zarr-codecs.md) build on `tile_index()` and
+`codec_configuration()` to make a file readable as a Zarr array.
+
 ## Known Limitations
 
 ### JPEG 2000 Sub-Sampled Components

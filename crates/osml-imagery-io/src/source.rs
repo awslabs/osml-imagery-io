@@ -30,7 +30,7 @@ use crate::remote::{HeaderAwarePolicy, RangeFetcher, RangeReader, DEFAULT_HEADER
 /// them, with a format-tuned eager prefetch of the file's header region, and
 /// cached for the life of the source. The prefetch policy is internal.
 ///
-/// ```ignore
+/// ```no_run
 /// use osml_imagery_io::ByteSource;
 ///
 /// let from_path = ByteSource::from("image.ntf");

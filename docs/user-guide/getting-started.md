@@ -7,7 +7,8 @@ pip install osml-imagery-io
 ```
 
 That's it. The wheels are self-contained — Rust core and C codecs are bundled. No
-system libraries, no C toolchain, no conda required at runtime.
+system libraries, no C toolchain, no conda required at runtime. The package needs
+Python 3.11 or newer and NumPy 1.23.2 or newer (NumPy 1.x and 2.x are both supported).
 
 ## Read an Image
 

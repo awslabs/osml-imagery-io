@@ -33,8 +33,9 @@ impl MetadataProvider for EmptyMetadataProvider {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
 /// use osml_imagery_io::buffered::BufferedTextAssetProvider;
+/// use osml_imagery_io::TextAssetProvider;
 ///
 /// let provider = BufferedTextAssetProvider::new(
 ///     "text_0",
