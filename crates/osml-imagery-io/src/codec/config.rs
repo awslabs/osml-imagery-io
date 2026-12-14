@@ -61,6 +61,36 @@ pub enum CodecKind {
 /// [`to_bytes`](Self::to_bytes) / [`from_bytes`](Self::from_bytes) round-trip it
 /// through a versioned byte token suitable for storing in an index or shipping to
 /// another process.
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(file)) = w.close()?.pop() else { unreachable!() };
+/// # let reader = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(file.clone()))?;
+/// # let image = reader.get_asset("image:0")?.into_image()?;
+/// use osml_imagery_io::codec::{self, ChunkKey, CodecConfig, CodecKind};
+///
+/// // Ship the token with the chunk ranges, say to a worker process...
+/// let token = image.codec_config().unwrap().to_bytes();
+///
+/// // ...which rebuilds the configuration and decodes chunks without the file.
+/// let config = CodecConfig::from_bytes(&token)?;
+/// assert_eq!(config.kind(), CodecKind::Uncompressed);
+/// let range = image.tile_index().unwrap().get(ChunkKey::new(0, 0)).unwrap().ranges()[0].clone();
+/// let pixels = codec::decode_tile(&config, &file[range.start as usize..range.end as usize])?;
+/// assert_eq!(pixels.shape(), [1, 32, 32]);
+///
+/// assert!(CodecConfig::from_bytes(b"not a token").is_err());
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodecConfig {
     params: Params,

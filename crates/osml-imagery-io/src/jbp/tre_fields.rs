@@ -4,27 +4,6 @@
 //! fields using the data-driven parser infrastructure. TRE definitions are loaded
 //! from `.ksy` files at runtime via the Structure Registry, enabling new TRE types
 //! to be supported without code changes.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::tre_fields;
-//! use osml_imagery_io::parser::StructureRegistry;
-//!
-//! let registry = StructureRegistry::new();
-//! let cedata = &[/* TRE CEDATA bytes */];
-//!
-//! // Check if a TRE definition exists
-//! if tre_fields::has_definition(&registry, "GEOLOB") {
-//!     // Create an accessor for the TRE CEDATA
-//!     if let Ok(Some(accessor)) = tre_fields::create_accessor(&registry, "GEOLOB", cedata) {
-//!         // Access fields using the accessor
-//!         if let Ok(value) = accessor.get("ARV") {
-//!             println!("ARV: {:?}", value);
-//!         }
-//!     }
-//! }
-//! ```
 
 use std::sync::Arc;
 
@@ -63,15 +42,6 @@ pub(crate) fn lookup_definition(
 /// * `Ok(Some(accessor))` - If a definition exists and the accessor was created successfully
 /// * `Ok(None)` - If no definition exists for this TRE tag (unknown TRE)
 /// * `Err(AccessError)` - If the definition exists but accessor creation failed
-///
-/// # Example
-///
-/// ```ignore
-/// let accessor = tre_fields::create_accessor(&registry, "GEOLOB", cedata)?;
-/// if let Some(acc) = accessor {
-///     let arv = acc.get("arv")?;
-/// }
-/// ```
 pub fn create_accessor<'a>(
     registry: &StructureRegistry,
     tag: &str,
@@ -101,18 +71,6 @@ pub fn create_accessor<'a>(
 /// * `Ok(Some(cedata))` - If a definition exists and serialization succeeded
 /// * `Ok(None)` - If no definition exists for this TRE tag (unknown TRE)
 /// * `Err(WriteError)` - If serialization failed (missing required fields, invalid values, etc.)
-///
-/// # Example
-///
-/// ```ignore
-/// let mut group = TreFieldGroup::new("GEOLOB");
-/// group.insert("arv", json!("000360000"));
-/// group.insert("brv", json!("000360000"));
-///
-/// if let Some(cedata) = serialize_tre_fields(&registry, &group, false)? {
-///     let envelope = TreEnvelope::new("GEOLOB", cedata)?;
-/// }
-/// ```
 ///
 /// # Requirements
 ///
@@ -147,17 +105,6 @@ pub fn serialize_tre_fields(
 /// * `Ok(Some(envelope))` - If a definition exists and serialization succeeded
 /// * `Ok(None)` - If no definition exists for this TRE tag (unknown TRE)
 /// * `Err` - If serialization or envelope creation failed
-///
-/// # Example
-///
-/// ```ignore
-/// let mut group = TreFieldGroup::new("GEOLOB");
-/// group.insert("arv", json!("000360000"));
-///
-/// if let Some(envelope) = serialize_tre_to_envelope(&registry, &group)? {
-///     // Use the envelope...
-/// }
-/// ```
 pub fn serialize_tre_to_envelope(
     registry: &StructureRegistry,
     group: &TreFieldGroup,
@@ -200,13 +147,6 @@ pub fn serialize_tre_to_envelope(
 ///
 /// A vector of TreEnvelopes for all successfully serialized TREs, in input order.
 /// Unknown TREs are silently skipped.
-///
-/// # Example
-///
-/// ```ignore
-/// let groups = extract_tre_fields_from_provider(&provider);
-/// let envelopes = serialize_tre_groups_to_envelopes(&registry, &groups, false)?;
-/// ```
 pub fn serialize_tre_groups_to_envelopes(
     registry: &StructureRegistry,
     groups: &[TreFieldGroup],

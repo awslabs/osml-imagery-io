@@ -5,25 +5,6 @@
 //! - CETAG: 6-character alphanumeric tag identifying the TRE type
 //! - CEL: 5-digit numeric string indicating CEDATA length
 //! - CEDATA: Raw extension data bytes
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::TreEnvelope;
-//!
-//! // Parse a single TRE envelope
-//! let (envelope, consumed) = TreEnvelope::parse(data)?;
-//! println!("TRE tag: {}, data length: {}", envelope.tag, envelope.data.len());
-//!
-//! // Parse all TRE envelopes from a byte slice
-//! let envelopes = TreEnvelope::parse_all(data)?;
-//! for env in envelopes {
-//!     println!("Found TRE: {}", env.tag);
-//! }
-//!
-//! // Serialize back to bytes
-//! let bytes = envelope.to_bytes();
-//! ```
 
 use std::collections::HashSet;
 
@@ -211,18 +192,6 @@ impl TreEnvelope {
 /// # Returns
 ///
 /// A byte vector containing all serialized envelopes concatenated together.
-///
-/// # Example
-///
-/// ```ignore
-/// use osml_imagery_io::jbp::{TreEnvelope, write_tre_envelopes};
-///
-/// let envelopes = vec![
-///     TreEnvelope::new("GEOLOB", vec![1, 2, 3]).unwrap(),
-///     TreEnvelope::new("TEST", vec![4, 5]).unwrap(),
-/// ];
-/// let bytes = write_tre_envelopes(&envelopes);
-/// ```
 pub fn write_tre_envelopes(envelopes: &[TreEnvelope]) -> Vec<u8> {
     // Calculate total size for pre-allocation
     let total_size: usize = envelopes.iter().map(|e| e.envelope_size()).sum();
@@ -351,22 +320,6 @@ pub fn declared_field_ids(definition: &StructureDefinition) -> HashSet<String> {
 /// # Returns
 ///
 /// A vector of [`TreFieldGroup`] in the order the provider reports the keys.
-///
-/// # Example
-///
-/// ```ignore
-/// use osml_imagery_io::jbp::tre::{declared_field_ids, extract_tre_fields_from_provider};
-///
-/// let subheader = registry.get("nitf_02.10_image_subheader").unwrap();
-/// let groups = extract_tre_fields_from_provider(
-///     &metadata_provider,
-///     &registry,
-///     &declared_field_ids(&subheader),
-/// );
-/// for group in &groups {
-///     println!("TRE {}: {} fields", group.tag, group.len());
-/// }
-/// ```
 pub fn extract_tre_fields_from_provider(
     provider: &dyn crate::traits::MetadataProvider,
     registry: &StructureRegistry,

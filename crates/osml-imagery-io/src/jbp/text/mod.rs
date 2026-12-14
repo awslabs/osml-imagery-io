@@ -15,17 +15,6 @@
 //! - `MTF` - Message Text Formatting per STANAG 5500/MIL-STD-6040
 //! - `UT1` - Legacy ECS (Extended Character Set) text formatting
 //! - `U8S` - UTF-8 text formatting (modern replacement for UT1)
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::text::TextSubheaderFacade;
-//!
-//! let facade = TextSubheaderFacade::from_bytes(subheader_bytes, &registry, format)?;
-//! let textid = facade.textid()?;  // Text identifier
-//! let txtalvl = facade.txtalvl()?;  // Attachment level (000-998)
-//! let txtfmt = facade.txtfmt()?;  // Text format (STA, MTF, UT1, U8S)
-//! ```
 
 mod encoding;
 #[cfg(feature = "nitf")]

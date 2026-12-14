@@ -14,16 +14,6 @@
 //! # Limitations
 //!
 //! - HTJ2K (Part 15) is not supported by OpenJPEG
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::j2k::{OpenJpegCodec, J2KCodec, J2KDecodeParams};
-//!
-//! let codec = OpenJpegCodec::new();
-//! let params = J2KDecodeParams::default();
-//! let result = codec.decode_tile(&codestream, 0, &params)?;
-//! ```
 
 use std::os::raw::c_int;
 use std::sync::Arc;
@@ -114,14 +104,6 @@ fn bytes_per_sample_for_precision(precision: u8) -> Result<usize, CodecError> {
 ///
 /// `OpenJpegCodec` is thread-safe and can be shared across threads. Each
 /// encoding/decoding operation creates its own internal state.
-///
-/// # Example
-///
-/// ```ignore
-/// let codec = OpenJpegCodec::new();
-/// let params = J2KDecodeParams::default();
-/// let result = codec.decode_tile(&codestream, 0, &params)?;
-/// ```
 pub struct OpenJpegCodec {
     num_threads: usize,
 }

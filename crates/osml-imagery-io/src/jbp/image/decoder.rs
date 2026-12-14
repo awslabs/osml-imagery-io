@@ -16,16 +16,6 @@
 //! | C8 | JPEG 2000 Part 1 | [`Jpeg2000BlockDecoder`] |
 //! | CD | JPEG 2000 Part 15 (HTJ2K) | [`Jpeg2000BlockDecoder`] |
 //! | M8 | JPEG 2000 with mask | [`Jpeg2000BlockDecoder`] |
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_io::jbp::image::decoder::{create_block_decoder, BlockDecoder};
-//! use osml_io::jbp::image::facade::ImageSubheaderFacade;
-//!
-//! let decoder = create_block_decoder(&facade, image_data)?;
-//! let block = decoder.decode_block(0, 0, 0, None)?; // DlTensor [bands, rows, cols]
-//! ```
 
 use crate::codec::{CodecConfig, TileIndex};
 use crate::error::CodecError;

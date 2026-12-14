@@ -12,16 +12,6 @@
 //! # Feature Flags
 //!
 //! - `openjpeg` (default): Enables the OpenJPEG-based codec implementation
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::j2k::{OpenJpegCodec, J2KCodec, J2KDecodeParams};
-//!
-//! let codec = OpenJpegCodec::new();
-//! let params = J2KDecodeParams::default();
-//! let result = codec.decode_tile(&codestream, 0, &params)?;
-//! ```
 
 // Without `jpeg2000` only the format-sniffing signatures below remain, plus
 // the COMRAT vocabulary the NITF writer records (`comrat`, under `nitf`).

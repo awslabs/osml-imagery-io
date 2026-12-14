@@ -4,18 +4,6 @@
 //! convenient, typed access to image subheader fields. This pattern allows
 //! the underlying structure definition to vary (e.g., NITF 2.0 vs 2.1)
 //! while presenting a consistent API.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_io::jbp::image::facade::ImageSubheaderFacade;
-//! use osml_io::parser::StructureAccessor;
-//!
-//! let facade = ImageSubheaderFacade::new(accessor);
-//! let nrows = facade.nrows()?;
-//! let ncols = facade.ncols()?;
-//! let pvtype = facade.pvtype()?;
-//! ```
 
 use std::str::FromStr;
 

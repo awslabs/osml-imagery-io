@@ -40,9 +40,24 @@ use routing::{route, FileRoles};
 /// extension of its name (a path, or a [`ByteSource::named`] name). Use
 /// [`OpenOptions`] to give the format, open an R-set pyramid, or set roles.
 ///
-/// ```no_run
-/// let reader = osml_imagery_io::open("image.ntf")?;
-/// let keys = reader.get_asset_keys(None, None);
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+/// use osml_imagery_io::{open, AssetType, ByteSource};
+///
+/// // `open("image.ntf")` reads a local file; here the file is in memory.
+/// let reader = open(ByteSource::bytes(nitf))?;
+/// let keys = reader.get_asset_keys(Some(AssetType::Image), None);
+/// assert_eq!(keys, ["image:0"]);
+/// # }
 /// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 ///
@@ -60,10 +75,21 @@ pub fn open(source: impl Into<ByteSource>) -> Result<DatasetReader> {
 /// The sink is opened (a path is created or truncated) before this returns.
 /// Use [`CreateOptions`] for an R-set pyramid, roles, or strict encoding.
 ///
-/// ```no_run
-/// use osml_imagery_io::{create, ByteSink, Format};
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// use osml_imagery_io::{create, open, BufferedImageAssetProvider, ByteSink, ByteSource};
+/// use osml_imagery_io::{DlTensor, Format, MemoryImageConfig, Role, SinkOutput};
 ///
-/// let writer = create(ByteSink::memory(), Format::Tiff)?;
+/// let image = BufferedImageAssetProvider::new("image:0", MemoryImageConfig::new(64, 64));
+/// image.set_block(0, 0, DlTensor::from_vec([1, 64, 64], vec![7u8; 64 * 64])?)?;
+///
+/// // `create("out.ntf", …)` writes a local file; here the file goes to memory.
+/// let mut writer = create(ByteSink::memory(), Format::Nitf)?;
+/// writer.add_asset("image:0", image.into(), "Image", "", [Role::DATA])?;
+/// let Some(SinkOutput::Memory(bytes)) = writer.close()?.pop() else { unreachable!() };
+/// assert_eq!(Format::sniff(&bytes), Some(Format::Nitf));
+/// assert!(open(ByteSource::bytes(bytes))?.has_asset("image:0"));
+/// # }
 /// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 ///
@@ -82,15 +108,38 @@ pub fn create(sink: impl Into<ByteSink>, format: Format) -> Result<DatasetWriter
 /// R-set pyramid, assembled into one dataset whose overview files appear as
 /// `image:0:overview:N` assets.
 ///
-/// ```no_run
-/// use osml_imagery_io::{ByteSource, Format, OpenOptions, Role};
-/// # let (base, level1) = (Vec::<u8>::new(), Vec::<u8>::new());
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(base)) = w.close()?.pop() else { unreachable!() };
+/// # let config = osml_imagery_io::MemoryImageConfig::new(32, 32).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..1u32).flat_map(|r| (0..1u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 1 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(level1)) = w.close()?.pop() else { unreachable!() };
+/// use osml_imagery_io::{AssetType, ByteSource, Format, OpenOptions, Role};
 ///
 /// // Roles inferred from the names: image.ntf is data, image.ntf.r1 overview:1.
+/// // `.source("image.ntf")` names a local file the same way.
 /// let pyramid = OpenOptions::new()
-///     .source("image.ntf")
-///     .source("image.ntf.r1")
+///     .source(ByteSource::bytes(base.clone()).named("image.ntf"))
+///     .source(ByteSource::bytes(level1.clone()).named("image.ntf.r1"))
 ///     .open()?;
+/// assert_eq!(
+///     pyramid.get_asset_keys(Some(AssetType::Image), None),
+///     ["image:0", "image:0:overview:1"]
+/// );
 ///
 /// // Nameless sources need explicit roles.
 /// let pyramid = OpenOptions::new()
@@ -98,6 +147,9 @@ pub fn create(sink: impl Into<ByteSink>, format: Format) -> Result<DatasetWriter
 ///     .source_with_roles(ByteSource::bytes(base), [Role::DATA])
 ///     .source_with_roles(ByteSource::bytes(level1), [Role::overview(1)])
 ///     .open()?;
+/// let overview = pyramid.get_asset("image:0:overview:1")?.into_image()?;
+/// assert_eq!(overview.num_rows(), 32);
+/// # }
 /// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 #[derive(Default)]
@@ -126,16 +178,27 @@ impl OpenOptions {
     /// One registry may be shared by many opens; it caches each definition it
     /// parses, so sharing it also saves re-parsing.
     ///
-    /// ```no_run
+    /// ```
+    /// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+    /// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+    /// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+    /// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+    /// #     image.set_block(r, c, block)?;
+    /// # }
+    /// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+    /// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+    /// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
     /// use std::sync::Arc;
-    /// use osml_imagery_io::{structures::StructureRegistry, OpenOptions};
+    /// use osml_imagery_io::{structures::StructureRegistry, ByteSource, OpenOptions};
     ///
+    /// // A directory of `.ksy` files; one that does not exist contributes nothing.
     /// let mut registry = StructureRegistry::new();
     /// registry.add_search_path("/path/to/my/structures");
     /// let reader = OpenOptions::new()
     ///     .structures(Arc::new(registry))
-    ///     .source("image.ntf")
+    ///     .source(ByteSource::bytes(nitf))
     ///     .open()?;
+    /// assert!(reader.has_asset("image:0"));
     /// # Ok::<(), osml_imagery_io::Error>(())
     /// ```
     #[cfg(feature = "nitf")]
@@ -304,13 +367,36 @@ fn primary_image(reader: &dyn DatasetReaderImpl) -> Option<Arc<dyn ImageAssetPro
 /// R-set pyramid, and assets keyed `image:0:overview:N` are written to the
 /// `overview:N` file.
 ///
-/// ```no_run
-/// use osml_imagery_io::{CreateOptions, Format};
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// use osml_imagery_io::{BufferedImageAssetProvider, ByteSink, CreateOptions, DlTensor};
+/// use osml_imagery_io::{Format, MemoryImageConfig, Role, SinkOutput};
 ///
+/// let image = |key: &str, size: u32| -> osml_imagery_io::Result<BufferedImageAssetProvider> {
+///     let image = BufferedImageAssetProvider::new(key, MemoryImageConfig::new(size, size));
+///     let n = (size * size) as usize;
+///     image.set_block(0, 0, DlTensor::from_vec([1, size as usize, size as usize], vec![0u8; n])?)?;
+///     Ok(image)
+/// };
+///
+/// // An R-set pyramid: a base file and one overview file. With paths,
+/// // `.sink("out.ntf").sink("out.ntf.r1")` infers the same roles from the names.
 /// let mut writer = CreateOptions::new(Format::Nitf)
-///     .sink("out.ntf")
-///     .sink("out.ntf.r1")
+///     .sink_with_roles(ByteSink::memory(), [Role::DATA])
+///     .sink_with_roles(ByteSink::memory(), [Role::overview(1)])
 ///     .create()?;
+/// writer.add_asset("image:0", image("image:0", 64)?.into(), "", "", [Role::DATA])?;
+/// writer.add_asset(
+///     "image:0:overview:1",
+///     image("image:0:overview:1", 32)?.into(),
+///     "",
+///     "",
+///     [Role::OVERVIEW],
+/// )?;
+/// let outputs = writer.close()?;
+/// assert_eq!(outputs.len(), 2);
+/// assert!(matches!(outputs[1], SinkOutput::Memory(_)));
+/// # }
 /// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 pub struct CreateOptions {

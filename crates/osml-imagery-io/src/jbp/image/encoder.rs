@@ -14,20 +14,6 @@
 //! | I1 | Downsampled JPEG | [`JpegNitfBlockEncoder`](super::jpeg_encoder::JpegNitfBlockEncoder) |
 //! | C8 | JPEG 2000 Part 1 | [`Jpeg2000BlockEncoder`] |
 //! | CD | JPEG 2000 Part 15 (HTJ2K) | [`Jpeg2000BlockEncoder`] |
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_io::jbp::image::encoder::{create_block_encoder, BlockEncoder};
-//! use osml_io::jbp::image::types::InterleaveMode;
-//!
-//! let mut encoder = create_block_encoder(
-//!     "NC", 64, 64, 3, 8, false, InterleaveMode::B, 32, 32, None, None
-//! )?;
-//! // Shape is [bands, rows, cols] (CHW format)
-//! encoder.encode_block(0, 0, &block_data, [3, 32, 32])?;
-//! let encoded = Box::new(encoder).finalize()?;
-//! ```
 
 use crate::error::CodecError;
 use crate::jbp::image::nc_encoder::UncompressedBlockEncoder;

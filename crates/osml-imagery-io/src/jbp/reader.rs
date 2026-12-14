@@ -38,22 +38,6 @@ use crate::types::AssetType;
 /// - Offset pre-calculation: Segment offsets are calculated from the file header
 /// - Format abstraction: Handles both NITF 2.1 and NSIF 1.0 formats
 /// - Optional validation: File length validation can be enabled/disabled
-///
-/// # Example
-///
-/// ```ignore
-/// use osml_imagery_io::jbp::JBPDatasetReader;
-/// use osml_imagery_io::owned_buffer::OwnedBuffer;
-///
-/// let data = std::fs::read("image.ntf")?;
-/// let buffer = OwnedBuffer::from_vec(data);
-/// let reader = JBPDatasetReader::from_buffer(buffer)?;
-/// let keys = reader.get_asset_keys(None, None);
-/// for key in keys {
-///     let asset = reader.get_asset(&key)?;
-///     println!("Asset: {} ({})", asset.key(), asset.media_type());
-/// }
-/// ```
 pub struct JBPDatasetReader {
     /// File data (owned bytes)
     source_data: OwnedBuffer,

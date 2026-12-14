@@ -15,20 +15,6 @@
 //! | nn.n | 00.5 | Target bits per pixel |
 //!
 //! Note: The field can also be "----" if the value is unknown.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::j2k::comrat::{J2KComrat, J2KEncodingHints, generate_comrat};
-//!
-//! // Parse a COMRAT value
-//! let comrat = J2KComrat::parse("N1.0").unwrap();
-//! assert_eq!(comrat, J2KComrat::NumericallyLossless);
-//!
-//! // Generate COMRAT from encoding hints
-//! let hints = J2KEncodingHints::default();
-//! let comrat_str = generate_comrat(&hints);
-//! ```
 
 use crate::error::CodecError;
 use std::fmt;
@@ -77,28 +63,6 @@ impl J2KComrat {
     /// Returns `CodecError::InvalidFormat` if:
     /// - The COMRAT string is not 4 characters (after trimming)
     /// - The numeric portion cannot be parsed as a float
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use osml_imagery_io::jbp::j2k::comrat::J2KComrat;
-    ///
-    /// // Numerically lossless
-    /// let comrat = J2KComrat::parse("N1.0").unwrap();
-    /// assert_eq!(comrat, J2KComrat::NumericallyLossless);
-    ///
-    /// // Visually lossless
-    /// let comrat = J2KComrat::parse("V1.5").unwrap();
-    /// assert!(matches!(comrat, J2KComrat::VisuallyLossless(_)));
-    ///
-    /// // Target bpp
-    /// let comrat = J2KComrat::parse("00.5").unwrap();
-    /// assert!(matches!(comrat, J2KComrat::TargetBpp(_)));
-    ///
-    /// // Unknown
-    /// let comrat = J2KComrat::parse("----").unwrap();
-    /// assert_eq!(comrat, J2KComrat::Unknown);
-    /// ```
     pub fn parse(comrat: &str) -> Result<Self, CodecError> {
         let comrat = comrat.trim();
 
@@ -141,17 +105,6 @@ impl J2KComrat {
     ///
     /// # Returns
     /// A 4-character COMRAT string suitable for the NITF image subheader.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use osml_imagery_io::jbp::j2k::comrat::J2KComrat;
-    ///
-    /// assert_eq!(J2KComrat::NumericallyLossless.to_comrat_string(), "N1.0");
-    /// assert_eq!(J2KComrat::VisuallyLossless(1.5).to_comrat_string(), "V1.5");
-    /// assert_eq!(J2KComrat::TargetBpp(0.5).to_comrat_string(), "00.5");
-    /// assert_eq!(J2KComrat::Unknown.to_comrat_string(), "----");
-    /// ```
     pub fn to_comrat_string(&self) -> String {
         match self {
             J2KComrat::NumericallyLossless => "N1.0".to_string(),
@@ -300,24 +253,6 @@ impl J2KEncodingHints {
 /// - If `hints.compression_ratio` is Some(ratio): Converts ratio to bpp
 ///   assuming 8-bit source (bpp = 8.0 / ratio)
 /// - Otherwise: Returns "N1.0" as default (lossless)
-///
-/// # Examples
-///
-/// ```ignore
-/// use osml_imagery_io::jbp::j2k::comrat::{J2KEncodingHints, generate_comrat};
-///
-/// // Lossless encoding
-/// let hints = J2KEncodingHints::lossless();
-/// assert_eq!(generate_comrat(&hints), "N1.0");
-///
-/// // 10:1 compression (8 bits / 10 = 0.8 bpp)
-/// let hints = J2KEncodingHints::lossy(10.0);
-/// assert_eq!(generate_comrat(&hints), "00.8");
-///
-/// // 20:1 compression (8 bits / 20 = 0.4 bpp)
-/// let hints = J2KEncodingHints::lossy(20.0);
-/// assert_eq!(generate_comrat(&hints), "00.4");
-/// ```
 pub fn generate_comrat(hints: &J2KEncodingHints) -> String {
     if hints.lossless {
         "N1.0".to_string()

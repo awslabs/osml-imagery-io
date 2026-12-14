@@ -10,20 +10,6 @@
 //! - [`JBPDatasetWriter`] - Writer for NITF/NSIF files implementing DatasetWriter
 //! - [`NitfFormat`] - Detected format variant (NITF 2.1 or NSIF 1.0)
 //! - [`SegmentOffsets`] - Pre-calculated segment offsets for direct access
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::JBPDatasetReader;
-//!
-//! let data = std::fs::read("image.ntf")?;
-//! let reader = JBPDatasetReader::from_bytes(&data)?;
-//! let keys = reader.get_asset_keys(None, None);
-//! for key in keys {
-//!     let asset = reader.get_asset(&key)?;
-//!     println!("Asset: {} ({})", asset.key(), asset.media_type());
-//! }
-//! ```
 
 #[cfg(feature = "nitf")]
 pub mod asset;

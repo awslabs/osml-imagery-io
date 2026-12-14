@@ -4,18 +4,6 @@
 //! convenient, typed access to graphic subheader fields. This pattern allows
 //! the underlying structure definition to vary (e.g., NITF 2.0 vs 2.1)
 //! while presenting a consistent API.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_io::jbp::graphics::GraphicSubheaderFacade;
-//! use osml_io::parser::StructureAccessor;
-//!
-//! let facade = GraphicSubheaderFacade::from_bytes(bytes, &registry, format)?;
-//! let sdlvl = facade.sdlvl()?;
-//! let salvl = facade.salvl()?;
-//! let (row, col) = facade.sloc()?;
-//! ```
 
 use crate::error::CodecError;
 use crate::jbp::types::NitfFormat;

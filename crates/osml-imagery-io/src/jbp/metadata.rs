@@ -43,18 +43,6 @@ use super::tre_fields;
 /// fields are parsed eagerly and stored as top-level keys (CETAG) mapped to nested
 /// dictionaries, exactly as [`JBPSegmentMetadataProvider`] does for subheader TREs.
 /// Unknown TREs produce a raw representation: `{"_raw": "<hex>", "_length": N}`.
-///
-/// # Example
-///
-/// ```ignore
-/// let provider = JBPFileMetadataProvider::new(accessor, raw_bytes);
-///
-/// // Get all fields
-/// let all_fields = provider.entries(None);
-///
-/// // Get only security fields (starting with "FS")
-/// let security_fields = provider.entries(Some("FS"));
-/// ```
 pub struct JBPFileMetadataProvider {
     store: TagStore,
     raw_bytes: OwnedBuffer,
@@ -138,20 +126,6 @@ impl MetadataProvider for JBPFileMetadataProvider {
 /// When created with `with_tres()`, TRE fields are parsed eagerly and stored as
 /// top-level keys (CETAG) mapped to nested dictionaries.
 /// Unknown TREs produce a raw representation: `{"_raw": "<hex>", "_length": N}`.
-///
-/// # Example
-///
-/// ```ignore
-/// let provider = JBPSegmentMetadataProvider::with_tres(
-///     definition, raw_bytes, tre_envelopes, registry
-/// );
-///
-/// // Get all fields (O(n) clone)
-/// let all_fields = provider.entries(None);
-///
-/// // Get only GEOLOB TRE fields
-/// let geolob_fields = provider.entries(Some("GEOLOB"));
-/// ```
 pub struct JBPSegmentMetadataProvider {
     store: TagStore,
     raw_bytes: OwnedBuffer,

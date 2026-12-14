@@ -58,6 +58,56 @@ use crate::remote::policy::PrefetchPolicy;
 /// The API is synchronous. An async consumer implements `get_bytes` /
 /// `get_byte_ranges` by blocking on its own runtime (issuing a batch's ranges
 /// concurrently there) and calls the library from a blocking-task pool.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+/// use std::ops::Range;
+/// use std::sync::atomic::{AtomicUsize, Ordering};
+/// use std::sync::Arc;
+/// use bytes::Bytes;
+/// use osml_imagery_io::{open, ByteSource, Error, RangeReader, Window};
+///
+/// /// Serves bytes it already holds; an object-store client would issue a ranged
+/// /// GET in `get_bytes` and send a batch concurrently in `get_byte_ranges`.
+/// struct Store {
+///     object: Bytes,
+///     requests: AtomicUsize,
+/// }
+///
+/// impl RangeReader for Store {
+///     fn len(&self) -> u64 {
+///         self.object.len() as u64
+///     }
+///
+///     fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, Error> {
+///         self.requests.fetch_add(1, Ordering::Relaxed);
+///         let range = range.start as usize..range.end as usize;
+///         // `Bytes::slice` shares the buffer, so nothing is copied.
+///         self.object.get(range.clone()).ok_or_else(|| Error::transport("range past end"))?;
+///         Ok(self.object.slice(range))
+///     }
+/// }
+///
+/// let store = Arc::new(Store { object: nitf, requests: AtomicUsize::new(0) });
+/// let reader = open(ByteSource::ranged(store.clone()).named("image.ntf"))?;
+/// let image = reader.get_asset("image:0")?.into_image()?;
+/// let chip = image.read_window(Window::new(0, 0, 16, 16), 0, None, None)?;
+/// assert_eq!(chip.shape(), [1, 16, 16]);
+/// println!("{} requests", store.requests.load(Ordering::Relaxed));
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub trait RangeReader: Send + Sync {
     /// Total size of the source in bytes.
     fn len(&self) -> u64;

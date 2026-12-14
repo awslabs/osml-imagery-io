@@ -63,6 +63,7 @@ criterion.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-schema.workspace = true
+ndarray.workspace = true
 
 [lints]
 workspace = true
@@ -71,3 +72,19 @@ workspace = true
 name = "decode_benchmarks"
 harness = false
 required-features = ["tiff", "jpeg2000", "jpeg", "png", "dted", "nitf"]
+
+[[example]]
+name = "read_blocks"
+required-features = ["nitf"]
+
+[[example]]
+name = "write_cog"
+required-features = ["tiff"]
+
+[[example]]
+name = "ranged_source"
+required-features = ["nitf"]
+
+[[example]]
+name = "raw_tiles"
+required-features = ["nitf"]

@@ -77,12 +77,24 @@ ruff check .
 cargo deny check && cargo machete
 scripts/ci-feature-matrix.sh                  # minimal-feature builds
 scripts/check-no-ambient-config.sh            # core reads no env vars, no global state
+scripts/check-doc-examples.sh                 # no ```ignore doc examples in core
+cargo test -p osml-imagery-io --doc           # core doc examples (part of `cargo test`)
+cargo run -p osml-imagery-io --example read_blocks   # also ranged_source, write_cog, raw_tiles
 scripts/generate-ffi-bindings.sh --check all  # committed -sys declarations are current
 scripts/ci-check-packaging.sh                 # crate package contents, publish dry run
 make html -C docs
 ```
 
 CI (`.github/workflows/ci.yml`) runs these on Linux and macOS.
+
+Doc examples on the core crate's public API run as doctests. Build their input in
+memory (hidden `# ` lines: a `BufferedImageAssetProvider` written with
+`create(ByteSink::memory(), …)` and read back with `open`), so the packaged crate's
+tests need no file from `data/`. Use `no_run` only when running needs something
+outside the process, such as a local path that is the point of the example. Gate an
+example that needs a format on its feature (`# #[cfg(feature = "nitf")] { … # }`), and
+prefer formats with no C library (NITF uncompressed, PNG, DTED). Private items get
+`#[cfg(test)]` tests, not doc examples: doctests cannot reach them.
 
 ### Native library declarations
 

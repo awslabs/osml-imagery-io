@@ -4,18 +4,6 @@
 //! convenient, typed access to text subheader fields. This pattern allows
 //! the underlying structure definition to vary (e.g., NITF 2.0 vs 2.1)
 //! while presenting a consistent API.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_io::jbp::text::TextSubheaderFacade;
-//! use osml_io::parser::StructureAccessor;
-//!
-//! let facade = TextSubheaderFacade::from_bytes(bytes, &registry, format)?;
-//! let textid = facade.textid()?;
-//! let txtalvl = facade.txtalvl()?;
-//! let txtfmt = facade.txtfmt()?;
-//! ```
 
 use crate::error::CodecError;
 use crate::jbp::types::NitfFormat;

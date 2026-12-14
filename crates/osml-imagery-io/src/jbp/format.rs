@@ -30,21 +30,6 @@ pub const MAGIC_SIZE: usize = 9;
 /// - `Ok(NitfFormat::Nitf21)` if the magic number is "NITF02.10"
 /// - `Ok(NitfFormat::Nsif10)` if the magic number is "NSIF01.00"
 /// - `Err(JBPError::InvalidFormat)` if the file is too small or has invalid magic
-///
-/// # Example
-/// ```ignore
-/// use _io::jbp::format::validate_nitf_magic;
-/// use _io::jbp::types::NitfFormat;
-///
-/// let nitf_data = b"NITF02.10rest of file...";
-/// assert_eq!(validate_nitf_magic(nitf_data).unwrap(), NitfFormat::Nitf21);
-///
-/// let nsif_data = b"NSIF01.00rest of file...";
-/// assert_eq!(validate_nitf_magic(nsif_data).unwrap(), NitfFormat::Nsif10);
-///
-/// let invalid_data = b"INVALID";
-/// assert!(validate_nitf_magic(invalid_data).is_err());
-/// ```
 pub fn validate_nitf_magic(data: &[u8]) -> Result<NitfFormat, JBPError> {
     if data.len() < MAGIC_SIZE {
         return Err(JBPError::InvalidFormat {

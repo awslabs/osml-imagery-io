@@ -14,6 +14,26 @@ use std::collections::HashMap;
 ///
 /// Implementations must be thread-safe (`Send + Sync`) to allow concurrent access
 /// from multiple threads.
+///
+/// # Example
+///
+/// ```
+/// use osml_imagery_io::{BufferedMetadataProvider, MetadataProvider};
+/// use serde_json::json;
+///
+/// let meta = BufferedMetadataProvider::new();
+/// meta.set("IID1", json!("SCENE1"));
+/// meta.set("ICORDS", json!("G"));
+/// meta.append("BLOCKA", json!({ "BLOCK_INSTANCE": "01" }));
+/// meta.append("BLOCKA", json!({ "BLOCK_INSTANCE": "02" }));
+///
+/// let provider: &dyn MetadataProvider = &meta;
+/// assert_eq!(provider.get_value("IID1"), Some(json!("SCENE1")));
+/// assert_eq!(provider.entries(Some("IC")).len(), 1);
+/// // A repeated key: the dictionary view shows the first, `get_all` every one.
+/// assert_eq!(provider.get_all("BLOCKA").len(), 2);
+/// assert_eq!(provider.get_value("BLOCKA"), provider.get_all("BLOCKA").first().cloned());
+/// ```
 pub trait MetadataProvider: Send + Sync {
     /// Returns the raw metadata bytes.
     ///

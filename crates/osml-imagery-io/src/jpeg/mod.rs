@@ -16,15 +16,6 @@
 //!   linked through `osml-libjpeg-turbo-sys`
 //! - `jpeg-12bit` (off, unfinished): 12-bit JPEG through libjpeg-turbo's
 //!   `jpeg12_*` entry points
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jpeg::{JpegBlockDecoder, JpegBlockEncoder};
-//!
-//! let decoder = JpegBlockDecoder::new(...)?;
-//! let pixels = decoder.decode_block(&jpeg_data)?;
-//! ```
 
 #[cfg(feature = "nitf")]
 pub mod comrat;

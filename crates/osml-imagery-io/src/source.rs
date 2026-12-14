@@ -30,12 +30,41 @@ use crate::remote::{HeaderAwarePolicy, RangeFetcher, RangeReader, DEFAULT_HEADER
 /// them, with a format-tuned eager prefetch of the file's header region, and
 /// cached for the life of the source. The prefetch policy is internal.
 ///
-/// ```no_run
-/// use osml_imagery_io::ByteSource;
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+/// use std::sync::Arc;
+/// use osml_imagery_io::{open, ByteSource, Format};
 ///
-/// let from_path = ByteSource::from("image.ntf");
-/// let in_memory = ByteSource::bytes(vec![0u8; 16]);
-/// # let _ = (from_path, in_memory);
+/// let from_path = ByteSource::from("image.ntf"); // opened (memory-mapped) by `open`
+/// assert_eq!(from_path.name().as_deref(), Some("image.ntf"));
+///
+/// // In-memory bytes: `Vec<u8>` and `Bytes` convert without copying.
+/// let reader = open(ByteSource::bytes(nitf.clone()))?;
+/// assert!(reader.has_asset("image:0"));
+///
+/// // A `RangeReader` (see its docs for a full one) is read on demand. The name
+/// // tunes the header prefetch and is the format-detection fallback.
+/// # struct InMemory(bytes::Bytes);
+/// # impl osml_imagery_io::RangeReader for InMemory {
+/// #     fn len(&self) -> u64 { self.0.len() as u64 }
+/// #     fn get_bytes(&self, r: std::ops::Range<u64>) -> osml_imagery_io::Result<bytes::Bytes> {
+/// #         Ok(self.0.slice(r.start as usize..r.end as usize))
+/// #     }
+/// # }
+/// let remote = ByteSource::ranged(Arc::new(InMemory(nitf))).named("s3://bucket/image.ntf");
+/// let reader = open(remote)?;
+/// assert!(reader.has_asset("image:0"));
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 #[non_exhaustive]
 pub struct ByteSource {

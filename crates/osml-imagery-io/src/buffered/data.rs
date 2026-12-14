@@ -21,6 +21,22 @@ impl MetadataProvider for EmptyMetadataProvider {
 /// In-memory data asset provider for creating DES segments programmatically.
 ///
 /// This provider stores arbitrary bytes in memory with an associated MIME type.
+///
+/// ```
+/// use osml_imagery_io::{AssetMetadata, AssetProvider, AssetType, BufferedDataAssetProvider};
+/// use osml_imagery_io::{DataAssetProvider, Role};
+///
+/// let xml = b"<SICD/>".to_vec();
+/// let des = BufferedDataAssetProvider::new("des:0", xml, "application/xml")
+///     .with_title("SICD metadata")
+///     .with_roles([Role::METADATA]);
+/// assert_eq!(des.mime_type(), "application/xml");
+/// assert_eq!(&des.raw_asset()?[..], b"<SICD/>");
+///
+/// let asset: AssetProvider = des.into();
+/// assert_eq!(asset.asset_type(), AssetType::Data);
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub struct BufferedDataAssetProvider {
     key: String,
     title: String,
@@ -32,6 +48,8 @@ pub struct BufferedDataAssetProvider {
 }
 
 impl BufferedDataAssetProvider {
+    /// A data asset holding `data`, of MIME type `mime_type`, with role
+    /// [`Role::DATA`](crate::Role::DATA) and a generated title and description.
     pub fn new(key: &str, data: Vec<u8>, mime_type: &str) -> Self {
         Self {
             key: key.to_string(),
@@ -44,21 +62,25 @@ impl BufferedDataAssetProvider {
         }
     }
 
+    /// Replaces the title.
     pub fn with_title(mut self, title: &str) -> Self {
         self.title = title.to_string();
         self
     }
 
+    /// Replaces the description.
     pub fn with_description(mut self, description: &str) -> Self {
         self.description = description.to_string();
         self
     }
 
+    /// Replaces the roles.
     pub fn with_roles<R: Into<crate::Role>>(mut self, roles: impl IntoIterator<Item = R>) -> Self {
         self.roles = roles.into_iter().map(Into::into).collect();
         self
     }
 
+    /// Attaches asset-level metadata.
     pub fn with_metadata(mut self, metadata: Arc<dyn MetadataProvider>) -> Self {
         self.metadata = metadata;
         self

@@ -12,18 +12,33 @@
 //!   serializable [`CodecConfig`]. [`decode_tile`] turns it plus one chunk's bytes into
 //!   pixels.
 //!
-//! ```no_run
-//! # use osml_imagery_io::{codec, ImageAssetProvider};
-//! # fn fetch(_: &[std::ops::Range<u64>]) -> Vec<u8> { Vec::new() }
-//! # fn run(image: &dyn ImageAssetProvider) -> osml_imagery_io::Result<()> {
+//! ```
+//! # #[cfg(feature = "nitf")] {
+//! # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+//! # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+//! # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+//! #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+//! #     image.set_block(r, c, block)?;
+//! # }
+//! # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+//! # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+//! # let Some(osml_imagery_io::SinkOutput::Memory(file)) = w.close()?.pop() else { unreachable!() };
+//! # let reader = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(file.clone()))?;
+//! # let image = reader.get_asset("image:0")?.into_image()?;
+//! # let fetch = |ranges: &[std::ops::Range<u64>]| -> Vec<u8> {
+//! #     ranges.iter().flat_map(|r| file[r.start as usize..r.end as usize].to_vec()).collect()
+//! # };
+//! use osml_imagery_io::codec;
+//!
 //! let index = image.tile_index().expect("file-backed");
 //! let config = image.codec_config().expect("decodable");
 //! for (key, location) in index.iter() {
-//!     let bytes = fetch(location.ranges());        // caller-side I/O
+//!     let bytes = fetch(location.ranges()); // caller-side I/O
 //!     let pixels = codec::decode_tile(&config, &bytes)?;
+//!     assert_eq!(pixels.as_bytes()?, image.get_block(key.row, key.col, 0, None)?.as_bytes()?);
 //! }
-//! # Ok(())
 //! # }
+//! # Ok::<(), osml_imagery_io::Error>(())
 //! ```
 //!
 //! # Chunks and the band axis
@@ -280,6 +295,39 @@ impl TileIndex {
 /// - [`ErrorKind::InvalidData`](crate::ErrorKind::InvalidData) if `bytes` do not
 ///   decode, or [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if their
 ///   length cannot hold the configured chunk.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(file)) = w.close()?.pop() else { unreachable!() };
+/// # let reader = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(file.clone()))?;
+/// # let image = reader.get_asset("image:0")?.into_image()?;
+/// use osml_imagery_io::codec::{self, ChunkKey};
+///
+/// let config = image.codec_config().unwrap();
+/// let location = image.tile_index().unwrap().get(ChunkKey::new(1, 0)).cloned().unwrap();
+/// let bytes: Vec<u8> = location
+///     .ranges()
+///     .iter()
+///     .flat_map(|r| file[r.start as usize..r.end as usize].iter().copied())
+///     .collect();
+/// let pixels = codec::decode_tile(&config, &bytes)?;
+/// assert!(pixels.as_slice::<u8>()?.iter().all(|&v| v == 2));
+///
+/// // Too few bytes for the configured block is an error, not a crash.
+/// assert!(codec::decode_tile(&config, &bytes[..100]).is_err());
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub fn decode_tile(config: &CodecConfig, bytes: &[u8]) -> crate::Result<DlTensor> {
     decode_chunk(config, bytes).map_err(Into::into)
 }

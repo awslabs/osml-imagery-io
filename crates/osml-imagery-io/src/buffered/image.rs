@@ -14,6 +14,19 @@ use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
 use crate::types::PixelType;
 
 /// Configuration for a memory image.
+///
+/// ```
+/// use osml_imagery_io::{MemoryImageConfig, PixelType};
+///
+/// // 1000×700 pixels, 4 bands of 11-bit samples in u16, in 256×256 blocks.
+/// let config = MemoryImageConfig::new(1000, 700)
+///     .with_bands(4)
+///     .with_block_size(256, 256)
+///     .with_pixel_type(PixelType::UInt16)
+///     .with_actual_bits_per_pixel(11);
+/// assert_eq!((config.num_blocks_vertical(), config.num_blocks_horizontal()), (3, 4));
+/// assert_eq!((config.bits_per_pixel, config.irep.as_str()), (16, "MULTI"));
+/// ```
 #[derive(Clone, Debug)]
 pub struct MemoryImageConfig {
     /// Image width in pixels
@@ -149,9 +162,9 @@ impl MetadataProvider for EmptyMetadataProvider {
 ///
 /// # Example
 ///
-/// ```no_run
+/// ```
 /// use osml_imagery_io::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
-/// use osml_imagery_io::{DlTensor, PixelType};
+/// use osml_imagery_io::{DlTensor, ImageAssetProvider, PixelType};
 ///
 /// let config = MemoryImageConfig::new(512, 512)
 ///     .with_bands(3)
@@ -163,6 +176,39 @@ impl MetadataProvider for EmptyMetadataProvider {
 /// // Set block data
 /// let block = DlTensor::from_vec([3, 256, 256], vec![128u8; 3 * 256 * 256])?;
 /// provider.set_block(0, 0, block)?;
+/// assert!(provider.has_block(0, 0, 0)?);
+/// assert_eq!(provider.get_block(0, 0, 0, Some(&[2]))?.shape(), [1, 256, 256]);
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
+///
+/// [`from_provider`](Self::from_provider) edits an existing image without copying
+/// it: blocks not replaced are read from the source on demand.
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+/// use osml_imagery_io::{create, open, BufferedImageAssetProvider, ByteSink, ByteSource};
+/// use osml_imagery_io::{DlTensor, Format, ImageAssetProvider, Role, SinkOutput};
+///
+/// let original = open(ByteSource::bytes(nitf))?.get_asset("image:0")?.into_image()?;
+/// let edited = BufferedImageAssetProvider::from_provider("image:0", original)?;
+/// edited.set_block(1, 1, DlTensor::from_vec([1, 32, 32], vec![99u8; 32 * 32])?)?;
+///
+/// let mut writer = create(ByteSink::memory(), Format::Nitf)?;
+/// writer.add_asset("image:0", edited.into(), "Edited", "", [Role::DATA])?;
+/// let Some(SinkOutput::Memory(bytes)) = writer.close()?.pop() else { unreachable!() };
+/// let image = open(ByteSource::bytes(bytes))?.get_asset("image:0")?.into_image()?;
+/// assert_eq!(image.get_block(1, 1, 0, None)?.as_slice::<u8>()?[0], 99); // replaced
+/// assert_eq!(image.get_block(0, 1, 0, None)?.as_slice::<u8>()?[0], 1); // from the source
+/// # }
 /// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 pub struct BufferedImageAssetProvider {
@@ -233,9 +279,9 @@ impl BufferedImageAssetProvider {
     ///
     /// # Example
     ///
-    /// ```no_run
+    /// ```
     /// use osml_imagery_io::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
-    /// use osml_imagery_io::BufferedMetadataProvider;
+    /// use osml_imagery_io::{AssetMetadata, BufferedMetadataProvider};
     /// use std::sync::Arc;
     ///
     /// let metadata = BufferedMetadataProvider::new();
@@ -245,6 +291,7 @@ impl BufferedImageAssetProvider {
     /// let config = MemoryImageConfig::new(512, 512);
     /// let provider = BufferedImageAssetProvider::new("image_0", config)
     ///     .with_metadata(Arc::new(metadata));
+    /// assert_eq!(provider.metadata().get_value("imode"), Some(serde_json::json!("P")));
     /// ```
     pub fn with_metadata(mut self, metadata: Arc<dyn MetadataProvider>) -> Self {
         self.metadata = metadata;
