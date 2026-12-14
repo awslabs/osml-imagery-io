@@ -163,6 +163,10 @@ jobs:
             sudo apt-get install -y --no-install-recommends cmake nasm zlib1g-dev liblzma-dev
           fi
           python -m pip install maturin
+      # build-wheel.sh generates the Rust-crate license notice with it.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
       - name: Restore pinned C libraries
         uses: actions/cache@v4
         with:
@@ -170,9 +174,11 @@ jobs:
           key: static-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-static-deps.sh') }}
       - name: Build pinned C libraries
         run: scripts/build-static-deps.sh
+      - name: License check self-test
+        run: scripts/check-wheel-licenses.sh --self-test
       # No Swatinem/rust-cache here: its pre-save cleanup prunes unknown
       # directories under target/, which would delete target/deps.
-      - name: Build the wheel (checks its symbols)
+      - name: Build the wheel (checks its symbols and licenses)
         # `--compatibility linux` skips maturin's manylinux audit: libtiff links
         # the runner's libz and liblzma, which no manylinux policy allows. The
         # wheel is only installed on this same runner image.

@@ -2,7 +2,9 @@
 # Build a distributable Python wheel with statically-linked C libraries.
 #
 # Prerequisites: run `scripts/build-static-deps.sh` first to compile the
-# native libraries into target/deps/.
+# native libraries into target/deps/, and install cargo-about
+# (`cargo install cargo-about --features cli --locked`) for the Rust-crate
+# license notice.
 #
 # Usage:
 #   scripts/build-wheel.sh              # Release wheel for the host platform
@@ -69,6 +71,11 @@ export OSML_LIBTIFF_SYS_STATIC=1
 export OSML_LIBTIFF_SYS_LIB_DIR="$PREFIX/tiff/lib:$PREFIX/lerc/lib:$PREFIX/zstd/lib:$PREFIX/libdeflate/lib"
 export OSML_LIBTIFF_SYS_INCLUDE_DIR="$PREFIX/tiff/include"
 
+# The notices of the Rust crates the module links, generated from the same
+# Cargo.lock the build below uses (THIRD_PARTY_LICENSES/README.md).
+"$SCRIPT_DIR/generate-third-party-licenses.sh"
+echo ""
+
 echo "Building wheel (${PROFILE:-debug})..."
 echo "  OSML_OPENJPEG_SYS_LIB_DIR=$OSML_OPENJPEG_SYS_LIB_DIR"
 echo "  OSML_LIBJPEG_TURBO_SYS_LIB_DIR=$OSML_LIBJPEG_TURBO_SYS_LIB_DIR"
@@ -85,3 +92,7 @@ ls -lh target/wheels/*.whl 2>/dev/null | tail -5
 # statically-linked codec actually made it into the extension module.
 echo ""
 "$SCRIPT_DIR/check-wheel-symbols.sh"
+
+# The wheel carries the license texts of everything it bundles, at the pinned
+# versions.
+"$SCRIPT_DIR/check-wheel-licenses.sh"

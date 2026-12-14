@@ -8,6 +8,13 @@ dynamic = ["version"]
 description = "Geospatial image format codecs (NITF, GeoTIFF) for the OversightML ecosystem"
 readme = "README.md"
 license = "Apache-2.0"
+# Copied into the wheel's .dist-info/licenses/. Setting this replaces maturin's
+# default (LICENSE and NOTICE), so both are listed. THIRD_PARTY_LICENSES/ holds
+# the notices of the C libraries and Rust crates the extension module bundles;
+# its RUST_CRATES.txt is generated at build time
+# (scripts/generate-third-party-licenses.sh), and
+# scripts/check-wheel-licenses.sh verifies the result.
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES/*"]
 requires-python = ">=3.11"
 authors = [
     { name = "Amazon Web Services", email = "aws-osml-admin@amazon.com" },

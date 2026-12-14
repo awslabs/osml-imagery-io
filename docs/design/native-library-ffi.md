@@ -107,6 +107,9 @@ LERC, with JBIG and WebP off; a test asserts this through `TIFFIsCODECConfigured
 left unresolved, the libtiff codec init functions are present, no bundled library
 appears as a dynamic dependency, and the extension module exports only `PyInit_*`, so
 its static copies cannot interpose on other copies loaded into the Python process.
+`scripts/check-wheel-licenses.sh` verifies that the wheel carries the license text of
+every bundled C library at its pinned version (`THIRD_PARTY_LICENSES/`) and the notices
+of every linked Rust crate.
 
 ## Version Guards
 
@@ -199,9 +202,11 @@ IJG libjpeg v9 added another compress-struct field; libjpeg-turbo does not emula
    core calls need matching changes in core's `ffi.rs`. A layout assertion failure means
    a struct changed.
 5. **Refresh the bundled license texts** from the new release tarball: the `-sys`
-   crate's `LICENSE-*` copies and the wheel's third-party license files.
+   crate's `LICENSE-*` copies and the wheel's copies in `THIRD_PARTY_LICENSES/`, whose
+   README records the version.
 6. **Run the full suite**: `cargo test`, `maturin develop`, `pytest`, and the wheel build
-   (`scripts/build-wheel.sh`, then `scripts/check-wheel-symbols.sh`).
+   (`scripts/build-wheel.sh`, which runs `scripts/check-wheel-symbols.sh` and
+   `scripts/check-wheel-licenses.sh`).
 7. **Release the `-sys` crate together with core**; core pins each `-sys` crate at
    exactly the workspace version.
 
