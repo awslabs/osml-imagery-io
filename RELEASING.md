@@ -42,7 +42,16 @@ CI (`ci.yml`) builds a statically linked wheel per OS the same way the release d
 and runs the Python suite against it, but only `release.yml` builds every release
 platform, including the cross-compiled ones. `scripts/build-static-deps.sh` followed
 by `scripts/build-wheel.sh` reproduces the release build locally for the host
-platform, and `scripts/check-wheel-symbols.sh` checks the result.
+platform (it needs `cargo install cargo-about --features cli --locked`), and
+checks the result with `scripts/check-wheel-symbols.sh` and
+`scripts/check-wheel-licenses.sh`.
+
+The wheel carries the copyright notices and license texts of everything its extension
+module bundles: the C libraries' texts in `THIRD_PARTY_LICENSES/` (with a README
+recording each pinned version), and `THIRD_PARTY_LICENSES/RUST_CRATES.txt`, generated
+at build time by `scripts/generate-third-party-licenses.sh` (cargo-about) because
+`Cargo.lock` is not committed. `pyproject.toml`'s `license-files` puts them, with
+`LICENSE` and `NOTICE`, in the wheel's `.dist-info/licenses/` and in the sdist.
 
 ## Publishing the Rust crates
 
@@ -61,11 +70,11 @@ first.
 
 ## What the Release Workflow Does
 
-1. Compiles six C libraries from source as static libraries for each target platform, in
+1. Compiles six C libraries from source (eight for the cross-compiled aarch64 Linux wheel, which also builds zlib and liblzma) as static libraries for each target platform, in
    dependency order: OpenJPEG, libjpeg-turbo, libdeflate, zstd, LERC, then libtiff.
    libtiff is built last because it links the four preceding it for JPEG, Deflate, Zstd,
    and LERC tile compression.
-2. Builds abi3 wheels (Python 3.11+ stable ABI) for four platforms using `maturin`, with the C libraries linked statically through the `-sys` crates' `OSML_*_SYS_STATIC` switches, and checks each with `scripts/check-wheel-symbols.sh`.
+2. Builds abi3 wheels (Python 3.11+ stable ABI) for four platforms using `maturin`, with the C libraries linked statically through the `-sys` crates' `OSML_*_SYS_STATIC` switches, and checks each with `scripts/check-wheel-symbols.sh` and `scripts/check-wheel-licenses.sh`.
 3. Builds an sdist (source distribution) as a fallback for platforms without pre-compiled wheels.
 4. Installs each wheel on the oldest and newest supported Python (3.11 and 3.15) on every platform and runs `scripts/smoke-test-wheel.py` (import and decode).
 5. Publishes all wheels and the sdist to PyPI via OIDC trusted publishing.
@@ -142,9 +151,12 @@ To bump a C library version:
    change in what they call.
 4. Refresh the bundled license texts from the new release tarball: the `-sys`
    crate's `LICENSE-*` copies (and `README.ijg` for libjpeg-turbo), and the
-   wheel's third-party license files.
+   wheel's copies in `THIRD_PARTY_LICENSES/`, whose README table records the
+   version. `scripts/check-wheel-licenses.sh` fails a wheel whose recorded
+   version disagrees with the pins, so this step cannot be skipped silently.
 5. Run the full test suite (`cargo test`, `maturin develop`, `pytest`), then
-   `scripts/build-wheel.sh` and `scripts/check-wheel-symbols.sh`.
+   `scripts/build-wheel.sh`, which runs `scripts/check-wheel-symbols.sh` and
+   `scripts/check-wheel-licenses.sh`.
 6. Exercise the release build with `gh workflow run release.yml` (no publish).
 7. Commit the version bump together with the regenerated declarations and any
    wrapper changes.

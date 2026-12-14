@@ -55,3 +55,6 @@ htmlcov/
 
 # Documentation build output
 docs/_build/
+
+# Generated at wheel-build time by scripts/generate-third-party-licenses.sh
+/THIRD_PARTY_LICENSES/RUST_CRATES.txt
