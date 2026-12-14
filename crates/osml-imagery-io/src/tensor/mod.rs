@@ -27,9 +27,13 @@
 //!
 //! The layout guarantee makes conversion a one-liner, e.g. for `ndarray`:
 //!
-//! ```ignore
+//! ```
+//! # use osml_imagery_io::DlTensor;
+//! # let t = DlTensor::from_vec([2, 3, 4], (0..24u16).collect())?;
 //! let s = t.shape();
 //! let view = ndarray::ArrayView3::from_shape((s[0], s[1], s[2]), t.as_slice::<u16>()?)?;
+//! assert_eq!(view[[1, 2, 3]], 23);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 mod block;
@@ -94,6 +98,43 @@ impl_element! {
 }
 
 /// A library-owned handle to one DLPack managed tensor. See the [module docs](self).
+///
+/// Blocks and windows come back as `DlTensor`s; build one to write pixels with
+/// [`from_vec`](Self::from_vec) (no copy), [`from_bytes`](Self::from_bytes), or
+/// [`zeros`](Self::zeros).
+///
+/// ```
+/// use osml_imagery_io::{DlTensor, PixelType};
+///
+/// // Two bands of 2×3 pixels, band-major: [bands, rows, cols].
+/// let mut t = DlTensor::from_vec([2, 2, 3], vec![0u16, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15])?;
+/// assert_eq!(t.shape(), [2, 2, 3]);
+/// assert_eq!(t.pixel_type(), Some(PixelType::UInt16));
+///
+/// // Pixel (band 1, row 1, col 2) of a compact tensor.
+/// let [_, rows, cols] = t.shape();
+/// t.as_mut_slice::<u16>()?[(rows + 1) * cols + 2] += 100;
+/// assert_eq!(t.as_slice::<u16>()?[(rows + 1) * cols + 2], 115);
+///
+/// // The element type is checked against the dtype.
+/// assert!(t.as_slice::<u8>().is_err());
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
+///
+/// [`into_raw`](Self::into_raw) and [`from_raw`](Self::from_raw) hand the tensor
+/// across the DLPack C ABI without copying:
+///
+/// ```
+/// # use osml_imagery_io::DlTensor;
+/// let t = DlTensor::from_vec([1, 2, 2], vec![1.0f32, 2.0, 3.0, 4.0])?;
+/// let raw = t.into_raw(); // a C consumer now owns it, and must call its deleter
+///
+/// // SAFETY: `raw` came from `into_raw` and nothing else uses it.
+/// let back = unsafe { DlTensor::from_raw(raw) }?;
+/// assert_eq!(back.as_slice::<f32>()?, [1.0, 2.0, 3.0, 4.0]);
+/// assert!(!back.is_copied()); // compact and aligned, so not copied on import
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub struct DlTensor {
     managed: NonNull<DLManagedTensorVersioned>,
     shape: [usize; RANK],

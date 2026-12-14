@@ -17,6 +17,19 @@ const OVERVIEW_PREFIX: &str = "overview:";
 ///
 /// Compares to and dereferences as `&str`. Constants allocate nothing; an
 /// arbitrary role holds one `String`.
+///
+/// ```
+/// use osml_imagery_io::Role;
+///
+/// assert_eq!(Role::DATA, "data");
+/// assert_eq!(Role::overview(2).as_str(), "overview:2");
+/// assert_eq!(Role::overview(2).level(), Some(2));
+/// assert_eq!(Role::new("elevation").level(), None);
+///
+/// // APIs that take roles accept strings too.
+/// let roles: Vec<Role> = ["data", "thumbnail"].into_iter().map(Role::from).collect();
+/// assert_eq!(roles[1], Role::THUMBNAIL);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Role(Cow<'static, str>);
 

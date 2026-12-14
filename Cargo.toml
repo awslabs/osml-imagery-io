@@ -44,6 +44,8 @@ criterion = { version = "0.5", features = ["html_reports"] }
 arrow-array = { version = "60", default-features = false }
 arrow-buffer = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false, features = ["canonical_extension_types"] }
+# Dev-only: the DlTensor-to-ndarray conversion doctest (already locked through numpy).
+ndarray = "0.17"
 
 [workspace.lints.clippy]
 cognitive_complexity = "warn"

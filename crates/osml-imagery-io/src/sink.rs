@@ -27,7 +27,7 @@
 //! for that is a positioned write that leaves the append position alone,
 //! mirroring [`RangeReader`](crate::RangeReader):
 //!
-//! ```ignore
+//! ```text
 //! pub trait RangeWriter: StreamWriter {
 //!     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
 //! }
@@ -59,6 +59,65 @@ use bytes::Bytes;
 /// An async transport bridges inside the implementation (for example, an
 /// object_store `BufWriter`'s `shutdown()` and `abort()` map onto `finish` and
 /// `abort`); the trait is synchronous, like [`RangeReader`](crate::RangeReader).
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// use std::io::{self, Write};
+/// use std::sync::{Arc, Mutex};
+/// use osml_imagery_io::{create, BufferedImageAssetProvider, ByteSink, DlTensor, Format};
+/// use osml_imagery_io::{MemoryImageConfig, Role, SinkOutput, StreamWriter};
+///
+/// /// Stages bytes, then publishes them to `store` only on `finish`, as an
+/// /// object-store multipart upload completes or aborts.
+/// struct Upload {
+///     staged: Vec<u8>,
+///     store: Arc<Mutex<Option<Vec<u8>>>>,
+/// }
+///
+/// impl Write for Upload {
+///     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+///         self.staged.extend_from_slice(buf);
+///         Ok(buf.len())
+///     }
+///     fn flush(&mut self) -> io::Result<()> {
+///         Ok(())
+///     }
+/// }
+///
+/// impl StreamWriter for Upload {
+///     fn finish(self: Box<Self>) -> io::Result<()> {
+///         *self.store.lock().unwrap() = Some(self.staged);
+///         Ok(())
+///     }
+///     // `abort` keeps its default: the staged bytes are dropped.
+/// }
+///
+/// let image = || -> osml_imagery_io::Result<BufferedImageAssetProvider> {
+///     let image = BufferedImageAssetProvider::new("image:0", MemoryImageConfig::new(16, 16));
+///     image.set_block(0, 0, DlTensor::zeros([1, 16, 16], osml_imagery_io::PixelType::UInt8))?;
+///     Ok(image)
+/// };
+///
+/// // Closed: committed.
+/// let store = Arc::new(Mutex::new(None));
+/// let upload = Upload { staged: Vec::new(), store: store.clone() };
+/// let mut writer = create(ByteSink::writer(upload).named("s3://bucket/a.ntf"), Format::Nitf)?;
+/// writer.add_asset("image:0", image()?.into(), "", "", [Role::DATA])?;
+/// assert_eq!(writer.close()?, [SinkOutput::Writer]);
+/// assert!(store.lock().unwrap().as_ref().is_some_and(|b| b.starts_with(b"NITF")));
+///
+/// // Dropped without `close`: aborted, nothing published.
+/// let store = Arc::new(Mutex::new(None));
+/// let upload = Upload { staged: Vec::new(), store: store.clone() };
+/// let mut writer = create(ByteSink::writer(upload), Format::Nitf)?;
+/// writer.add_asset("image:0", image()?.into(), "", "", [Role::DATA])?;
+/// drop(writer);
+/// assert!(store.lock().unwrap().is_none());
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub trait StreamWriter: Write + Send {
     /// Commit. Called exactly once, after the last write, when the dataset
     /// closed successfully. An error here is reported from the dataset's
@@ -80,13 +139,20 @@ pub trait StreamWriter: Write + Send {
 /// [`ByteSink::writer`], or convert from a path (`&str`, `String`, `&Path`,
 /// `PathBuf`).
 ///
-/// ```no_run
+/// ```
 /// use osml_imagery_io::ByteSink;
 ///
+/// // Nothing is created until a dataset is created on the sink.
 /// let to_file = ByteSink::from("out.ntf");
-/// let to_memory = ByteSink::memory();
-/// # let _ = (to_file, to_memory);
+/// assert_eq!(to_file.name().as_deref(), Some("out.ntf"));
+///
+/// // A nameless sink can be named, for role inference in a multi-file dataset.
+/// let to_memory = ByteSink::memory().named("out.ntf.r1");
+/// assert_eq!(to_memory.name().as_deref(), Some("out.ntf.r1"));
 /// ```
+///
+/// [`create`](crate::create) has a complete write to memory, and
+/// [`StreamWriter`] one through a caller-supplied transport.
 #[non_exhaustive]
 pub struct ByteSink {
     /// `None` once the sink is opened.

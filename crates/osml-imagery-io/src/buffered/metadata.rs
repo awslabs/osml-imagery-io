@@ -36,6 +36,25 @@ use crate::traits::MetadataProvider;
 ///
 /// BufferedMetadataProvider is thread-safe (Send + Sync) and uses RwLock for
 /// concurrent read access with exclusive write access.
+///
+/// # Example
+///
+/// ```
+/// use osml_imagery_io::{BufferedMetadataProvider, MetadataProvider};
+/// use serde_json::json;
+///
+/// let meta = BufferedMetadataProvider::new();
+/// meta.set("IMODE", json!("P"));
+/// meta.set_all("ACCPOB", vec![json!("first"), json!("second")]);
+/// assert_eq!(meta.get_all("ACCPOB").len(), 2);
+///
+/// // A copy that can be edited without touching the original.
+/// let copy = BufferedMetadataProvider::from_provider(&meta);
+/// copy.set("ACCPOB", json!("only")); // `set` replaces every instance
+/// assert_eq!(copy.get_all("ACCPOB"), [json!("only")]);
+/// assert_eq!(meta.get_all("ACCPOB").len(), 2);
+/// assert_eq!(copy.remove("IMODE"), Some(json!("P")));
+/// ```
 pub struct BufferedMetadataProvider {
     data: RwLock<HashMap<String, Vec<Value>>>,
 }

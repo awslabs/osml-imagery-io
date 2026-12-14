@@ -52,16 +52,6 @@ pub use mask::ImageDataMask;
 ///
 /// # Returns
 /// `true` if the IC value indicates a masked image, `false` otherwise
-///
-/// # Examples
-/// ```ignore
-/// use osml_imagery_io::jbp::image::is_masked_ic;
-///
-/// assert!(is_masked_ic("NM"));  // Uncompressed with mask
-/// assert!(is_masked_ic("M8"));  // JPEG 2000 with mask
-/// assert!(!is_masked_ic("NC")); // Uncompressed without mask
-/// assert!(!is_masked_ic("C8")); // JPEG 2000 without mask
-/// ```
 pub fn is_masked_ic(ic: &str) -> bool {
     matches!(
         ic,
@@ -80,16 +70,6 @@ pub fn is_masked_ic(ic: &str) -> bool {
 ///
 /// # Returns
 /// The non-masked equivalent IC value
-///
-/// # Examples
-/// ```ignore
-/// use osml_imagery_io::jbp::image::unmask_ic;
-///
-/// assert_eq!(unmask_ic("NM"), "NC");  // Uncompressed
-/// assert_eq!(unmask_ic("M8"), "C8");  // JPEG 2000
-/// assert_eq!(unmask_ic("MD"), "CD");  // HTJ2K
-/// assert_eq!(unmask_ic("NC"), "NC");  // Already non-masked
-/// ```
 pub fn unmask_ic(ic: &str) -> &str {
     match ic {
         "NM" => "NC",

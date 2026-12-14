@@ -96,15 +96,6 @@ impl<'a> Value<'a> {
     /// For bytes, attempts to interpret as UTF-8 and trim padding.
     /// For unsigned integers, returns the decimal string representation.
     /// For arrays and structs, returns a ConversionError.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use _io::parser::Value;
-    ///
-    /// let value = Value::from_borrowed("HELLO   ");
-    /// assert_eq!(value.as_str().unwrap(), "HELLO");
-    /// ```
     pub fn as_str(&self) -> Result<&str, ConversionError> {
         match self {
             Value::String(cow) => {
@@ -190,18 +181,6 @@ impl<'a> Value<'a> {
     /// For BCS-N strings, parses the numeric content (ignoring leading/trailing spaces).
     /// For unsigned integers, converts directly if within i64 range.
     /// For bytes, attempts to interpret as UTF-8 numeric string.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use _io::parser::Value;
-    ///
-    /// let value = Value::from_borrowed("  123  ");
-    /// assert_eq!(value.as_i64().unwrap(), 123);
-    ///
-    /// let negative = Value::from_borrowed("-456");
-    /// assert_eq!(negative.as_i64().unwrap(), -456);
-    /// ```
     #[cfg(test)]
     pub fn as_i64(&self) -> Result<i64, ConversionError> {
         match self {
@@ -265,15 +244,6 @@ impl<'a> Value<'a> {
     /// For BCS-N strings, parses the numeric content (ignoring leading/trailing spaces).
     /// For unsigned integers, returns the value directly.
     /// For bytes, attempts to interpret as UTF-8 numeric string.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use _io::parser::Value;
-    ///
-    /// let value = Value::from_borrowed("00123");
-    /// assert_eq!(value.as_u64().unwrap(), 123);
-    /// ```
     pub fn as_u64(&self) -> Result<u64, ConversionError> {
         match self {
             Value::String(cow) => {
@@ -336,18 +306,6 @@ impl<'a> Value<'a> {
     /// For numeric strings, parses the floating-point content.
     /// For unsigned integers, converts to f64.
     /// For bytes, attempts to interpret as UTF-8 numeric string.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use _io::parser::Value;
-    ///
-    /// let value = Value::from_borrowed("2.71828");
-    /// assert!((value.as_f64().unwrap() - 2.71828).abs() < 1e-10);
-    ///
-    /// let int_value = Value::from_borrowed("42");
-    /// assert_eq!(int_value.as_f64().unwrap(), 42.0);
-    /// ```
     #[cfg(test)]
     pub fn as_f64(&self) -> Result<f64, ConversionError> {
         match self {
@@ -403,15 +361,6 @@ impl<'a> Value<'a> {
     /// For unsigned integers, returns the bytes in big-endian order.
     /// For structs, returns the underlying data bytes.
     /// For arrays, returns an error.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use _io::parser::Value;
-    ///
-    /// let value = Value::from_bytes(b"HELLO");
-    /// assert_eq!(value.as_bytes(), b"HELLO");
-    /// ```
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Value::String(cow) => cow.as_bytes(),

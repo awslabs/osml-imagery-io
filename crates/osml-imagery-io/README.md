@@ -81,6 +81,22 @@ Raw-tile access (`codec::TileIndex`, `codec::decode_tile`) lets a caller fetch
 compressed tiles itself and decode them independently. A `CodecConfig` token is
 trusted input: decoding allocates the block size it declares.
 
+## Examples
+
+The crate's `examples/` directory has four programs. Each takes an optional
+file path and, without one, works on an image it builds in memory:
+
+| Example | Shows |
+|---|---|
+| `read_blocks` | open a dataset, walk every image's block grid |
+| `ranged_source` | a logging `RangeReader` transport, and the requests one window costs |
+| `write_cog` | re-tile an image and write it as a tiled TIFF with overviews |
+| `raw_tiles` | `tile_index`, a `CodecConfig` token, and `decode_tile` checked against `get_block` |
+
+```text
+cargo run -p osml-imagery-io --example read_blocks [PATH]
+```
+
 ## Pixels: `DlTensor`
 
 Every block and window comes back as a `DlTensor`, which owns one DLPack managed
@@ -93,9 +109,12 @@ across the DLPack C ABI without copying.
 That layout makes conversion to other array types a one-liner, for example to
 an `ndarray` view (`ndarray` is not a dependency of this crate):
 
-```rust,ignore
+```rust
+# let block = osml_imagery_io::DlTensor::from_vec([3, 2, 2], (0..12u16).collect())?;
 let s = block.shape();
 let view = ndarray::ArrayView3::from_shape((s[0], s[1], s[2]), block.as_slice::<u16>()?)?;
+# assert_eq!(view[[2, 1, 1]], 11);
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 The library has no Arrow types in its API. The documented mapping to

@@ -52,6 +52,18 @@ pub(crate) fn tiff_byte_order(head: &[u8]) -> Option<&'static str> {
 /// accepts (case-insensitive): `nitf`, `nitf21`, `nitf2.1`, `jbp`, `nsif`,
 /// `nsif10`, `nsif1.0`, `tiff`, `tif`, `gtif`, `gtiff`, `geotiff`, `jpeg2000`,
 /// `j2k`, `jp2`, `jpeg`, `jpg`, `png`, `dted`, `dt0`–`dt5`, `avg`, `min`, `max`.
+///
+/// ```
+/// use osml_imagery_io::Format;
+///
+/// assert_eq!(Format::sniff(b"NITF02.10..."), Some(Format::Nitf));
+/// assert_eq!(Format::sniff(b"II*\0"), Some(Format::Tiff));
+/// assert_eq!(Format::from_path("scene.ntf.r2"), Some(Format::Nitf)); // R-set suffix
+/// assert_eq!(Format::from_extension(".TIF"), Some(Format::Tiff));
+/// assert_eq!("GeoTIFF".parse::<Format>()?, Format::Tiff);
+/// assert_eq!(Format::Jpeg2000.name(), "jpeg2000");
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {

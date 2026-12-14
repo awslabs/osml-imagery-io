@@ -20,6 +20,32 @@ use crate::traits::{AssetProvider, DatasetWriterImpl, MetadataProvider};
 /// - Dropping the writer without `close` aborts every sink.
 ///
 /// Each sink therefore receives exactly one commit or abort.
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// use std::sync::Arc;
+/// use osml_imagery_io::{create, BufferedImageAssetProvider, BufferedMetadataProvider};
+/// use osml_imagery_io::{ByteSink, DlTensor, Format, MemoryImageConfig, Role, SinkOutput};
+///
+/// let config = MemoryImageConfig::new(100, 80).with_bands(3).with_block_size(100, 80);
+/// let image = BufferedImageAssetProvider::new("image:0", config);
+/// image.set_block(0, 0, DlTensor::from_vec([3, 80, 100], vec![255u8; 3 * 80 * 100])?)?;
+///
+/// let header = BufferedMetadataProvider::new();
+/// header.set("FTITLE", serde_json::json!("An example"));
+///
+/// let mut writer = create(ByteSink::memory(), Format::Nitf)?;
+/// writer.set_metadata(Arc::new(header))?;
+/// writer.add_asset("image:0", image.into(), "White", "A white image", ["data"])?;
+/// let outputs = writer.close()?; // encodes, then commits the sink
+/// let [SinkOutput::Memory(bytes)] = &outputs[..] else { unreachable!() };
+///
+/// let reader = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(bytes.clone()))?;
+/// let title = reader.metadata().get_value("FTITLE").unwrap();
+/// assert_eq!(title.as_str().unwrap().trim_end(), "An example"); // fixed-width, space-padded
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub struct DatasetWriter {
     inner: Box<dyn DatasetWriterImpl>,
     sinks: Vec<SinkCommit>,

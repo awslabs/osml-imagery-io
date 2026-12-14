@@ -6,6 +6,17 @@
 /// are in pixels. A window may extend past the image; a windowed read fills
 /// the outside with the fill value. A zero `width` or `height` is rejected by
 /// the read, not by construction.
+///
+/// ```
+/// use osml_imagery_io::Window;
+///
+/// let w = Window::new(100, 50, 512, 256); // x (column), y (row), width, height
+/// assert_eq!(w, Window::from((100, 50, 512, 256)));
+/// assert!(!w.is_empty());
+/// assert!(Window::new(0, 0, 0, 10).is_empty());
+/// ```
+///
+/// [`read_window`](crate::ImageAssetProvider::read_window) has a full example.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Window {
     /// Column of the top-left pixel.

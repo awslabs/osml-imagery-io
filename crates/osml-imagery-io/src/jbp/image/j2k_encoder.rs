@@ -2,21 +2,6 @@
 //!
 //! This module provides the `Jpeg2000BlockEncoder` which implements the
 //! `BlockEncoder` trait for JPEG 2000 compressed imagery (IC=C8, CD).
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::j2k::encoder::Jpeg2000BlockEncoder;
-//! use osml_imagery_io::jbp::j2k::comrat::J2KEncodingHints;
-//! use osml_imagery_io::jbp::image::encoder::BlockEncoder;
-//!
-//! let hints = J2KEncodingHints::lossless();
-//! let mut encoder = Jpeg2000BlockEncoder::new(
-//!     512, 512, 3, 8, false, 256, 256, &hints
-//! )?;
-//! encoder.encode_block(0, 0, &block_data, [256, 256, 3])?;
-//! let codestream = Box::new(encoder).finalize()?;
-//! ```
 
 use std::collections::HashSet;
 use std::sync::Arc;

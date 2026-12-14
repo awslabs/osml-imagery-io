@@ -81,9 +81,12 @@ pub trait AssetMetadata: Send + Sync {
 ///
 /// # Examples
 ///
-/// ```no_run
-/// # use osml_imagery_io::AssetProvider;
-/// # fn f(provider: AssetProvider) {
+/// ```
+/// use osml_imagery_io::{AssetProvider, AssetType, BufferedTextAssetProvider};
+///
+/// let provider: AssetProvider =
+///     BufferedTextAssetProvider::new("text:0", "Hello".to_string(), "UTF-8").into();
+/// assert_eq!(provider.asset_type(), AssetType::Text);
 /// match &provider {
 ///     AssetProvider::Image(img) => { /* use img as &Arc<dyn ImageAssetProvider> */ }
 ///     AssetProvider::Text(txt) => { /* use txt as &Arc<dyn TextAssetProvider> */ }
@@ -91,7 +94,10 @@ pub trait AssetMetadata: Send + Sync {
 ///     AssetProvider::Graphics(gfx) => { /* use gfx as &Arc<dyn GraphicsAssetProvider> */ }
 ///     _ => { /* `AssetProvider` is non-exhaustive: later versions may add variants */ }
 /// }
-/// # }
+/// // Or convert to the type you expect; a mismatch is an `InvalidInput` error.
+/// assert_eq!(provider.clone().into_text()?.key(), "text:0");
+/// assert!(provider.into_image().is_err());
+/// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 ///
 /// `#[non_exhaustive]`: a future asset kind is not a breaking change, so a

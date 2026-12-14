@@ -25,6 +25,31 @@ use crate::window::Window;
 ///
 /// Implementations must be thread-safe (`Send + Sync`) to allow concurrent access
 /// from multiple threads.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+/// use osml_imagery_io::{open, ByteSource, ImageAssetProvider};
+///
+/// let reader = open(ByteSource::bytes(nitf))?;
+/// let image = reader.get_asset("image:0")?.into_image()?;
+/// assert_eq!(image.image_shape(), (1, 64, 64)); // (bands, rows, columns)
+/// assert_eq!(image.block_shape(), (1, 32, 32));
+/// assert_eq!(image.block_grid_size(), (2, 2));
+/// assert_eq!(image.num_resolution_levels(), 1);
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub trait ImageAssetProvider: AssetMetadata {
     /// Check if a block exists at the given coordinates.
     ///
@@ -68,6 +93,33 @@ pub trait ImageAssetProvider: AssetMetadata {
     /// [`ErrorKind::OutOfRange`](crate::ErrorKind::OutOfRange) if the block coordinates or
     /// the resolution level are out of range.
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an empty or out-of-range band selection.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "nitf")] {
+    /// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+    /// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+    /// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+    /// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+    /// #     image.set_block(r, c, block)?;
+    /// # }
+    /// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+    /// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+    /// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+    /// # let image = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(nitf))?
+    /// #     .get_asset("image:0")?.into_image()?;
+    /// // In the sample image, each 32×32 block holds its grid position, row-major.
+    /// let block = image.get_block(1, 0, 0, None)?;
+    /// assert_eq!(block.shape(), [1, 32, 32]);
+    /// assert!(block.as_slice::<u8>()?.iter().all(|&v| v == 2));
+    ///
+    /// // Out of the 2×2 grid:
+    /// let err = image.get_block(2, 0, 0, None).unwrap_err();
+    /// assert_eq!(err.kind(), osml_imagery_io::ErrorKind::OutOfRange);
+    /// # }
+    /// # Ok::<(), osml_imagery_io::Error>(())
+    /// ```
     fn get_block(
         &self,
         block_row: u32,
@@ -111,6 +163,36 @@ pub trait ImageAssetProvider: AssetMetadata {
     /// [`ErrorKind::OutOfRange`](crate::ErrorKind::OutOfRange) if `resolution_level` is not below
     /// [`num_resolution_levels`](Self::num_resolution_levels).
     /// Propagates any error from `has_block` or `get_block`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "nitf")] {
+    /// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+    /// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+    /// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+    /// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+    /// #     image.set_block(r, c, block)?;
+    /// # }
+    /// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+    /// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+    /// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+    /// # let image = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(nitf))?
+    /// #     .get_asset("image:0")?.into_image()?;
+    /// use osml_imagery_io::Window;
+    ///
+    /// // 8×8 pixels straddling all four 32×32 blocks of the 64×64 sample image.
+    /// let chip = image.read_window(Window::new(28, 28, 8, 8), 0, None, None)?;
+    /// assert_eq!(chip.shape(), [1, 8, 8]);
+    /// let px = chip.as_slice::<u8>()?;
+    /// assert_eq!((px[0], px[7], px[56], px[63]), (0, 1, 2, 3));
+    ///
+    /// // Past the edge, pixels take the fill value.
+    /// let edge = image.read_window(Window::new(60, 60, 8, 8), 0, None, Some(255.0))?;
+    /// assert_eq!(edge.as_slice::<u8>()?[63], 255);
+    /// # }
+    /// # Ok::<(), osml_imagery_io::Error>(())
+    /// ```
     fn read_window(
         &self,
         window: Window,
@@ -205,6 +287,35 @@ pub trait ImageAssetProvider: AssetMetadata {
     /// Returns `None` for providers without a backing file (e.g.
     /// `BufferedImageAssetProvider`) or whose layout has no fixed per-chunk byte
     /// ranges (e.g. masked NITF blocks).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "nitf")] {
+    /// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+    /// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+    /// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+    /// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+    /// #     image.set_block(r, c, block)?;
+    /// # }
+    /// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+    /// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+    /// # let Some(osml_imagery_io::SinkOutput::Memory(file)) = w.close()?.pop() else { unreachable!() };
+    /// # let image = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(file.clone()))?
+    /// #     .get_asset("image:0")?.into_image()?;
+    /// use osml_imagery_io::codec::{ChunkKey, ChunkLocation};
+    ///
+    /// let index = image.tile_index().expect("an uncompressed NITF has fixed block ranges");
+    /// assert_eq!(index.len(), 4);
+    /// let Some(ChunkLocation::Contiguous(range)) = index.get(ChunkKey::new(0, 1)) else {
+    ///     unreachable!()
+    /// };
+    /// // The block's bytes, straight from the file: 32×32 one-byte pixels.
+    /// let raw = &file[range.start as usize..range.end as usize];
+    /// assert!(raw.len() == 1024 && raw.iter().all(|&v| v == 1));
+    /// # }
+    /// # Ok::<(), osml_imagery_io::Error>(())
+    /// ```
     fn tile_index(&self) -> Option<TileIndex> {
         None
     }
@@ -214,6 +325,33 @@ pub trait ImageAssetProvider: AssetMetadata {
     /// Returns `None` if the provider's chunks cannot be decoded independently (no
     /// [`Self::tile_index`], or a compression [`codec::decode_tile`](crate::codec::decode_tile)
     /// does not handle).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "nitf")] {
+    /// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+    /// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+    /// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+    /// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+    /// #     image.set_block(r, c, block)?;
+    /// # }
+    /// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+    /// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+    /// # let Some(osml_imagery_io::SinkOutput::Memory(file)) = w.close()?.pop() else { unreachable!() };
+    /// # let image = osml_imagery_io::open(osml_imagery_io::ByteSource::bytes(file.clone()))?
+    /// #     .get_asset("image:0")?.into_image()?;
+    /// use osml_imagery_io::codec::{self, ChunkKey, CodecKind};
+    ///
+    /// let config = image.codec_config().expect("decodable chunks");
+    /// assert_eq!(config.kind(), CodecKind::Uncompressed);
+    ///
+    /// let range = image.tile_index().unwrap().get(ChunkKey::new(1, 1)).unwrap().ranges()[0].clone();
+    /// let pixels = codec::decode_tile(&config, &file[range.start as usize..range.end as usize])?;
+    /// assert_eq!(pixels.as_bytes()?, image.get_block(1, 1, 0, None)?.as_bytes()?);
+    /// # }
+    /// # Ok::<(), osml_imagery_io::Error>(())
+    /// ```
     fn codec_config(&self) -> Option<CodecConfig> {
         None
     }

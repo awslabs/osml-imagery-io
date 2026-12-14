@@ -7,17 +7,6 @@
 //! # Key Components
 //!
 //! - [`GraphicSubheaderFacade`] - Typed access to graphic subheader fields
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::graphics::GraphicSubheaderFacade;
-//!
-//! let facade = GraphicSubheaderFacade::from_bytes(subheader_bytes, &registry, format)?;
-//! let sdlvl = facade.sdlvl()?;  // Display level (001-999)
-//! let salvl = facade.salvl()?;  // Attachment level (000-998)
-//! let (row, col) = facade.sloc()?;  // Location offset
-//! ```
 
 mod facade;
 

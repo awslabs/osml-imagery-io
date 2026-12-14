@@ -16,14 +16,6 @@ use crate::traits::{AssetProvider, DatasetWriterImpl, MetadataProvider};
 ///
 /// Uses plain string parsing with `rsplit_once(":overview:")` — no regex needed.
 /// Returns `None` if the key doesn't match the overview pattern.
-///
-/// # Examples
-///
-/// ```ignore
-/// assert_eq!(parse_overview_key("image:0:overview:1"), Some(("image:0", 1)));
-/// assert_eq!(parse_overview_key("image:0"), None);
-/// assert_eq!(parse_overview_key("text:0:overview:1"), None);
-/// ```
 fn parse_overview_key(key: &str) -> Option<(&str, u32)> {
     let (parent, suffix) = key.rsplit_once(":overview:")?;
     if parent.starts_with("image:") {
@@ -344,6 +336,18 @@ mod tests {
     // =========================================================================
     // Unit tests (Task 2.2)
     // =========================================================================
+
+    /// Image overview keys split into parent key and level; base keys and
+    /// non-image overview keys do not parse.
+    #[test]
+    fn test_parse_overview_key() {
+        assert_eq!(
+            parse_overview_key("image:0:overview:1"),
+            Some(("image:0", 1))
+        );
+        assert_eq!(parse_overview_key("image:0"), None);
+        assert_eq!(parse_overview_key("text:0:overview:1"), None);
+    }
 
     /// Validates: Requirements 1.2
     /// Non-overview asset is forwarded to the base writer with key unchanged.

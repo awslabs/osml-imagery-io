@@ -170,7 +170,16 @@ pub enum CodecError {
 /// The category of an [`Error`].
 ///
 /// Callers branch on [`Error::kind`]; messages and the internal representation
-/// may change without a breaking release. New kinds may be added.
+/// may change without a breaking release. New kinds may be added, so a `match`
+/// needs a wildcard arm; [`Error`] has an example.
+///
+/// ```
+/// use osml_imagery_io::{DlTensor, ErrorKind};
+///
+/// let err = DlTensor::from_vec([1, 2, 2], vec![0u8; 3]).unwrap_err(); // 3 of 4 elements
+/// assert_eq!(err.kind(), ErrorKind::InvalidInput);
+/// assert_eq!(err.kind().to_string(), "invalid input");
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -245,6 +254,38 @@ impl CodecError {
 /// private and callers branch on [`kind`](Error::kind). [`source`](std::error::Error::source)
 /// chains to the underlying cause — the `std::io::Error` for [`ErrorKind::Io`],
 /// the transport's own error for [`ErrorKind::Transport`].
+///
+/// ```
+/// use osml_imagery_io::{open, ByteSource, ErrorKind};
+///
+/// let err = open(ByteSource::bytes(b"not an image".to_vec())).unwrap_err();
+/// match err.kind() {
+///     ErrorKind::InvalidData => println!("not a readable image: {err}"),
+///     ErrorKind::Io | ErrorKind::Transport => println!("could not read it: {err}"),
+///     other => println!("{other}: {err}"),
+/// }
+/// assert_eq!(err.kind(), ErrorKind::InvalidData);
+/// ```
+///
+/// A transport's own error survives the trip through the library:
+///
+/// ```
+/// use std::error::Error as _;
+/// use osml_imagery_io::{Error, ErrorKind};
+///
+/// #[derive(Debug)]
+/// struct Throttled;
+/// impl std::fmt::Display for Throttled {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str("throttled")
+///     }
+/// }
+/// impl std::error::Error for Throttled {}
+///
+/// let err = Error::transport(Throttled);
+/// assert_eq!(err.kind(), ErrorKind::Transport);
+/// assert!(err.source().unwrap().downcast_ref::<Throttled>().is_some());
+/// ```
 pub struct Error {
     inner: CodecError,
 }

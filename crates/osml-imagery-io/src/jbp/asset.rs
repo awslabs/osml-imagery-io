@@ -54,17 +54,6 @@ use crate::types::PixelType;
 ///
 /// # Returns
 /// A string key in the format `{type}:{index}`
-///
-/// # Examples
-///
-/// ```ignore
-/// use _io::jbp::asset::generate_asset_key;
-/// use _io::jbp::types::SegmentType;
-///
-/// assert_eq!(generate_asset_key(SegmentType::Image, 0), "image:0");
-/// assert_eq!(generate_asset_key(SegmentType::Text, 2), "text:2");
-/// assert_eq!(generate_asset_key(SegmentType::DataExtension, 0), "des:0");
-/// ```
 pub fn generate_asset_key(segment_type: SegmentType, index: usize) -> String {
     format!("{}:{}", segment_type.key_prefix(), index)
 }
@@ -80,19 +69,6 @@ pub fn generate_asset_key(segment_type: SegmentType, index: usize) -> String {
 ///
 /// # Returns
 /// `Some((SegmentType, usize))` if the key is valid, `None` otherwise
-///
-/// # Examples
-///
-/// ```ignore
-/// use _io::jbp::asset::parse_asset_key;
-/// use _io::jbp::types::SegmentType;
-///
-/// assert_eq!(parse_asset_key("image:0"), Some((SegmentType::Image, 0)));
-/// assert_eq!(parse_asset_key("text:5"), Some((SegmentType::Text, 5)));
-/// assert_eq!(parse_asset_key("des:0"), Some((SegmentType::DataExtension, 0)));
-/// assert_eq!(parse_asset_key("invalid_key"), None);
-/// assert_eq!(parse_asset_key("image:abc"), None);
-/// ```
 pub fn parse_asset_key(key: &str) -> Option<(SegmentType, usize)> {
     let (prefix, rest) = key.split_once(':')?;
     let index = rest.parse().ok()?;
@@ -105,21 +81,6 @@ pub fn parse_asset_key(key: &str) -> Option<(SegmentType, usize)> {
 /// Provides access to image segment data and metadata through the [`AssetMetadata`]
 /// trait. Image segments contain raster imagery data with associated subheader
 /// metadata describing dimensions, compression, and other image properties.
-///
-/// # Example
-///
-/// ```ignore
-/// let asset = reader.get_asset("image:0")?;
-/// assert_eq!(asset.asset_type(), AssetType::Image);
-/// assert_eq!(asset.media_type(), "application/vnd.nitf.image");
-///
-/// // Access raw image data
-/// let data = asset.raw_asset()?;
-///
-/// // Access image metadata
-/// let metadata = asset.metadata();
-/// let fields = metadata.entries(None);
-/// ```
 pub struct JBPImageAssetProvider {
     /// Unique key identifying this asset
     key: String,
@@ -587,18 +548,6 @@ impl ImageAssetProvider for JBPImageAssetProvider {
 /// Provides access to text segment data and metadata through the [`AssetMetadata`]
 /// trait. Text segments contain plain text content with associated subheader
 /// metadata.
-///
-/// # Example
-///
-/// ```ignore
-/// let asset = reader.get_asset("text:0")?;
-/// assert_eq!(asset.asset_type(), AssetType::Text);
-/// assert_eq!(asset.media_type(), "text/plain");
-///
-/// // Access raw text data
-/// let data = asset.raw_asset()?;
-/// let text = String::from_utf8_lossy(&data);
-/// ```
 pub struct JBPTextAssetProvider {
     /// Unique key identifying this asset
     key: String,
@@ -718,17 +667,6 @@ impl TextAssetProvider for JBPTextAssetProvider {
 /// Provides access to graphic segment data and metadata through the [`AssetMetadata`]
 /// trait. Graphic segments contain CGM (Computer Graphics Metafile) vector graphics
 /// with associated subheader metadata.
-///
-/// # Example
-///
-/// ```ignore
-/// let asset = reader.get_asset("graphic:0")?;
-/// assert_eq!(asset.asset_type(), AssetType::Graphics);
-/// assert_eq!(asset.media_type(), "image/cgm");
-///
-/// // Access raw CGM data
-/// let data = asset.raw_asset()?;
-/// ```
 pub struct JBPGraphicsAssetProvider {
     /// Unique key identifying this asset
     key: String,
@@ -819,17 +757,6 @@ impl GraphicsAssetProvider for JBPGraphicsAssetProvider {}
 /// Provides access to DES data and metadata through the [`AssetMetadata`]
 /// trait. DES segments contain structured data such as XML, TRE overflow,
 /// or other application-specific content.
-///
-/// # Example
-///
-/// ```ignore
-/// let asset = reader.get_asset("des:0")?;
-/// assert_eq!(asset.asset_type(), AssetType::Data);
-/// assert_eq!(asset.media_type(), "application/octet-stream");
-///
-/// // Access raw DES data
-/// let data = asset.raw_asset()?;
-/// ```
 pub struct JBPDataAssetProvider {
     /// Unique key identifying this asset
     key: String,

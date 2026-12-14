@@ -63,6 +63,14 @@ jobs:
       - run: scripts/check-no-ambient-config.sh --self-test
       - run: scripts/check-no-ambient-config.sh
 
+  # Every core doc example is compiled: no ```ignore fences.
+  doc-examples:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: scripts/check-doc-examples.sh --self-test
+      - run: scripts/check-doc-examples.sh
+
   test-rust:
     name: test-rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -87,6 +95,15 @@ jobs:
           python3 -c 'import sys; assert sys.version_info >= (3, 11), "pyo3 abi3-py311 needs Python >= 3.11"'
           python3 -m pip install --break-system-packages fsspec
       - run: cargo test --workspace
+      # Already part of the workspace run; explicit so a doctest or example
+      # regression is named in the log, and so each example runs end to end.
+      - name: Core doctests
+        run: cargo test -p osml-imagery-io --doc
+      - name: Core examples
+        run: |
+          for example in crates/osml-imagery-io/examples/*.rs; do
+            cargo run -p osml-imagery-io --example "$(basename "$example" .rs)"
+          done
 
   # Minimal feature configurations, and the Unsupported errors for compiled-out
   # formats and NITF codecs.

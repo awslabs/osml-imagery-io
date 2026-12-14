@@ -4,22 +4,6 @@
 //! When TREs exceed the available space in a segment header, they are stored in
 //! TRE_OVERFLOW Data Extension Segments (DES). The overflow index fields in
 //! segment subheaders (UDOFL, IXSOFL, etc.) point to these DES segments.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::overflow;
-//! use osml_imagery_io::parser::StructureAccessor;
-//!
-//! // Get overflow indices from an image subheader
-//! let (udofl, ixsofl) = overflow::get_image_overflow_indices(&accessor)?;
-//!
-//! // Fetch overflow TREs if present
-//! if udofl > 0 {
-//!     let tres = overflow::fetch_overflow_tres(udofl, &des_locations, file_data)?;
-//!     // Process overflow TREs...
-//! }
-//! ```
 
 use super::error::JBPError;
 use super::tre::TreEnvelope;
@@ -110,21 +94,6 @@ impl DefaultSecurityFields {
 /// A tuple `(subheader_bytes, data_bytes)` where:
 /// - `subheader_bytes` contains the complete DES subheader
 /// - `data_bytes` contains the serialized TRE envelopes
-///
-/// # Example
-///
-/// ```ignore
-/// use osml_imagery_io::jbp::overflow::{create_overflow_des, OverflowSource};
-/// use osml_imagery_io::jbp::TreEnvelope;
-///
-/// let tres = vec![TreEnvelope::new("GEOLOB", vec![1, 2, 3]).unwrap()];
-/// let (subheader, data) = create_overflow_des(
-///     OverflowSource::ImageUdid,
-///     0,  // First image segment
-///     &tres,
-///     None,
-/// )?;
-/// ```
 ///
 /// # Requirements
 ///

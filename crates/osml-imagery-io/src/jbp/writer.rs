@@ -12,17 +12,6 @@
 //! 2. **Writing Phase**: On `close()`, all segment lengths are calculated,
 //!    the file header is written with correct counts and lengths, then
 //!    each segment's subheader and data are written in order.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::{JBPDatasetWriter, NitfFormat};
-//!
-//! let mut writer = JBPDatasetWriter::new("output.ntf", NitfFormat::Nitf21)?;
-//! writer.add_asset("image_segment_0", image_provider, "Main Image", "", &[])?;
-//! writer.set_metadata(metadata_provider)?;
-//! writer.close()?;
-//! ```
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -492,12 +481,6 @@ impl JBPDatasetWriter {
     ///
     /// # Returns
     /// A new `JBPDatasetWriter` ready to accept assets.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let writer = JBPDatasetWriter::new("output.ntf", NitfFormat::Nitf21)?;
-    /// ```
     #[cfg(test)]
     pub fn new(path: impl AsRef<std::path::Path>, format: NitfFormat) -> Result<Self, CodecError> {
         let file = std::fs::File::create(path.as_ref())

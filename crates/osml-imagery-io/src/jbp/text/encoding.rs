@@ -16,18 +16,6 @@
 //! JBP text segments require CR/LF (0x0D 0x0A) line delimiters. When reading,
 //! these are normalized to platform-native line endings. When writing,
 //! platform-native line endings are converted to CR/LF.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::text::encoding::{decode_and_normalize, encode_with_crlf};
-//!
-//! // Decode text from NITF file
-//! let text = decode_and_normalize(raw_bytes, "U8S")?;
-//!
-//! // Encode text for writing to NITF file
-//! let bytes = encode_with_crlf(&text, "UTF-8")?;
-//! ```
 
 use crate::error::CodecError;
 

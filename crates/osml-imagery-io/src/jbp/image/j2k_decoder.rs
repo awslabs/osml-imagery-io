@@ -9,17 +9,6 @@
 //! - IMODE must be "B" (band interleaved by block)
 //! - NBPP must be between 1 and 38 bits
 //! - ABPP must equal NBPP
-//!
-//! # Example
-//!
-//! ```ignore
-//! use osml_imagery_io::jbp::j2k::{Jpeg2000BlockDecoder, OpenJpegCodec};
-//! use osml_imagery_io::jbp::image::BlockDecoder;
-//!
-//! let codec = Arc::new(OpenJpegCodec::new());
-//! let decoder = Jpeg2000BlockDecoder::new(&subheader, codestream, codec)?;
-//! let block = decoder.decode_block(0, 0, 0, None)?; // DlTensor [bands, rows, cols]
-//! ```
 
 use std::sync::{Arc, OnceLock};
 

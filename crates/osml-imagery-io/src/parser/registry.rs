@@ -52,20 +52,22 @@ fn parse_builtin(name: &str) -> Option<Arc<StructureDefinition>> {
 ///
 /// # Example
 ///
-/// ```no_run
+/// ```
 /// use osml_imagery_io::structures::StructureRegistry;
 ///
 /// let mut registry = StructureRegistry::new();
+/// // A directory of `.ksy` files, searched before the built-ins. One that does not
+/// // exist yet contributes nothing.
 /// registry.add_search_path("/custom/structures");
 ///
-/// if let Some(def) = registry.get("nitf_02.10_file_header") {
-///     println!("Found definition: {}", def.id());
-/// }
-///
-/// for name in registry.list() {
-///     println!("Available: {}", name);
-/// }
+/// let def = registry.get("nitf_02.10_file_header").expect("a built-in definition");
+/// assert_eq!(def.id(), "nitf_02_10_file_header"); // its `.ksy` `meta.id`
+/// assert!(registry.list().iter().any(|name| name == "tre_blocka"));
 /// ```
+///
+/// Pass it to [`OpenOptions::structures`](crate::OpenOptions::structures) or
+/// [`CreateOptions::structures`](crate::CreateOptions::structures) to use it for
+/// file I/O.
 pub struct StructureRegistry {
     /// Runtime-registered definitions (highest priority)
     runtime_definitions: HashMap<String, Arc<StructureDefinition>>,

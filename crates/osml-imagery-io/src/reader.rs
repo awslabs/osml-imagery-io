@@ -15,6 +15,30 @@ use crate::types::AssetType;
 /// [`close`](DatasetReader::close) does the same and reports an error.
 ///
 /// `Send + Sync`: one reader may serve concurrent block reads.
+///
+/// ```
+/// # #[cfg(feature = "nitf")] {
+/// # let config = osml_imagery_io::MemoryImageConfig::new(64, 64).with_block_size(32, 32);
+/// # let image = osml_imagery_io::BufferedImageAssetProvider::new("image:0", config);
+/// # for (r, c) in (0..2u32).flat_map(|r| (0..2u32).map(move |c| (r, c))) {
+/// #     let block = osml_imagery_io::DlTensor::from_vec([1, 32, 32], vec![(r * 2 + c) as u8; 1024])?;
+/// #     image.set_block(r, c, block)?;
+/// # }
+/// # let mut w = osml_imagery_io::create(osml_imagery_io::ByteSink::memory(), osml_imagery_io::Format::Nitf)?;
+/// # w.add_asset("image:0", image.into(), "", "", [osml_imagery_io::Role::DATA])?;
+/// # let Some(osml_imagery_io::SinkOutput::Memory(nitf)) = w.close()?.pop() else { unreachable!() };
+/// use osml_imagery_io::{open, AssetType, ByteSource, Role};
+///
+/// let reader = open(ByteSource::bytes(nitf))?;
+/// for key in reader.get_asset_keys(Some(AssetType::Image), Some(&[Role::DATA])) {
+///     let image = reader.get_asset(&key)?.into_image()?;
+///     println!("{key}: {:?} {:?}", image.image_shape(), image.pixel_value_type());
+/// }
+/// assert!(reader.metadata().contains_key("FHDR"));
+/// reader.close()?;
+/// # }
+/// # Ok::<(), osml_imagery_io::Error>(())
+/// ```
 pub struct DatasetReader(Box<dyn DatasetReaderImpl>);
 
 impl DatasetReader {

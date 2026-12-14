@@ -170,16 +170,6 @@ pub trait J2KEncodeState: Send {
 /// # Thread Safety
 ///
 /// Implementations must be `Send + Sync` to allow sharing across threads.
-///
-/// # Example
-///
-/// ```ignore
-/// use osml_imagery_io::jbp::j2k::{J2KCodec, J2KDecodeParams, OpenJpegCodec};
-///
-/// let codec = OpenJpegCodec::new();
-/// let params = J2KDecodeParams::default();
-/// let result = codec.decode_tile(&codestream, 0, &params)?;
-/// ```
 pub trait J2KCodec: Send + Sync {
     /// Get codec capabilities.
     ///
