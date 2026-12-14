@@ -1,0 +1,81 @@
+# cargo-fuzz targets for osml-imagery-io. Not published, and not a member of
+# the root workspace (it needs a nightly toolchain); see README.md.
+[package]
+name = "osml-imagery-io-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+osml-imagery-io = { path = "../crates/osml-imagery-io" }
+# Only the seed_corpus binary uses it (asset metadata hints).
+serde_json = "1"
+
+# Its own workspace, so stable root commands never build it.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "open_nitf"
+path = "fuzz_targets/open_nitf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_tiff"
+path = "fuzz_targets/open_tiff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_jpeg2000"
+path = "fuzz_targets/open_jpeg2000.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_jpeg"
+path = "fuzz_targets/open_jpeg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_png"
+path = "fuzz_targets/open_png.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_dted"
+path = "fuzz_targets/open_dted.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_config"
+path = "fuzz_targets/codec_config.rs"
+test = false
+doc = false
+bench = false
+
+# Writes the seed corpora (`cargo run --release --bin seed_corpus`); not a fuzz target.
+[[bin]]
+name = "seed_corpus"
+path = "src/bin/seed_corpus.rs"
+test = false
+doc = false
+bench = false

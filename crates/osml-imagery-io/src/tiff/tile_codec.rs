@@ -42,13 +42,27 @@ pub(crate) fn decode_tiff_chunk(p: &TiffParams, data: &[u8]) -> Result<DlTensor,
             data.len()
         )));
     }
-    let mut tensor = DlTensor::for_block([bands, p.tile_height, p.tile_width], pixel_type)?;
-
     // A clipped final strip holds `short_final_rows` rows. Uncompressed data says
     // which it is by its length; otherwise decode at the nominal height first and
     // fall back to the short one, which is the only other height a chunk can have.
     let short = p.short_final_rows.filter(|&r| r > 0 && r < p.tile_height);
     let row_bytes = (p.tile_width as u64 * bands as u64 * p.bits_per_sample as u64).div_ceil(8);
+
+    // Uncompressed data must hold at least the shortest height it can have. Checked
+    // before allocating the tile, whose size the (possibly index-supplied) token sets.
+    let min_rows = short.unwrap_or(p.tile_height);
+    if p.compression == tags::COMPRESSION_NONE
+        && (data.len() as u64) < row_bytes.saturating_mul(u64::from(min_rows))
+    {
+        return Err(CodecError::InvalidInput(format!(
+            "uncompressed TIFF tile of {} bytes cannot hold {}x{min_rows} pixels of \
+             {bands}x{} bits",
+            data.len(),
+            p.tile_width,
+            p.bits_per_sample
+        )));
+    }
+    let mut tensor = DlTensor::for_block([bands, p.tile_height, p.tile_width], pixel_type)?;
     let heights: &[u32] = match short {
         Some(r) if p.compression == tags::COMPRESSION_NONE => {
             if (data.len() as u64) < row_bytes * p.tile_height as u64 {
@@ -575,6 +589,43 @@ mod tests {
         };
         assert!(matches!(
             decode_tiff_chunk(&p, &[0u8; 16]),
+            Err(CodecError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn decode_tiff_chunk_rejects_short_uncompressed_data_before_allocating() {
+        // Found by fuzzing: a token declaring a 65535x65535 f64 tile with a few
+        // bytes of data allocated the whole tile before libtiff rejected it.
+        let p = TiffParams {
+            compression: tags::COMPRESSION_NONE,
+            bits_per_sample: 64,
+            samples_per_pixel: 1,
+            photometric: tags::PHOTOMETRIC_MINISBLACK,
+            planar_config: tags::PLANAR_CONFIG_CONTIG,
+            predictor: None,
+            tile_width: 65535,
+            tile_height: 65535,
+            sample_format: tags::SAMPLE_FORMAT_FLOAT,
+            jpeg_tables: None,
+            band_separated: false,
+            short_final_rows: None,
+        };
+        let err = decode_tiff_chunk(&p, &[0u8; 64]).unwrap_err();
+        assert!(matches!(err, CodecError::InvalidInput(_)), "{err}");
+
+        // A clipped final strip may hold only `short_final_rows` rows.
+        let p = TiffParams {
+            bits_per_sample: 8,
+            sample_format: tags::SAMPLE_FORMAT_UINT,
+            tile_width: 4,
+            tile_height: 4,
+            short_final_rows: Some(2),
+            ..p
+        };
+        assert!(decode_tiff_chunk(&p, &[7u8; 8]).is_ok());
+        assert!(matches!(
+            decode_tiff_chunk(&p, &[7u8; 7]),
             Err(CodecError::InvalidInput(_))
         ));
     }

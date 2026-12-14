@@ -330,8 +330,23 @@ impl J2KCodec for OpenJpegCodec {
                 // Calculate number of tiles per ISO 15444-1 Annex B.5:
                 // num_tiles_x = ceil((Xsiz - XTOsiz) / XTsiz)
                 // num_tiles_y = ceil((Ysiz - YTOsiz) / YTsiz)
-                let num_tiles_x = (xsiz - xtosiz).div_ceil(xtsiz);
-                let num_tiles_y = (ysiz - ytosiz).div_ceil(ytsiz);
+                // A tile size of 0 or a tile-grid origin past the reference grid
+                // describes no tiles (Table A.9 requires XTOsiz ≤ XOsiz < Xsiz).
+                let tiles = |siz: u32, tosiz: u32, tsiz: u32| {
+                    (tsiz > 0)
+                        .then(|| siz.checked_sub(tosiz))
+                        .flatten()
+                        .map(|n| n.div_ceil(tsiz))
+                        .filter(|&n| n > 0)
+                };
+                let (Some(num_tiles_x), Some(num_tiles_y)) =
+                    (tiles(xsiz, xtosiz, xtsiz), tiles(ysiz, ytosiz, ytsiz))
+                else {
+                    return Err(CodecError::Decode(format!(
+                        "Invalid JPEG 2000 SIZ: {xtsiz}x{ytsiz} tiles from ({xtosiz}, {ytosiz}) \
+                         do not cover a {xsiz}x{ysiz} reference grid"
+                    )));
+                };
 
                 return Ok((xtsiz, ytsiz, num_tiles_x, num_tiles_y));
             }
@@ -437,9 +452,10 @@ impl OpenJpegCodec {
         params: &J2KDecodeParams,
     ) -> Result<J2KDecodeResult, CodecError> {
         let (tile_width, tile_height, num_tiles_x, num_tiles_y) = tile_grid;
-        let total_tiles = num_tiles_x * num_tiles_y;
+        // u64: a hostile SIZ can declare more than u32::MAX tiles.
+        let total_tiles = u64::from(num_tiles_x) * u64::from(num_tiles_y);
 
-        if tile_index >= total_tiles {
+        if u64::from(tile_index) >= total_tiles {
             return Err(CodecError::InvalidBlockCoordinates(
                 tile_index / num_tiles_x,
                 tile_index % num_tiles_x,
@@ -492,20 +508,23 @@ impl OpenJpegCodec {
         let (max_comp_width, max_comp_height) =
             reference_grid_dimensions(&image, num_components, comp0.width, comp0.height);
 
-        // Calculate tile dimensions at this resolution level
-        let scale = 1u32 << params.resolution_level;
+        // Calculate tile dimensions at this resolution level: each level halves,
+        // rounding up. (u64 and a clamped shift: the level is caller-supplied.)
+        let scaled = |n: u32| u64::from(n).div_ceil(1u64 << params.resolution_level.min(63)) as u32;
 
         // For edge tiles, the actual dimensions may be smaller
         let tile_row = tile_index / num_tiles_x;
         let tile_col = tile_index % num_tiles_x;
 
-        // Calculate actual tile dimensions (may be smaller for edge tiles)
-        let tile_x0 = tile_col * tile_width;
-        let tile_y0 = tile_row * tile_height;
-        let actual_tile_width = (full_width - tile_x0).min(tile_width);
-        let actual_tile_height = (full_height - tile_y0).min(tile_height);
-        let scaled_actual_width = actual_tile_width.div_ceil(scale);
-        let scaled_actual_height = actual_tile_height.div_ceil(scale);
+        // Calculate actual tile dimensions (may be smaller for edge tiles).
+        // Saturating: OpenJPEG has accepted the header, but the tile grid comes
+        // from our own SIZ scan and need not fit the decoded image.
+        let tile_x0 = tile_col.saturating_mul(tile_width);
+        let tile_y0 = tile_row.saturating_mul(tile_height);
+        let actual_tile_width = full_width.saturating_sub(tile_x0).min(tile_width);
+        let actual_tile_height = full_height.saturating_sub(tile_y0).min(tile_height);
+        let scaled_actual_width = scaled(actual_tile_width);
+        let scaled_actual_height = scaled(actual_tile_height);
 
         let ref_width = max_comp_width.min(scaled_actual_width);
         let ref_height = max_comp_height.min(scaled_actual_height);
@@ -514,7 +533,7 @@ impl OpenJpegCodec {
         let bytes_per_sample = bytes_per_sample_for_precision(precision)?;
 
         // Convert to band-sequential byte format
-        let pixels_per_band = (ref_width * ref_height) as usize;
+        let pixels_per_band = ref_width as usize * ref_height as usize;
         let mut output =
             Vec::with_capacity(pixels_per_band * num_components as usize * bytes_per_sample);
 
@@ -1117,6 +1136,22 @@ mod tests {
         assert_eq!(th, 128);
         assert_eq!(ntx, 2);
         assert_eq!(nty, 2);
+    }
+
+    #[test]
+    fn test_get_tile_info_rejects_siz_with_no_tiles() {
+        // Found by fuzzing: Xsiz − XTOsiz underflowed; a zero tile size divided by 0.
+        let codec = OpenJpegCodec::new();
+        for cs in [
+            build_siz_codestream(32, 32, 0, 0, 32, 32, 0x10000, 0), // XTOsiz > Xsiz
+            build_siz_codestream(32, 32, 0, 0, 32, 32, 0, 33),      // YTOsiz > Ysiz
+            build_siz_codestream(32, 32, 0, 0, 0, 32, 0, 0),        // XTsiz = 0
+            build_siz_codestream(32, 32, 0, 0, 32, 0, 0, 0),        // YTsiz = 0
+            build_siz_codestream(32, 32, 0, 0, 32, 32, 32, 0),      // empty grid
+        ] {
+            let err = codec.get_tile_info(&cs).unwrap_err();
+            assert!(err.to_string().contains("reference grid"), "{err}");
+        }
     }
 
     // =========================================================================

@@ -239,6 +239,14 @@ fn parse_longitude(data: &[u8]) -> Result<f64, CodecError> {
     if data.len() < 8 {
         return Err(CodecError::Parse("Longitude field too short".to_string()));
     }
+    // MIL-PRF-89020B fields are ASCII; checking first keeps the byte slicing
+    // below on character boundaries.
+    if !data.is_ascii() {
+        return Err(CodecError::Parse(format!(
+            "Longitude field is not ASCII: '{}'",
+            String::from_utf8_lossy(data)
+        )));
+    }
     let s = String::from_utf8_lossy(data);
     let s = s.trim();
     if s.len() < 8 {
@@ -304,6 +312,12 @@ fn parse_latitude(data: &[u8]) -> Result<f64, CodecError> {
         )));
     }
 
+    if !data[..hemi_pos].is_ascii() {
+        return Err(CodecError::Parse(format!(
+            "Latitude field is not ASCII: '{}'",
+            String::from_utf8_lossy(data)
+        )));
+    }
     let s = String::from_utf8_lossy(&data[..hemi_pos]);
     // Strip leading zeros/spaces for flexible parsing but require at least DDMMSS
     let s = s.trim();
@@ -414,6 +428,12 @@ mod tests {
 
     #[test]
     fn test_parse_latitude() {
+        // Found by fuzzing: non-ASCII bytes made the byte slicing panic.
+        assert!(parse_latitude("38\u{fffd}00N".as_bytes()).is_err());
+        assert!(parse_latitude(b"38\xc4000N").is_err());
+        assert!(parse_longitude(b"00\xc40000W").is_err());
+        assert!(parse_longitude("1\u{fffd}0000E".as_bytes()).is_err());
+
         assert!((parse_latitude(b"380000N ").unwrap() - 38.0).abs() < 1e-10);
         assert!((parse_latitude(b"000000N ").unwrap() - 0.0).abs() < 1e-10);
         assert!((parse_latitude(b"900000S ").unwrap() - (-90.0)).abs() < 1e-10);

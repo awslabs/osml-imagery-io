@@ -471,6 +471,41 @@ fn extract_isot(tile_part: &[u8]) -> Option<u16> {
     }
 }
 
+/// Width and height of tile `isot`, or `None` if the SIZ values describe no such
+/// tile. Tiles are numbered in raster order; tile `(p, q)` spans
+/// `max(XOsiz, p·XTsiz) .. min(Xsiz, (p+1)·XTsiz)` with the tile grid origin at
+/// the image origin, as [`rewrite_siz_for_tile`] assumes.
+fn tile_extent(
+    isot: u16,
+    xsiz: u32,
+    ysiz: u32,
+    xosiz: u32,
+    yosiz: u32,
+    xtsiz: u32,
+    ytsiz: u32,
+) -> Option<(u32, u32)> {
+    if xtsiz == 0 || ytsiz == 0 {
+        return None;
+    }
+    let num_tiles_x = xsiz.checked_sub(xosiz)?.div_ceil(xtsiz);
+    if num_tiles_x == 0 {
+        return None;
+    }
+    let tile_col = u32::from(isot) % num_tiles_x;
+    let tile_row = u32::from(isot) / num_tiles_x;
+    let tile_x0 = tile_col.checked_mul(xtsiz)?.checked_add(xosiz)?;
+    let tile_y0 = tile_row.checked_mul(ytsiz)?.checked_add(yosiz)?;
+    let width = tile_x0
+        .saturating_add(xtsiz)
+        .min(xsiz)
+        .checked_sub(tile_x0)?;
+    let height = tile_y0
+        .saturating_add(ytsiz)
+        .min(ysiz)
+        .checked_sub(tile_y0)?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 /// Rewrite the SIZ marker in a decode header so it describes a single-tile image
 /// matching the actual dimensions of the tile identified by `isot`.
 ///
@@ -518,16 +553,14 @@ pub fn rewrite_siz_for_tile(decode_header: &[u8], isot: u16) -> Vec<u8> {
     let xtsiz = read_u32(decode_header, siz_base + 22);
     let ytsiz = read_u32(decode_header, siz_base + 26);
 
-    // Compute tile grid position from Isot
-    let num_tiles_x = (xsiz - xosiz).div_ceil(xtsiz);
-    let tile_col = isot as u32 % num_tiles_x;
-    let tile_row = isot as u32 / num_tiles_x;
-
-    // Compute actual tile dimensions (per ISO/IEC 15444-1 Annex B)
-    let tile_x0 = xosiz + tile_col * xtsiz;
-    let tile_y0 = yosiz + tile_row * ytsiz;
-    let actual_width = (tile_x0 + xtsiz).min(xsiz) - tile_x0;
-    let actual_height = (tile_y0 + ytsiz).min(ysiz) - tile_y0;
+    // Compute the tile's extent (ISO/IEC 15444-1 Annex B). A SIZ whose origin lies
+    // outside the reference grid, with a zero tile size, or an Isot past the tile
+    // grid describes no tile; it is passed through for the decoder to reject.
+    let Some((actual_width, actual_height)) =
+        tile_extent(isot, xsiz, ysiz, xosiz, yosiz, xtsiz, ytsiz)
+    else {
+        return decode_header.to_vec();
+    };
 
     // If this is a full-size tile, no rewrite needed
     if actual_width == xtsiz && actual_height == ytsiz {
@@ -1515,6 +1548,23 @@ mod tests {
         assert_eq!(read_u32(&result, siz_base + 10), 208); // Ysiz = 208
         assert_eq!(read_u32(&result, siz_base + 22), 256); // XTsiz = 256
         assert_eq!(read_u32(&result, siz_base + 26), 208); // YTsiz = 208
+    }
+
+    #[test]
+    fn test_rewrite_siz_passes_through_siz_that_describes_no_tile() {
+        // Found by fuzzing: each of these overflowed or divided by zero.
+        for header in [
+            build_siz_header(100, 100, 200, 0, 64, 64, 0, 0, 1), // XOsiz > Xsiz
+            build_siz_header(100, 100, 0, 0, 0, 64, 0, 0, 1),    // XTsiz = 0
+            build_siz_header(100, 100, 100, 0, 64, 64, 0, 0, 1), // empty image
+        ] {
+            for isot in [0, 1, 7, u16::MAX] {
+                assert_eq!(rewrite_siz_for_tile(&header, isot), header);
+            }
+        }
+        // Isot past the tile grid: the tile's origin lies outside the image.
+        let header = build_siz_header(512, 512, 0, 0, 256, 256, 0, 0, 1);
+        assert_eq!(rewrite_siz_for_tile(&header, 5), header);
     }
 
     #[test]

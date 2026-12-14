@@ -10,7 +10,7 @@ use criterion::{BenchmarkId, Criterion, Throughput};
 use osml_imagery_io::{
     create, open, AssetProvider, AssetType, BufferedImageAssetProvider, BufferedMetadataProvider,
     ByteSink, ByteSource, DlTensor, Format, ImageAssetProvider, MemoryImageConfig, PixelType, Role,
-    SinkOutput,
+    SinkOutput, Window,
 };
 use serde_json::Value;
 
@@ -49,10 +49,23 @@ pub fn single_block_image(
     pixels: &[u8],
     hints: &[(&str, Value)],
 ) -> BufferedImageAssetProvider {
+    let [_, rows, cols] = shape;
+    blocked_image(shape, [cols, rows], pixel_type, pixels, hints)
+}
+
+/// An in-memory image with `[block_width, block_height]` blocks. Writers that
+/// tile (TIFF in particular) take their tile size from the provider's blocks.
+fn blocked_image(
+    shape: [u32; 3],
+    block: [u32; 2],
+    pixel_type: PixelType,
+    pixels: &[u8],
+    hints: &[(&str, Value)],
+) -> BufferedImageAssetProvider {
     let [bands, rows, cols] = shape;
     let config = MemoryImageConfig::new(cols, rows)
         .with_bands(bands)
-        .with_block_size(cols, rows)
+        .with_block_size(block[0], block[1])
         .with_pixel_type(pixel_type);
     let metadata = BufferedMetadataProvider::new();
     for (key, value) in hints {
@@ -64,6 +77,17 @@ pub fn single_block_image(
         DlTensor::from_bytes(shape.map(|n| n as usize), pixel_type, pixels).expect("tensor");
     provider.set_full_image(tensor).expect("set_full_image");
     provider
+}
+
+/// The standard image in [`TILE`]×[`TILE`] blocks.
+pub fn standard_tiled_image(hints: &[(&str, Value)]) -> BufferedImageAssetProvider {
+    blocked_image(
+        [NBANDS, NROWS, NCOLS],
+        [TILE, TILE],
+        PixelType::UInt8,
+        &generate_synthetic_pixels(DATA_SIZE),
+        hints,
+    )
 }
 
 /// The standard 2048×2048×3 u8 image with `hints` as its asset metadata.
@@ -130,4 +154,41 @@ pub fn bench_first_block(
         b.iter(|| image.get_block(0, 0, 0, None).expect("get_block"));
     });
     group.finish();
+}
+
+/// The `read_window` benchmark window: 1024×1024 at (300, 300) in the standard
+/// 2048×2048 image. With 512-pixel blocks it overlaps a 3×3 grid of blocks, none
+/// of them aligned to the window, so assembly crops and copies on every side.
+pub const WINDOW: Window = Window::new(300, 300, 1024, 1024);
+/// Bytes in one [`WINDOW`] of the standard 3-band u8 image.
+pub const WINDOW_SIZE: usize = (WINDOW.width as usize) * (WINDOW.height as usize) * 3;
+/// Block edge for the tiled variants of the standard image.
+pub const TILE: u32 = 512;
+
+/// Times `read_window(WINDOW, 0, None, None)` on `image` as `group/read_window/id`.
+pub fn bench_window(c: &mut Criterion, group: &str, id: &str, image: &dyn ImageAssetProvider) {
+    let mut group = c.benchmark_group(group);
+    group.throughput(Throughput::Bytes(WINDOW_SIZE as u64));
+    group.sample_size(SAMPLE_SIZE);
+    group.bench_function(BenchmarkId::new("read_window", id), |b| {
+        b.iter(|| {
+            image
+                .read_window(WINDOW, 0, None, None)
+                .expect("read_window")
+        });
+    });
+    group.finish();
+}
+
+/// Asserts that the reopened image has `TILE`-sized blocks, so a tiling hint was
+/// not silently ignored.
+pub fn assert_tiled(image: &dyn ImageAssetProvider, what: &str) {
+    assert_eq!(
+        (
+            image.num_pixels_per_block_horizontal(),
+            image.num_pixels_per_block_vertical()
+        ),
+        (TILE, TILE),
+        "{what}: tiling hint ignored"
+    );
 }
