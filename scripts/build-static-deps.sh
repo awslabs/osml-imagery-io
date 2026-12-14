@@ -8,7 +8,9 @@
 #   scripts/build-static-deps.sh          # Build all deps
 #   scripts/build-static-deps.sh --clean  # Remove and rebuild all deps
 #
-# Requirements: cmake, a C/C++ compiler (Xcode CLT on macOS)
+# Requirements: cmake, a C/C++ compiler (Xcode CLT on macOS), nasm on x86_64
+# (libjpeg-turbo's SIMD), and on Linux the zlib and liblzma development
+# packages, which libtiff links from the system.
 
 set -euo pipefail
 
@@ -73,10 +75,12 @@ fetch_extract() {
     return 1
 }
 
+# The archives are linked into a shared object (the extension module), which on
+# Linux needs position-independent code; it is a no-op on macOS.
+CMAKE_EXTRA="-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
 # Cross-compilation support: set CMAKE_OSX_ARCHITECTURES if TARGET_ARCH is set
-CMAKE_EXTRA=""
 if [[ -n "${TARGET_ARCH:-}" ]]; then
-    CMAKE_EXTRA="-DCMAKE_OSX_ARCHITECTURES=${TARGET_ARCH}"
+    CMAKE_EXTRA="$CMAKE_EXTRA -DCMAKE_OSX_ARCHITECTURES=${TARGET_ARCH}"
 fi
 
 # ---------------------------------------------------------------------------

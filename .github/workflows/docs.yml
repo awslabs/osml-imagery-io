@@ -16,12 +16,9 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
-env:
-  OPENJPEG_VERSION: "2.5.3"
-
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -36,16 +33,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      # libjpeg-turbo >= 3.1, libtiff >= 4.7, OpenJPEG >= 2.5 for the -sys crates'
+      # version guards (Ubuntu's own libjpeg-turbo and libtiff are too old).
       - name: Install system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake libjpeg-turbo8-dev libturbojpeg0-dev libtiff-dev
-          curl -sL "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz" | tar xz
-          cmake -S "openjpeg-${OPENJPEG_VERSION}" -B build-openjpeg \
-            -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CODEC=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-openjpeg -j$(nproc)
-          sudo cmake --install build-openjpeg
-          sudo ldconfig
+        uses: ./.github/actions/native-deps
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

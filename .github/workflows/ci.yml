@@ -9,117 +9,263 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
-  OPENJPEG_VERSION: "2.5.3"
+  # Pinned to match the committed bindings (scripts/generate-ffi-bindings.sh).
+  BINDGEN_VERSION: "0.73.2"
+
+# Platforms: 64-bit Linux (glibc) and macOS on both architectures. Windows is not
+# supported yet (osml-libjpeg-turbo-sys's libjpeg declarations are LP64-only and
+# osml-libtiff-sys cannot link statically on MSVC), so there is no Windows job.
+#
+# Rust jobs link the C libraries dynamically through pkg-config, as a crates.io
+# consumer would (.github/actions/native-deps). Python jobs install one abi3
+# wheel per OS, built once with the static switches as the release wheel is, so
+# the CPython matrix costs no extra compilation.
 
 jobs:
-  # Fast checks — runs on every push/PR, current arch only
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - name: Install native deps
-        run: |
-          sudo apt-get update && sudo apt-get install -y cmake libjpeg-turbo8-dev libturbojpeg0-dev libtiff-dev
-          curl -sL "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz" | tar xz
-          cmake -S "openjpeg-${OPENJPEG_VERSION}" -B build-openjpeg \
-            -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CODEC=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-openjpeg -j$(nproc)
-          sudo cmake --install build-openjpeg
-          sudo ldconfig
-      - run: cargo fmt --check
-      - run: cargo clippy --lib --tests -- -W warnings -A clippy::approx_constant
+      - uses: ./.github/actions/native-deps
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: ruff
+        run: pipx run ruff check .
 
-  # Static analysis — license compliance, unused deps, complexity metrics
   static-analysis:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install native deps
-        run: |
-          sudo apt-get update && sudo apt-get install -y cmake libjpeg-turbo8-dev libturbojpeg0-dev libtiff-dev
-          curl -sL "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz" | tar xz
-          cmake -S "openjpeg-${OPENJPEG_VERSION}" -B build-openjpeg \
-            -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CODEC=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-openjpeg -j$(nproc)
-          sudo cmake --install build-openjpeg
-          sudo ldconfig
-      - name: Install analysis tools
-        run: |
-          cargo install cargo-deny --locked
-          cargo install cargo-machete --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete
       - name: cargo deny (licenses, advisories, bans)
         run: cargo deny check
       - name: cargo machete (unused dependencies)
         run: cargo machete
 
+  # Core reads no environment variables and holds no process-global state.
+  no-ambient-config:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: scripts/check-no-ambient-config.sh --self-test
+      - run: scripts/check-no-ambient-config.sh
+
   test-rust:
-    runs-on: ubuntu-latest
+    name: test-rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-14: arm64; macos-15-intel: x86_64.
+        os: [ubuntu-24.04, macos-14, macos-15-intel]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/native-deps
+      - uses: Swatinem/rust-cache@v2
       - name: Install Python deps
-        # The remote-IO tests use pyo3's auto-initialize to embed the runner's
-        # system python3 and import fsspec at runtime. Install fsspec into that
-        # same interpreter — do NOT add actions/setup-python, which puts a
-        # relocated hostedtoolcache python on PATH whose stdlib the embedded
-        # interpreter can't locate (init_fs_encoding failure).
-        run: python3 -m pip install --break-system-packages fsspec
-      - name: Install native deps
+        # The bindings crate's tests embed the runner's python3 through pyo3's
+        # auto-initialize and import fsspec at run time. Install fsspec into
+        # that same interpreter. Do NOT add actions/setup-python: on Linux it
+        # puts a relocated hostedtoolcache python on PATH whose stdlib the
+        # embedded interpreter cannot locate (init_fs_encoding failure).
         run: |
-          sudo apt-get update && sudo apt-get install -y cmake libjpeg-turbo8-dev libturbojpeg0-dev libtiff-dev
-          curl -sL "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz" | tar xz
-          cmake -S "openjpeg-${OPENJPEG_VERSION}" -B build-openjpeg \
-            -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CODEC=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-openjpeg -j$(nproc)
-          sudo cmake --install build-openjpeg
-          sudo ldconfig
-      - run: cargo test
+          python3 --version
+          python3 -c 'import sys; assert sys.version_info >= (3, 11), "pyo3 abi3-py311 needs Python >= 3.11"'
+          python3 -m pip install --break-system-packages fsspec
+      - run: cargo test --workspace
 
+  # Minimal feature configurations, and the Unsupported errors for compiled-out
+  # formats and NITF codecs.
+  feature-matrix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/native-deps
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/ci-feature-matrix.sh
+
+  # Each -sys crate's committed src/lib.rs equals a fresh bindgen run over the
+  # pinned release headers. The bindings were generated on aarch64-apple-darwin,
+  # so they are checked there.
+  bindgen-check:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Restore pinned C libraries
+        uses: actions/cache@v4
+        with:
+          path: target/deps
+          key: static-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-static-deps.sh') }}
+      - name: Build pinned C libraries (headers for bindgen)
+        run: scripts/build-static-deps.sh
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: bindgen-cli@${{ env.BINDGEN_VERSION }}
+      - run: scripts/generate-ffi-bindings.sh --check all
+
+  packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/native-deps
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo package --list, cargo publish --workspace --dry-run
+        run: scripts/ci-check-packaging.sh
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: docs.rs build (feature labels)
+        # As docs.rs builds it: nightly, --cfg docsrs, and DOCS_RS set, which
+        # makes the -sys build scripts skip linking.
+        env:
+          DOCS_RS: "1"
+          RUSTDOCFLAGS: --cfg docsrs
+        run: |
+          cargo +nightly doc -p osml-imagery-io --all-features --no-deps
+          grep -rq 'crate feature <code>nitf</code>' target/doc/osml_imagery_io/ \
+            || { echo "error: no doc(cfg) feature labels in the rendered docs" >&2; exit 1; }
+
+  # One static abi3 wheel per OS, built as the release wheel is, for the
+  # Python jobs below.
+  build-wheel:
+    name: build-wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install build tools
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake nasm zlib1g-dev liblzma-dev
+          fi
+          python -m pip install maturin
+      - name: Restore pinned C libraries
+        uses: actions/cache@v4
+        with:
+          path: target/deps
+          key: static-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-static-deps.sh') }}
+      - name: Build pinned C libraries
+        run: scripts/build-static-deps.sh
+      # No Swatinem/rust-cache here: its pre-save cleanup prunes unknown
+      # directories under target/, which would delete target/deps.
+      - name: Build the wheel (checks its symbols)
+        # `--compatibility linux` skips maturin's manylinux audit: libtiff links
+        # the runner's libz and liblzma, which no manylinux policy allows. The
+        # wheel is only installed on this same runner image.
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            scripts/build-wheel.sh -- --compatibility linux
+          else
+            scripts/build-wheel.sh
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-wheel-${{ runner.os }}
+          path: target/wheels/*.whl
+          retention-days: 3
+
+  # Every CPython version still maintained upstream (devguide.python.org/versions)
+  # on Linux, and the oldest and newest on macOS arm64. A version drops out of
+  # the matrix, the classifiers, and requires-python when it reaches end of life.
   test-python:
-    runs-on: ubuntu-latest
+    name: test-python (${{ matrix.os }}, ${{ matrix.python }})
+    needs: build-wheel
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          - os: macos-14
+            python: "3.11"
+          - os: macos-14
+            python: "3.15"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
-      - name: Install native deps
-        run: |
-          sudo apt-get update && sudo apt-get install -y cmake libjpeg-turbo8-dev libturbojpeg0-dev libtiff-dev
-          curl -sL "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz" | tar xz
-          cmake -S "openjpeg-${OPENJPEG_VERSION}" -B build-openjpeg \
-            -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CODEC=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-openjpeg -j$(nproc)
-          sudo cmake --install build-openjpeg
-          sudo ldconfig
-      - name: Build and test
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - uses: actions/download-artifact@v7
+        with:
+          name: ci-wheel-${{ runner.os }}
+          path: dist
+      - name: Install the wheel and the test group
         run: |
           python -m venv .venv
           source .venv/bin/activate
-          # PEP 735 `pip install --group` needs pip >= 25.1; the runner's venv
-          # ships 25.0.1. maturin >= 1.13 auto-installs dependency groups during
-          # `develop` by shelling out to `pip install --group`, so an un-upgraded
-          # pip fails the build on the maturin step itself, before the explicit
-          # install below is ever reached.
+          # PEP 735 `pip install --group` needs pip >= 25.1.
           python -m pip install --upgrade pip
-          pip install maturin
-          maturin develop --features extension-module
-          # Keep this explicit install even though `maturin develop` already
-          # pulls the dev group: maturin's group install resolves the
-          # `osml-imagery-io[zarr]` self-reference without picking up pyarrow,
-          # and a missing pyarrow makes the Parquet tests skip rather than fail.
-          #
-          # The dev group pulls the zarr/virtualizarr extras and the test-only
-          # gates (xarray). Do not name individual packages here: anything
-          # missing makes importorskip skip its tests, which still reports green.
-          pip install -e . --group dev
-          # -rs lists every skip and its reason. Optional deps are gated by
-          # pytest.importorskip, so a missing one skips rather than fails; the
-          # skip list is what makes that visible in the log.
-          pytest tests/unit tests/property -m "not integration and not benchmark" -rs
+          wheel="$(ls dist/*.whl)"
+          pip install "${wheel}[zarr,virtualizarr]"
+          # The test group names osml-imagery-io[zarr] itself, which the wheel
+          # just installed satisfies. Install the whole group: a missing
+          # optional dependency makes its tests skip, not fail.
+          pip install --group test
+      - name: Smoke test (imports from site-packages, decodes every codec)
+        run: .venv/bin/python -I scripts/smoke-test-wheel.py data/unit
+      - name: pytest
+        # -rs lists every skip and its reason, so a missing optional
+        # dependency is visible in the log.
+        run: .venv/bin/python -m pytest tests/unit tests/property -m "not integration and not benchmark" -rs
 
+  # The declared floors: requires-python and the numpy floor in pyproject.toml.
+  # zarr 3 needs numpy >= 1.25 and pyarrow numpy >= 2, so the extras are left out
+  # (fsspec, which needs no numpy, stays in); their tests skip here and run in
+  # test-python. numpy < 2.1 also exercises the legacy-capsule DLPack paths.
+  min-versions:
+    needs: build-wheel
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v7
+        with:
+          name: ci-wheel-Linux
+          path: dist
+      - name: Install the wheel at the numpy floor
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          floor="$(python - <<'EOF'
+          import re, tomllib
+          deps = tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]
+          (numpy,) = [d for d in deps if re.match(r"numpy\b", d)]
+          print(re.fullmatch(r"numpy>=([0-9.]+)", numpy.replace(" ", "")).group(1))
+          EOF
+          )"
+          echo "numpy floor: $floor"
+          pip install "$(ls dist/*.whl)" "numpy==$floor" fsspec pytest hypothesis pyyaml pytest-benchmark
+          python -c "import numpy, sys; assert numpy.__version__ == '$floor', numpy.__version__; print(sys.version)"
+      - name: Smoke test
+        run: .venv/bin/python -I scripts/smoke-test-wheel.py data/unit
+      - name: pytest
+        run: .venv/bin/python -m pytest tests/unit tests/property -m "not integration and not benchmark" -rs

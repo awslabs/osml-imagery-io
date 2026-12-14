@@ -370,6 +370,48 @@ jobs:
           path: target/wheels/*.whl
 
   # ---------------------------------------------------------------------------
+  # Smoke test: install each wheel with no build tools or C libraries on the
+  # oldest and newest supported Python (one abi3 wheel serves them all), import
+  # it, and decode one file per codec.
+  # ---------------------------------------------------------------------------
+  smoke:
+    name: smoke (${{ matrix.os }}, ${{ matrix.python }})
+    needs: [macos, linux]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86_64 and aarch64 Linux; arm64 (macos-14) and x86_64 (macos-15-intel) macOS.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-14, macos-15-intel]
+        python: ["3.11", "3.15"]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            scripts/smoke-test-wheel.py
+            data/unit
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Install the wheel for this platform
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install numpy
+          # --no-index: pip must pick this platform's wheel from dist/, never
+          # an sdist or a published release.
+          .venv/bin/pip install --no-index --find-links dist --only-binary :all: osml-imagery-io
+      - name: Import and decode
+        run: .venv/bin/python -I scripts/smoke-test-wheel.py data/unit
+
+  # ---------------------------------------------------------------------------
   # Source distribution
   # ---------------------------------------------------------------------------
   sdist:
@@ -393,7 +435,7 @@ jobs:
   publish:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
-    needs: [macos, linux, sdist]
+    needs: [macos, linux, smoke, sdist]
     permissions:
       contents: read
       id-token: write

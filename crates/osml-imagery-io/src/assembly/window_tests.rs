@@ -501,6 +501,11 @@ fn fixture_nitf_read_window() {
     check_fixture("nitf21-256x256-3band-8bit-nc.ntf", 1);
     check_fixture("nitf21-20x12-3band-16bit-nc-imode-s.ntf", 2);
     check_fixture("nitf21-8x8-2band-complex64-nc.ntf", 1);
+}
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn fixture_nitf_jpeg_read_window() {
     check_fixture("nitf21-64x64-3band-8bit-jpeg.ntf", 1);
 }
 

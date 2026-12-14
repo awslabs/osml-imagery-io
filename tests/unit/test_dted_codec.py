@@ -5,7 +5,11 @@ import struct
 import numpy as np
 import pytest
 from aws.osml.io._io import decode_dted_tile
-from aws.osml.io.zarr_codecs import DtedTileCodec
+
+# zarr_codecs needs the zarr extra; without it these tests skip.
+pytest.importorskip("zarr", minversion="3.0")
+
+from aws.osml.io.zarr_codecs import DtedTileCodec  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Helpers for building synthetic DTED data records
