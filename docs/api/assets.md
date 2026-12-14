@@ -33,7 +33,19 @@ instead).
 ## ImageAssetProvider
 
 Returned by {meth}`~aws.osml.io.DatasetReader.get_asset` for image assets.
-Provides block-level and full-image read access.
+Provides block-level and windowed read access:
+
+- {meth}`~aws.osml.io.ImageAssetProvider.get_block` reads one block of the
+  block grid.
+- {meth}`~aws.osml.io.ImageAssetProvider.read_window` reads any pixel rectangle,
+  assembled from the blocks it overlaps.
+- {meth}`~aws.osml.io.ImageAssetProvider.tile_index` reports where each chunk's
+  bytes are in the source file, for tools that fetch and decode tiles themselves.
+
+Both read methods return a NumPy array shaped `(bands, rows, cols)` that views the
+decoded buffer without copying; the array's `base` owns the buffer. Blocks of a
+NITF image with `PVTYPE=C` come back as `complex64`
+({attr}`PixelType.Complex64 <aws.osml.io.PixelType.Complex64>`).
 
 ```{eval-rst}
 .. autoclass:: aws.osml.io.ImageAssetProvider
@@ -45,7 +57,9 @@ Provides block-level and full-image read access.
 ## BufferedImageAssetProvider
 
 An in-memory image asset provider. Use this to create image assets for writing
-via {meth}`~aws.osml.io.DatasetWriter.add_asset`.
+via {meth}`~aws.osml.io.DatasetWriter.add_asset`. Its `set_block` and
+`set_full_image` accept any object implementing `__dlpack__` (NumPy, PyTorch, JAX,
+...), copying the data once.
 
 ```{eval-rst}
 .. autoclass:: aws.osml.io.BufferedImageAssetProvider

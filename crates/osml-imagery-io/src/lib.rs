@@ -1,8 +1,6 @@
-//! OSML Imagery IO - Geospatial image format codecs
-//!
-//! This crate provides Rust implementations of image format decoders and encoders
-//! for geospatial imagery formats including NITF and GeoTIFF.
-
+// The crate docs are the README, so its examples are compiled as doctests and
+// crates.io and docs.rs show the same text.
+#![doc = include_str!("../README.md")]
 // docs.rs builds with `--cfg docsrs` (see `[package.metadata.docs.rs]`) to label
 // feature-gated items.
 #![cfg_attr(docsrs, feature(doc_cfg))]

@@ -137,15 +137,16 @@ fi
 # Native Library Version Checks
 # =============================================================================
 # These checks verify that the dynamically linked C libraries in the conda
-# environment match the versions and ABI expected by the Rust FFI bindings in
-# src/*/sys.rs. A mismatch can cause silent memory corruption.
+# environment match the versions and ABI expected by the generated declarations
+# in crates/osml-*-sys/src/lib.rs. The -sys build scripts check release versions;
+# JPEG_LIB_VERSION is checked only here.
 #
 # See docs/design/native-library-ffi.md for background.
 # =============================================================================
 
 FFI_CHECK_FAILED=0
 
-# --- Expected versions (must match release.yml and sys.rs) ---
+# --- Expected versions (must match release.yml and the -sys crates) ---
 # JPEG_LIB_VERSION is the emulated IJG ABI version, NOT the libjpeg-turbo
 # release version. It is controlled by the -DWITH_JPEG8 build flag.
 # Our release workflow builds with -DWITH_JPEG8=1, so the expected ABI is 80.

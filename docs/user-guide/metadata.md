@@ -697,6 +697,9 @@ search paths without changing code. Separate multiple paths with `:` (`;` on
 Windows); directories that do not exist are skipped. The variable is read when
 a `StructureRegistry()` is created and each time `IO.open` opens or creates a
 NITF/NSIF file, so custom definitions apply to reading and writing as well.
+The variable is a Python-package setting: the Rust crate reads no environment
+variables, and Rust callers pass a registry through `OpenOptions::structures`
+instead.
 
 ```bash
 export OSML_IO_STRUCTURE_PATH="/team/shared/structures:/project/custom/structures"

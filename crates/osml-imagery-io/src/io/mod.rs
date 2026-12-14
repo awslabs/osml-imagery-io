@@ -40,9 +40,10 @@ use routing::{route, FileRoles};
 /// extension of its name (a path, or a [`ByteSource::named`] name). Use
 /// [`OpenOptions`] to give the format, open an R-set pyramid, or set roles.
 ///
-/// ```ignore
+/// ```no_run
 /// let reader = osml_imagery_io::open("image.ntf")?;
 /// let keys = reader.get_asset_keys(None, None);
+/// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 ///
 /// # Errors
@@ -59,10 +60,11 @@ pub fn open(source: impl Into<ByteSource>) -> Result<DatasetReader> {
 /// The sink is opened (a path is created or truncated) before this returns.
 /// Use [`CreateOptions`] for an R-set pyramid, roles, or strict encoding.
 ///
-/// ```ignore
+/// ```no_run
 /// use osml_imagery_io::{create, ByteSink, Format};
 ///
 /// let writer = create(ByteSink::memory(), Format::Tiff)?;
+/// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 ///
 /// # Errors
@@ -80,8 +82,9 @@ pub fn create(sink: impl Into<ByteSink>, format: Format) -> Result<DatasetWriter
 /// R-set pyramid, assembled into one dataset whose overview files appear as
 /// `image:0:overview:N` assets.
 ///
-/// ```ignore
+/// ```no_run
 /// use osml_imagery_io::{ByteSource, Format, OpenOptions, Role};
+/// # let (base, level1) = (Vec::<u8>::new(), Vec::<u8>::new());
 ///
 /// // Roles inferred from the names: image.ntf is data, image.ntf.r1 overview:1.
 /// let pyramid = OpenOptions::new()
@@ -95,6 +98,7 @@ pub fn create(sink: impl Into<ByteSink>, format: Format) -> Result<DatasetWriter
 ///     .source_with_roles(ByteSource::bytes(base), [Role::DATA])
 ///     .source_with_roles(ByteSource::bytes(level1), [Role::overview(1)])
 ///     .open()?;
+/// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 #[derive(Default)]
 pub struct OpenOptions {
@@ -122,7 +126,7 @@ impl OpenOptions {
     /// One registry may be shared by many opens; it caches each definition it
     /// parses, so sharing it also saves re-parsing.
     ///
-    /// ```ignore
+    /// ```no_run
     /// use std::sync::Arc;
     /// use osml_imagery_io::{structures::StructureRegistry, OpenOptions};
     ///
@@ -132,6 +136,7 @@ impl OpenOptions {
     ///     .structures(Arc::new(registry))
     ///     .source("image.ntf")
     ///     .open()?;
+    /// # Ok::<(), osml_imagery_io::Error>(())
     /// ```
     #[cfg(feature = "nitf")]
     #[cfg_attr(docsrs, doc(cfg(feature = "nitf")))]
@@ -299,13 +304,14 @@ fn primary_image(reader: &dyn DatasetReaderImpl) -> Option<Arc<dyn ImageAssetPro
 /// R-set pyramid, and assets keyed `image:0:overview:N` are written to the
 /// `overview:N` file.
 ///
-/// ```ignore
+/// ```no_run
 /// use osml_imagery_io::{CreateOptions, Format};
 ///
 /// let mut writer = CreateOptions::new(Format::Nitf)
 ///     .sink("out.ntf")
 ///     .sink("out.ntf.r1")
 ///     .create()?;
+/// # Ok::<(), osml_imagery_io::Error>(())
 /// ```
 pub struct CreateOptions {
     format: Format,

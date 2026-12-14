@@ -38,10 +38,26 @@ Every build job runs and uploads its artifacts; only the `publish` job is skippe
 Dispatching with `publish: true` builds *and* publishes, which is the escape hatch
 if a Release was published but the workflow needs re-running.
 
-Note that no CI job builds the `static` feature that the release wheels use, so a
-release-only compile error will not surface until this workflow runs.
-`scripts/build-static-deps.sh` followed by `scripts/build-wheel.sh` reproduces the
-same feature set locally for the host platform.
+CI (`ci.yml`) builds a statically linked wheel per OS the same way the release does
+and runs the Python suite against it, but only `release.yml` builds every release
+platform, including the cross-compiled ones. `scripts/build-static-deps.sh` followed
+by `scripts/build-wheel.sh` reproduces the release build locally for the host
+platform, and `scripts/check-wheel-symbols.sh` checks the result.
+
+## Publishing the Rust crates
+
+The four published crates (`osml-openjpeg-sys`, `osml-libjpeg-turbo-sys`,
+`osml-libtiff-sys`, then `osml-imagery-io`) share the workspace version with the
+wheel and are released together; core pins each `-sys` crate at exactly that
+version. `osml-imagery-io-py` is `publish = false`.
+
+```bash
+scripts/ci-check-packaging.sh          # package contents and dry-run publish order
+cargo publish --workspace              # Cargo >= 1.90 publishes in dependency order
+```
+
+A crates.io publish cannot be undone, only yanked, so run the packaging check
+first.
 
 ## What the Release Workflow Does
 
@@ -49,20 +65,31 @@ same feature set locally for the host platform.
    dependency order: OpenJPEG, libjpeg-turbo, libdeflate, zstd, LERC, then libtiff.
    libtiff is built last because it links the four preceding it for JPEG, Deflate, Zstd,
    and LERC tile compression.
-2. Builds abi3 wheels (Python 3.11+ stable ABI) for four platforms using `maturin`, with the C libraries linked statically through the `-sys` crates' `OSML_*_SYS_STATIC` switches.
+2. Builds abi3 wheels (Python 3.11+ stable ABI) for four platforms using `maturin`, with the C libraries linked statically through the `-sys` crates' `OSML_*_SYS_STATIC` switches, and checks each with `scripts/check-wheel-symbols.sh`.
 3. Builds an sdist (source distribution) as a fallback for platforms without pre-compiled wheels.
-4. Publishes all wheels and the sdist to PyPI via OIDC trusted publishing.
+4. Installs each wheel on the oldest and newest supported Python (3.11 and 3.15) on every platform and runs `scripts/smoke-test-wheel.py` (import and decode).
+5. Publishes all wheels and the sdist to PyPI via OIDC trusted publishing.
 
 No API tokens are used. Authentication is handled by PyPI's OIDC trusted publisher mechanism.
 
 ## Supported Platforms
 
-| Platform | Runner | Target Triple |
-|----------|--------|---------------|
+| Platform | Build runner | Target Triple |
+|----------|--------------|---------------|
 | Linux x86_64 | ubuntu-latest (manylinux_2_28) | x86_64-unknown-linux-gnu |
-| Linux aarch64 | ubuntu-latest (manylinux_2_28 + QEMU) | aarch64-unknown-linux-gnu |
-| macOS x86_64 | macos-13 | x86_64-apple-darwin |
+| Linux aarch64 | ubuntu-latest (manylinux_2_28, cross-compiled) | aarch64-unknown-linux-gnu |
+| macOS x86_64 | macos-14 (cross-compiled) | x86_64-apple-darwin |
 | macOS arm64 | macos-14 | aarch64-apple-darwin |
+
+The smoke tests run natively on `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-14`, and
+`macos-15-intel`. Windows is not supported yet.
+
+## Supported Python Versions
+
+The package supports every CPython version still maintained upstream (see
+[devguide.python.org/versions](https://devguide.python.org/versions/)): currently
+3.11 through 3.15. `requires-python`, the `pyproject.toml` classifiers, the CI test
+matrix, and the README badge must agree; see `CONTRIBUTING.md` for the policy.
 
 ## PyPI Trusted Publisher Setup
 
@@ -80,39 +107,44 @@ Until this is configured, the publish step will fail with an authentication erro
 
 ## Pinned C Library Versions
 
-The release workflow pins specific versions of each native C library for reproducible builds. These are defined as environment variables at the top of `release.yml`:
+The release workflow pins specific versions of each native C library for reproducible builds. These are defined as environment variables at the top of `release.yml`, and the same pins appear in `scripts/build-static-deps.sh` (and, for the three codec libraries, `scripts/generate-ffi-bindings.sh`; for libjpeg-turbo, LERC, and libtiff, `scripts/build-shared-deps.sh`):
 
 | Library | Version | Source |
 |---------|---------|--------|
 | OpenJPEG | 2.5.3 | [github.com/uclouvain/openjpeg](https://github.com/uclouvain/openjpeg) |
 | libjpeg-turbo | 3.1.0 | [github.com/libjpeg-turbo/libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) |
+| libdeflate | 1.25 | [github.com/ebiggers/libdeflate](https://github.com/ebiggers/libdeflate) |
+| zstd | 1.5.7 | [github.com/facebook/zstd](https://github.com/facebook/zstd) |
+| LERC | 4.1.0 | [github.com/Esri/lerc](https://github.com/Esri/lerc) |
 | libtiff | 4.7.0 | [download.osgeo.org/libtiff](https://download.osgeo.org/libtiff/) |
 
 ### Updating Library Versions
 
-> **Warning:** Updating a C library version is not a simple dependency bump. These
-> libraries are linked via hand-written FFI bindings (`src/*/sys.rs`). A version
-> change can alter struct layouts, add or remove fields, or change ABI versions,
-> causing silent memory corruption. See `docs/design/native-library-ffi.md` for the
-> full procedure and background.
+> **Note:** The Rust declarations for OpenJPEG, libjpeg-turbo, and libtiff are
+> generated by bindgen from the pinned release's headers and committed in each
+> `crates/osml-*-sys/src/lib.rs`; each `-sys` build script rejects a library
+> outside the supported major and minimum minor version. See
+> `docs/design/native-library-ffi.md` for the full procedure and background.
 
 To bump a C library version:
 
-1. Read the library's changelog for struct layout changes, ABI version bumps, or
-   removed API functions.
-2. Update the corresponding `env` variable in `.github/workflows/release.yml` (e.g.,
-   `OPENJPEG_VERSION`, `LIBJPEG_TURBO_VERSION`, `LIBTIFF_VERSION`).
-3. Update the matching package version in `environment.yml` so local development
-   uses the same version.
-4. Rebuild the conda environment: `conda env update -f environment.yml`.
-5. Run the FFI struct verification procedure described in
-   `docs/design/native-library-ffi.md` to confirm all `sizeof()` and `offsetof()`
-   values match between C and Rust.
-6. Fix any struct mismatches in `src/*/sys.rs` and update compile-time size assertions.
-7. Run the full test suite (`cargo test`, `maturin develop`, `pytest`).
-8. Test by pushing a tag to a fork or using `workflow_dispatch` if enabled.
-9. Commit the version bump together with any FFI struct changes.
-
-For libjpeg-turbo specifically, check `JPEG_LIB_VERSION` in the new version's
-`jconfig.h` — this controls which fields exist in the compress/decompress structs.
-See `docs/design/native-library-ffi.md` for details.
+1. Read the library's changelog for removed or changed declarations and new
+   required dependencies. For libjpeg-turbo, check that the build still passes
+   `-DWITH_JPEG8=1` (`JPEG_LIB_VERSION = 80`).
+2. Update the version in `.github/workflows/release.yml`,
+   `scripts/build-static-deps.sh`, and, where the library appears,
+   `scripts/build-shared-deps.sh` and `scripts/generate-ffi-bindings.sh`. If the
+   minimum supported version changes, also update `MIN_MINOR` (or the major) in the
+   `-sys` crate's `build.rs` and README.
+3. Rebuild the pinned libraries and regenerate the declarations:
+   `scripts/build-static-deps.sh`, then `scripts/generate-ffi-bindings.sh all`.
+   Review the diff of each `src/lib.rs` and adapt core's `ffi.rs` wrappers to any
+   change in what they call.
+4. Refresh the bundled license texts from the new release tarball: the `-sys`
+   crate's `LICENSE-*` copies (and `README.ijg` for libjpeg-turbo), and the
+   wheel's third-party license files.
+5. Run the full test suite (`cargo test`, `maturin develop`, `pytest`), then
+   `scripts/build-wheel.sh` and `scripts/check-wheel-symbols.sh`.
+6. Exercise the release build with `gh workflow run release.yml` (no publish).
+7. Commit the version bump together with the regenerated declarations and any
+   wrapper changes.

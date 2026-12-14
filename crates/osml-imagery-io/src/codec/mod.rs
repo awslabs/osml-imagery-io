@@ -12,13 +12,18 @@
 //!   serializable [`CodecConfig`]. [`decode_tile`] turns it plus one chunk's bytes into
 //!   pixels.
 //!
-//! ```ignore
+//! ```no_run
+//! # use osml_imagery_io::{codec, ImageAssetProvider};
+//! # fn fetch(_: &[std::ops::Range<u64>]) -> Vec<u8> { Vec::new() }
+//! # fn run(image: &dyn ImageAssetProvider) -> osml_imagery_io::Result<()> {
 //! let index = image.tile_index().expect("file-backed");
 //! let config = image.codec_config().expect("decodable");
 //! for (key, location) in index.iter() {
 //!     let bytes = fetch(location.ranges());        // caller-side I/O
 //!     let pixels = codec::decode_tile(&config, &bytes)?;
 //! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Chunks and the band axis
@@ -257,6 +262,16 @@ impl TileIndex {
 ///
 /// `bytes` is the chunk's [`ChunkLocation`] ranges appended in order. The result is a
 /// `[bands, rows, cols]` tensor; see the [module docs](self) for its extent.
+///
+/// # Trust
+///
+/// `config` is trusted input. Decoding allocates the block size the config
+/// declares before it reads `bytes`, so a hostile config (for example a
+/// [`CodecConfig::from_bytes`] token from an untrusted index) can request an
+/// arbitrarily large allocation and abort the process. Build configs from
+/// [`codec_config`](crate::ImageAssetProvider::codec_config) or accept tokens only
+/// from sources you trust. `bytes` may be untrusted: malformed chunk data is an
+/// error, not a crash.
 ///
 /// # Errors
 ///

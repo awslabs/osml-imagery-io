@@ -6,6 +6,7 @@ Technical design documentation for osml-imagery-io internals.
 :maxdepth: 2
 
 api-design
+rust-crate-api
 zarr-codec-design
 remote-range-read
 parser-design

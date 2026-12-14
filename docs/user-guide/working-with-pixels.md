@@ -38,6 +38,11 @@ conversion. The NumPy dtype is selected automatically based on the image's pixel
 type — an 8-bit unsigned image produces a `uint8` array, a 16-bit signed image produces
 `int16`, a 32-bit float produces `float32`, and so on.
 
+`get_block()` and `read_window()` return their arrays without copying: the array is a
+writable, C-contiguous view of the decoded buffer, and its `base` is an object that
+owns that buffer. Each call returns a new, independent buffer, so modifying one array
+never affects another or the file.
+
 Each array has shape `(bands, rows, cols)` — a channels-first (CHW) layout. This
 matches the convention used by PyTorch and many deep learning pipelines, where a batch
 of images is shaped `(N, C, H, W)`. Channels-first ordering is also convenient for
@@ -76,6 +81,31 @@ with IO.open(["image.ntf"], "r") as dataset:
     # Or convert to a PIL Image for further manipulation
     pil_image = Image.fromarray(block_hwc)
 ```
+
+### Sharing Arrays with ML Frameworks (DLPack)
+
+NumPy arrays implement the [DLPack](https://dmlc.github.io/dlpack/latest/) protocol
+(`__dlpack__`), so frameworks that accept DLPack take a block without copying it:
+
+```python
+import torch
+
+block = image.get_block(0, 0)
+tensor = torch.from_dlpack(block)   # shares the block's buffer; no copy
+```
+
+In the other direction, `set_block()` and `set_full_image()` accept any object that
+implements `__dlpack__`: NumPy arrays (contiguous or not), PyTorch tensors, JAX arrays,
+and so on. A GPU tensor is copied to the host first. The data is copied once into the
+image, so you can refill and pass the same array for every block.
+
+```python
+gpu_block = torch.rand(3, 256, 256, device="cuda")
+provider.set_block(0, 0, gpu_block)   # copied to the host, then stored
+```
+
+The dtype must match the provider's `pixel_type`, and the array must be channels-first.
+For a one-band image, a `(rows, cols)` array is accepted as well as `(1, rows, cols)`.
 
 ## Creating an Image from Scratch
 

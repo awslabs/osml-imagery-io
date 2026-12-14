@@ -283,6 +283,12 @@ impl CodecConfig {
 
     /// Parses a token written by [`to_bytes`](Self::to_bytes).
     ///
+    /// Parsing validates the token's structure, not the sizes it declares: a
+    /// well-formed token may describe an enormous block, and
+    /// [`decode_tile`](crate::codec::decode_tile) allocates what it declares. Treat
+    /// tokens as trusted input (see [`decode_tile`'s *Trust*
+    /// section](crate::codec::decode_tile#trust)).
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::InvalidData`](crate::ErrorKind::InvalidData) if `b` is not a
