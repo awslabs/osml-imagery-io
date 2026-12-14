@@ -7,7 +7,11 @@ import asyncio
 import base64
 
 import pytest
-from aws.osml.io.zarr_codecs import TiffTileCodec
+
+# zarr_codecs needs the zarr extra; without it these tests skip.
+pytest.importorskip("zarr", minversion="3.0")
+
+from aws.osml.io.zarr_codecs import TiffTileCodec  # noqa: E402
 
 # Non-default config values used across round-trip tests
 JPEG_TABLES_BYTES = b"\xff\xd8\xff\xdb\x00\x43\x00\x08\xff\xd9"

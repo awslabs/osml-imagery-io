@@ -20,12 +20,17 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: GIS",
 ]
 
+# The numpy floor is the oldest release with wheels for the oldest supported
+# Python (3.11); CI's min-versions job installs exactly this version.
 dependencies = [
-    "numpy>=1.22",
+    "numpy>=1.23.2",
 ]
 
 # Extras are user-facing features. Developer tooling lives in

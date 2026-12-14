@@ -212,6 +212,7 @@ class TestProperty7EndToEndDecodeEquivalence:
     @pbt_settings
     def test_prop_7_end_to_end_nc(self, image_tuple):
         """Feature: zarr-codec-plugins, Property 7: End-to-end decode equivalence (NC)"""
+        pytest.importorskip("virtualizarr", minversion="2.0")
         import json
         import tempfile
         from pathlib import Path

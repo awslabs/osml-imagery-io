@@ -16,7 +16,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 from aws.osml.io import IO
-from aws.osml.io.zarr_codecs import decode_jbp_block, decode_jpeg2000, decode_tiff_tile
+
+# zarr_codecs needs the zarr extra; without it these tests skip.
+pytest.importorskip("zarr", minversion="3.0")
+
+from aws.osml.io.zarr_codecs import decode_jbp_block, decode_jpeg2000, decode_tiff_tile  # noqa: E402
 
 DATA = Path("data/unit")
 IMODE_S = DATA / "nitf21-20x12-3band-16bit-nc-imode-s.ntf"

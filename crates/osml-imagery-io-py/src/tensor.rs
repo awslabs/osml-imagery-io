@@ -156,9 +156,14 @@ pub(crate) fn import_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<Imported> {
         _ => match call_dlpack(obj) {
             Ok(c) => (c, false),
             // numpy refuses some exports (a read-only array over a legacy capsule,
-            // non-native byte order); one binding-made copy is exclusive, so it is
-            // stored as-is and the caller still pays a single copy.
-            Err(e) if e.is_instance_of::<PyBufferError>(py) && is_ndarray(obj) => {
+            // non-native byte order): numpy 2 raises BufferError, numpy 1.x
+            // TypeError. One binding-made copy is exclusive, so it is stored as-is
+            // and the caller still pays a single copy.
+            Err(e)
+                if (e.is_instance_of::<PyBufferError>(py)
+                    || e.is_instance_of::<PyTypeError>(py))
+                    && is_ndarray(obj) =>
+            {
                 let copy = native_contiguous_copy(obj)?;
                 (call_dlpack(&copy)?, true)
             }

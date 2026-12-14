@@ -8,7 +8,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from aws.osml.io.zarr_codecs import (
+
+# zarr_codecs needs the zarr extra; without it these tests skip.
+pytest.importorskip("zarr", minversion="3.0")
+
+from aws.osml.io.zarr_codecs import (  # noqa: E402
     DtedTileCodec,
     JbpBlockCodec,
     Jpeg2000Codec,

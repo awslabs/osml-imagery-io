@@ -519,8 +519,9 @@ def _write_parquet_record(path: Path, references: dict, record_size: int) -> Non
 
     Built with ``pyarrow`` alone, like the library's writer: this project declares no
     ``pandas`` dependency and imports it nowhere, so a test helper must not either.
+    Without pyarrow (the zarr extra) the calling test skips.
     """
-    import pyarrow as pa
+    pa = pytest.importorskip("pyarrow")
     import pyarrow.parquet as pq
 
     paths = np.full(record_size, None, dtype="O")
@@ -772,7 +773,7 @@ class TestParquetReferenceDirectory:
         pyarrow-only, so the *column type* is reproduced directly instead — which
         also drops the fastparquet dependency from the test.
         """
-        import pyarrow as pa
+        pa = pytest.importorskip("pyarrow")
         import pyarrow.parquet as pq
 
         src, content = data_file

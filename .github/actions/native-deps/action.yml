@@ -1,0 +1,60 @@
+name: Native libraries
+description: >
+  Install the C libraries the osml-*-sys crates link dynamically through
+  pkg-config: libjpeg-turbo >= 3.1, libtiff >= 4.7 (with LERC), and
+  OpenJPEG >= 2.5. Ubuntu 24.04 ships libjpeg-turbo 2.1 and libtiff 4.5, and
+  Homebrew's libtiff has no LERC, so those three come from
+  scripts/build-shared-deps.sh (cached); OpenJPEG and libtiff's other codec
+  libraries come from the system package manager.
+
+runs:
+  using: composite
+  steps:
+    - name: Install system packages (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          cmake nasm pkg-config libopenjp2-7-dev \
+          libdeflate-dev libzstd-dev liblzma-dev zlib1g-dev
+
+    - name: Install system packages (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      # cmake ships with the runner image; installing it through brew as well
+      # can fail on the link step.
+      run: brew install nasm pkgconf openjpeg libdeflate zstd xz
+
+    - name: Cache key
+      id: key
+      shell: bash
+      # The libraries link the image's libdeflate, zstd, and liblzma, so a new
+      # OS image (ubuntu24, macos14, ...) rebuilds them.
+      run: echo "image=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore libjpeg-turbo, LERC, libtiff
+      id: cache
+      uses: actions/cache@v4
+      with:
+        # Fixed path: macOS install names are absolute paths into the prefix.
+        path: ~/osml-shared-deps
+        key: shared-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.image }}-${{ hashFiles('scripts/build-shared-deps.sh') }}
+
+    - name: Build libjpeg-turbo, LERC, libtiff
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: scripts/build-shared-deps.sh ~/osml-shared-deps
+
+    - name: Point pkg-config and the loader at them
+      shell: bash
+      run: |
+        prefix="$HOME/osml-shared-deps"
+        echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+        if [[ "$RUNNER_OS" == "Linux" ]]; then
+          echo "LD_LIBRARY_PATH=$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        fi
+        export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        for pc in libturbojpeg libjpeg libtiff-4 libopenjp2; do
+          echo "$pc $(pkg-config --modversion "$pc")"
+        done

@@ -7,6 +7,8 @@
 # Usage:
 #   scripts/build-wheel.sh              # Release wheel for the host platform
 #   scripts/build-wheel.sh --debug      # Debug wheel (faster compile, larger)
+#   scripts/build-wheel.sh [--debug] -- <maturin build args>
+#                                       # e.g. -- --compatibility linux
 #
 # Output: target/wheels/*.whl
 
@@ -39,6 +41,12 @@ fi
 PROFILE="--release"
 if [[ "${1:-}" == "--debug" ]]; then
     PROFILE=""
+    shift
+fi
+EXTRA_ARGS=()
+if [[ "${1:-}" == "--" ]]; then
+    shift
+    EXTRA_ARGS=("$@")
 fi
 
 # ---------------------------------------------------------------------------
@@ -67,7 +75,7 @@ echo "  OSML_LIBJPEG_TURBO_SYS_LIB_DIR=$OSML_LIBJPEG_TURBO_SYS_LIB_DIR"
 echo "  OSML_LIBTIFF_SYS_LIB_DIR=$OSML_LIBTIFF_SYS_LIB_DIR"
 echo ""
 
-maturin build $PROFILE --features extension-module
+maturin build $PROFILE --features extension-module ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 echo ""
 echo "Wheel(s) built:"
