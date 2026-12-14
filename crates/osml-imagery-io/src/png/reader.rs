@@ -42,6 +42,36 @@ impl std::fmt::Debug for PNGDatasetReader {
     }
 }
 
+/// Deflate's largest expansion: in a dynamic-Huffman block a 258-byte match can
+/// cost as little as two bits (a 1-bit length code and a 1-bit distance code), so
+/// a byte of input inflates to at most 1032 bytes.
+const DEFLATE_MAX_RATIO: usize = 1032;
+
+/// How much `Transformations::EXPAND` can grow inflated scanlines: a 1-bit gray
+/// sample becomes one byte (8×), and a `tRNS` chunk adds an alpha byte (16×).
+const EXPAND_MAX_RATIO: usize = 16;
+
+/// The most pixel bytes a PNG of `file_len` bytes can decode to: every byte of the
+/// file inflating at deflate's maximum ratio, plus a small allowance. Scanline
+/// filter bytes only make the real bound tighter.
+fn max_inflated_len(file_len: usize) -> usize {
+    file_len
+        .saturating_mul(DEFLATE_MAX_RATIO)
+        .saturating_add(4096)
+}
+
+/// Rejects an IHDR whose decoded size the file's IDAT data cannot hold, before the
+/// output buffer is allocated from the header's claimed dimensions.
+fn check_output_size(buf_size: usize, max_output: usize) -> Result<(), CodecError> {
+    if buf_size > max_output {
+        return Err(CodecError::InvalidFormat(format!(
+            "PNG header claims {buf_size} bytes of pixels, more than the file's \
+             compressed data can hold (at most {max_output})"
+        )));
+    }
+    Ok(())
+}
+
 impl PNGDatasetReader {
     /// Construct from an `OwnedBuffer`.
     ///
@@ -66,6 +96,7 @@ impl PNGDatasetReader {
 
         let cursor = Cursor::new(data);
         let mut decoder = png::Decoder::new(cursor);
+        let max_output = max_inflated_len(data.len());
 
         // For indexed images we want raw palette indices (no EXPAND).
         // For sub-byte grayscale we want EXPAND to unpack to 1 byte/sample.
@@ -106,6 +137,7 @@ impl PNGDatasetReader {
             let buf_size = reader2
                 .output_buffer_size()
                 .ok_or_else(|| CodecError::Decode("PNG image too large to decode".to_string()))?;
+            check_output_size(buf_size, max_output.saturating_mul(EXPAND_MAX_RATIO))?;
             let mut buf = vec![0u8; buf_size];
             let out_info = reader2
                 .next_frame(&mut buf)
@@ -116,6 +148,7 @@ impl PNGDatasetReader {
             let buf_size = reader
                 .output_buffer_size()
                 .ok_or_else(|| CodecError::Decode("PNG image too large to decode".to_string()))?;
+            check_output_size(buf_size, max_output)?;
             let mut buf = vec![0u8; buf_size];
             let out_info = reader
                 .next_frame(&mut buf)
@@ -482,6 +515,44 @@ mod tests {
             }
             other => panic!("Expected InvalidFormat, got: {:?}", other),
         }
+    }
+
+    /// Found by fuzzing: a 127-byte file whose IHDR claims 233 × 16,777,240 8-bit
+    /// gray pixels made `from_buffer` allocate 3.9 GB before decoding. (The IHDR
+    /// CRC is corrected here; the `png` crate skips CRC checks in fuzz builds.)
+    #[test]
+    fn test_header_larger_than_its_data_is_rejected_before_allocating() {
+        let data: [u8; 127] = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0xe9, 0x01, 0x00, 0x00, 0x18, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x2d, 0xe9, 0x91, 0xc0, 0x00, 0x00, 0x00, 0x84, 0x49, 0x44, 0x41, 0x54, 0x6e,
+            0x9c, 0x75, 0x90, 0xd1, 0x06, 0x80, 0x40, 0x10, 0x45, 0xbb, 0x97, 0x99, 0xda, 0xae,
+            0xdd, 0x7d, 0xda, 0x63, 0xc6, 0x99, 0xeb, 0xc6, 0x91, 0x37, 0x2f, 0xf9, 0xbe, 0xf1,
+            0xe2, 0x92, 0x33, 0x42, 0xf3, 0x2d, 0x7c, 0x01, 0x37, 0x3b, 0x14, 0x30, 0xb3, 0x43,
+            0x01, 0x35, 0x3b, 0x14, 0x70, 0xb1, 0x3b, 0xec, 0x79, 0x16, 0x2a, 0x71, 0x0d, 0x95,
+            0xd8, 0x8a, 0xf8, 0x4b, 0x4c, 0xd9, 0xa1, 0xf0, 0x00, 0xea, 0xdc, 0x1d, 0x74, 0x59,
+            0xf7, 0xbe, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+            0x82,
+        ];
+        let Err(err) = PNGDatasetReader::from_buffer(OwnedBuffer::from_vec(data.to_vec())) else {
+            panic!("a header larger than its data was accepted");
+        };
+        assert!(err.to_string().contains("compressed data"), "{err}");
+    }
+
+    #[test]
+    fn test_highly_compressible_image_is_within_the_size_bound() {
+        // 1024×1024 zeros deflate to ~1 KB, far past 1:1 but within deflate's bound.
+        let pixels = vec![0u8; 1024 * 1024];
+        let data = make_png(
+            1024,
+            1024,
+            png::ColorType::Grayscale,
+            png::BitDepth::Eight,
+            &pixels,
+        );
+        assert!(data.len() * 100 < pixels.len());
+        PNGDatasetReader::from_buffer(OwnedBuffer::from_vec(data)).unwrap();
     }
 
     // =========================================================================

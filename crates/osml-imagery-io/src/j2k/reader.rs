@@ -322,9 +322,21 @@ impl J2KDatasetReader {
                 let is_signed = (ssiz & 0x80) != 0;
                 let bits_per_component = (ssiz & 0x7F) + 1;
 
+                // ISO/IEC 15444-1 Table A.9: the image area is Xsiz − XOsiz by
+                // Ysiz − YOsiz, so the origin must lie inside the reference grid.
+                let (Some(width), Some(height)) = (
+                    xsiz.checked_sub(xosiz).filter(|&w| w > 0),
+                    ysiz.checked_sub(yosiz).filter(|&h| h > 0),
+                ) else {
+                    return Err(CodecError::InvalidFormat(format!(
+                        "Not a valid JPEG 2000 file: SIZ image origin ({xosiz}, {yosiz}) \
+                         is not inside the {xsiz}x{ysiz} reference grid"
+                    )));
+                };
+
                 return Ok(SizMarkerInfo {
-                    width: xsiz - xosiz,
-                    height: ysiz - yosiz,
+                    width,
+                    height,
                     num_components: csiz as u32,
                     bits_per_component,
                     is_signed,
@@ -572,6 +584,22 @@ mod tests {
         let data = [0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x10];
         let result = J2KDatasetReader::parse_siz_marker(&data);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_siz_marker_rejects_origin_outside_grid() {
+        // Found by fuzzing: Xsiz − XOsiz underflowed. SOC + SIZ (Lsiz 41, 1 component).
+        for (xsiz, xosiz) in [(10u32, 20u32), (10, 10)] {
+            let mut data = vec![0xFF, 0x4F, 0xFF, 0x51, 0x00, 41, 0x00, 0x00];
+            for v in [xsiz, 16, xosiz, 0, 16, 16, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            data.extend_from_slice(&[0x00, 0x01, 0x07, 0x01, 0x01]);
+            let Err(err) = J2KDatasetReader::parse_siz_marker(&data) else {
+                panic!("an origin outside the grid was accepted");
+            };
+            assert!(err.to_string().contains("reference grid"), "{err}");
+        }
     }
 
     #[test]

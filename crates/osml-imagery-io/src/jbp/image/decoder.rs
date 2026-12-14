@@ -87,10 +87,20 @@ pub(crate) fn swap_be_to_ne_into(src: &[u8], dst: &mut [u8], width: usize) {
         dst.copy_from_slice(src);
         return;
     }
-    for (d, s) in dst.chunks_exact_mut(width).zip(src.chunks_exact(width)) {
-        for (i, b) in s.iter().rev().enumerate() {
-            d[i] = *b;
+    // One loop per width, through fixed-size arrays: with a compile-time element
+    // size the compiler vectorizes the swap, which a byte loop over a runtime
+    // `width` does not (about 2x slower on large blocks).
+    fn swap<const N: usize>(src: &[u8], dst: &mut [u8]) {
+        for (d, s) in dst.chunks_exact_mut(N).zip(src.chunks_exact(N)) {
+            let mut v: [u8; N] = s.try_into().expect("chunks_exact yields N bytes");
+            v.reverse();
+            d.copy_from_slice(&v);
         }
+    }
+    match width {
+        2 => swap::<2>(src, dst),
+        4 => swap::<4>(src, dst),
+        _ => swap::<8>(src, dst),
     }
 }
 
@@ -288,5 +298,37 @@ pub fn create_block_decoder(
             "Unsupported compression type: '{}'. Supported: NC, NM, C3, M3, I1, C8, M8, CD, MD.",
             ic_trimmed
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_into_matches_the_allocating_swap_for_every_width() {
+        let src: Vec<u8> = (0..48u8).collect();
+        for width in [1, 2, 4, 8] {
+            let mut dst = vec![0u8; src.len()];
+            swap_be_to_ne_into(&src, &mut dst, width);
+            assert_eq!(dst, swap_be_to_ne(&src, width), "width {width}");
+        }
+        // Widths that are not a scalar size copy unchanged.
+        let mut dst = vec![0u8; src.len()];
+        swap_be_to_ne_into(&src, &mut dst, 3);
+        assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn swap_into_reads_big_endian_values() {
+        let mut dst = [0u8; 8];
+        swap_be_to_ne_into(&0x0102_0304_0506_0708u64.to_be_bytes(), &mut dst, 8);
+        assert_eq!(u64::from_ne_bytes(dst), 0x0102_0304_0506_0708);
+        swap_be_to_ne_into(&[0xAB, 0xCD, 0x12, 0x34, 0, 1, 0xFF, 0xFE], &mut dst, 2);
+        let halves: Vec<u16> = dst
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(halves, [0xABCD, 0x1234, 0x0001, 0xFFFE]);
     }
 }

@@ -231,8 +231,16 @@ impl ImageAssetProvider for J2KImageAssetProvider {
             .into());
         }
 
-        // Compute tile index (row-major order)
-        let tile_index = block_row * self.num_tiles_x + block_col;
+        // Compute tile index (row-major order). Checked: a hostile SIZ can declare
+        // a grid whose indices overflow; Isot is 16 bits anyway.
+        let tile_index = block_row
+            .checked_mul(self.num_tiles_x)
+            .and_then(|i| i.checked_add(block_col))
+            .ok_or(CodecError::InvalidBlockCoordinates(
+                block_row,
+                block_col,
+                resolution_level,
+            ))?;
 
         // Decode the tile from the shared buffer (zero-copy slice)
         let params = J2KDecodeParams { resolution_level };

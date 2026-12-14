@@ -9,7 +9,7 @@ use super::common;
 const ROWS: u32 = 1201;
 const COLS: u32 = 1201;
 
-fn synthetic_dted() -> Vec<u8> {
+pub fn synthetic_dted() -> Vec<u8> {
     let pixels: Vec<u8> = (0..(ROWS * COLS) as usize)
         .map(|i| {
             let x = (i % COLS as usize) as i16;
