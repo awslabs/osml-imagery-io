@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish wheels to PyPI"
+        description: "Publish wheels to PyPI and crates to crates.io"
         type: boolean
         default: false
 
@@ -486,3 +486,31 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+
+  # ---------------------------------------------------------------------------
+  # Publish the -sys crates and the core crate to crates.io via OIDC trusted
+  # publishing. The bindings crate is publish = false. Each crate needs a
+  # trusted publisher on crates.io for this repo, release.yml, and the
+  # release environment.
+  # ---------------------------------------------------------------------------
+  publish-crates:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-24.04
+    needs: [macos, linux, smoke, sdist]
+    permissions:
+      contents: read
+      id-token: write
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      # cargo publish builds each crate before uploading it, and the -sys
+      # build scripts need the C libraries through pkg-config.
+      - uses: ./.github/actions/native-deps
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      # Cargo >= 1.90 publishes the workspace in dependency order: the -sys
+      # crates before osml-imagery-io.
+      - run: cargo publish --workspace --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
