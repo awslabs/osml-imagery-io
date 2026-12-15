@@ -71,7 +71,9 @@ publish="$(cargo metadata --no-deps --format-version 1 \
 target_dir="$(cargo metadata --no-deps --format-version 1 \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 rm -rf "$target_dir/package/tmp-registry"
-cargo publish --workspace --dry-run --allow-dirty 2>&1 | tee "$tmp/publish.log"
+# --color never: CI sets CARGO_TERM_COLOR=always, and the escape codes around
+# "Packaging" would make the grep below match nothing.
+cargo publish --workspace --dry-run --allow-dirty --color never 2>&1 | tee "$tmp/publish.log"
 order="$(grep -oE '^ *Packaging [a-z0-9-]+' "$tmp/publish.log" | awk '{print $2}')"
 echo "Publish order: $(echo $order)"
 core_pos="$(echo "$order" | grep -nx "$CORE" | cut -d: -f1)"
