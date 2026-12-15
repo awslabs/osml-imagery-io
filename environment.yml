@@ -16,7 +16,7 @@ dependencies:
   - numpy>=1.23.2
 
   # Native libraries for image codec support
-  - openjpeg>=2.5  # JPEG 2000 codec (libopenjp2)
+  - openjpeg>=2.5.3  # JPEG 2000 codec (libopenjp2); older 2.5 releases crash in the encoder
 
   # Build tools (maturin from conda-forge — needed before `maturin develop`)
   - maturin>=1.7

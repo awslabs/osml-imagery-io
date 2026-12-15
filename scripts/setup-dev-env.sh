@@ -153,6 +153,7 @@ FFI_CHECK_FAILED=0
 EXPECTED_JPEG_LIB_VERSION=80
 EXPECTED_OPENJPEG_MAJOR=2
 EXPECTED_OPENJPEG_MINOR=5
+MIN_OPENJPEG_BUILD=3  # osml-openjpeg-sys requires >= 2.5.3
 
 check_native_libs() {
     local include_dir=""
@@ -207,7 +208,10 @@ check_native_libs() {
         opj_build=$(grep '#define OPJ_VERSION_BUILD' "$opj_config" 2>/dev/null | awk '{print $3}')
 
         if [ -n "$opj_major" ] && [ -n "$opj_minor" ]; then
-            if [ "$opj_major" -eq "$EXPECTED_OPENJPEG_MAJOR" ] && [ "$opj_minor" -eq "$EXPECTED_OPENJPEG_MINOR" ]; then
+            if [ "$opj_major" -eq "$EXPECTED_OPENJPEG_MAJOR" ] && [ "$opj_minor" -eq "$EXPECTED_OPENJPEG_MINOR" ] \
+                && [ "${opj_build:-0}" -lt "$MIN_OPENJPEG_BUILD" ]; then
+                echo_warning "OpenJPEG ${opj_major}.${opj_minor}.${opj_build:-0} is too old; osml-openjpeg-sys requires ${EXPECTED_OPENJPEG_MAJOR}.${EXPECTED_OPENJPEG_MINOR}.${MIN_OPENJPEG_BUILD} or newer"
+            elif [ "$opj_major" -eq "$EXPECTED_OPENJPEG_MAJOR" ] && [ "$opj_minor" -eq "$EXPECTED_OPENJPEG_MINOR" ]; then
                 echo_success "OpenJPEG ${opj_major}.${opj_minor}.${opj_build:-0}"
             else
                 echo_warning "OpenJPEG ${opj_major}.${opj_minor}.${opj_build:-0} (expected ${EXPECTED_OPENJPEG_MAJOR}.${EXPECTED_OPENJPEG_MINOR}.x)"

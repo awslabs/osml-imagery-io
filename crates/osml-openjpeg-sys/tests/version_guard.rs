@@ -50,18 +50,19 @@ fn parses_versions() {
 }
 
 #[test]
-fn guard_accepts_pinned_major_with_newer_minor() {
-    assert!(check_version(v(2, 5, 0), "t").is_ok());
+fn guard_accepts_pinned_major_from_the_minimum() {
+    assert!(check_version(v(2, 5, 3), "t").is_ok());
     assert!(check_version(v(2, 5, 4), "t").is_ok());
+    assert!(check_version(v(2, 6, 0), "t").is_ok());
     assert!(check_version(v(2, 9, 0), "t").is_ok());
 }
 
 #[test]
-fn guard_rejects_older_minor_and_other_majors() {
-    for bad in [v(2, 4, 0), v(1, 9, 9), v(3, 0, 0)] {
+fn guard_rejects_older_releases_and_other_majors() {
+    for bad in [v(2, 5, 0), v(2, 5, 2), v(2, 4, 9), v(1, 9, 9), v(3, 0, 0)] {
         let err = check_version(bad, "source").unwrap_err();
         assert!(err.contains(&bad.to_string()), "{err}");
-        assert!(err.contains("2.x with x >= 5"), "{err}");
+        assert!(err.contains("requires OpenJPEG 2.5.3 or newer"), "{err}");
     }
 }
 

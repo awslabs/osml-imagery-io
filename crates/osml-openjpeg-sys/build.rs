@@ -9,8 +9,10 @@
 //! | `OSML_OPENJPEG_SYS_INCLUDE_DIR` | The directory holding `openjpeg.h` and `opj_config.h`; its version macros are what the version guard reads |
 //! | `OSML_OPENJPEG_SYS_STATIC=1` | Link `libopenjp2.a` statically; requires `_LIB_DIR` |
 //!
-//! **Version guard.** The committed declarations were generated from OpenJPEG
-//! 2.5 headers, so the found library must be major 2, minor ≥ 5. The version
+//! **Version guard.** The found library must be OpenJPEG 2.5.3 or newer within
+//! major 2. The committed declarations were generated from the 2.5.3 headers
+//! (their API is 2.5's), and earlier 2.5 releases crash in the encoder: TLM
+//! writing segfaults before 2.5.3 (uclouvain/openjpeg#1538). The version
 //! comes from `_INCLUDE_DIR/opj_config.h` when set, otherwise from
 //! `_LIB_DIR/pkgconfig/libopenjp2.pc` (read as a file) in `_LIB_DIR` mode, or
 //! from `pkg-config --modversion`. A build that cannot determine the version
@@ -31,6 +33,7 @@ pub const PKG_CONFIG_NAME: &str = "libopenjp2";
 pub const VERSION_HEADER: &str = "opj_config.h";
 pub const REQUIRED_MAJOR: u32 = 2;
 pub const MIN_MINOR: u32 = 5;
+pub const MIN_PATCH: u32 = 3;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -143,15 +146,16 @@ pub fn pc_file_version(pc_file: &Path) -> Result<Version, String> {
         .ok_or_else(|| format!("{} has no parsable Version: field", pc_file.display()))
 }
 
-/// The guard: the pinned major, and at least the pinned minor.
+/// The guard: the pinned major, and at least the pinned minor and patch.
 pub fn check_version(version: Version, source: &str) -> Result<(), String> {
-    if version.major == REQUIRED_MAJOR && version.minor >= MIN_MINOR {
+    if version.major == REQUIRED_MAJOR && (version.minor, version.patch) >= (MIN_MINOR, MIN_PATCH) {
         return Ok(());
     }
     Err(format!(
-        "found OpenJPEG {version} ({source}), but these bindings were generated for \
-         OpenJPEG {REQUIRED_MAJOR}.x with x >= {MIN_MINOR}. Install OpenJPEG \
-         {REQUIRED_MAJOR}.{MIN_MINOR} or newer within major {REQUIRED_MAJOR}, or point \
+        "found OpenJPEG {version} ({source}), but this crate requires OpenJPEG \
+         {REQUIRED_MAJOR}.{MIN_MINOR}.{MIN_PATCH} or newer within major {REQUIRED_MAJOR} \
+         (earlier 2.5 releases crash in the encoder). Install OpenJPEG \
+         {REQUIRED_MAJOR}.{MIN_MINOR}.{MIN_PATCH} or newer, or point \
          {ENV_PREFIX}_LIB_DIR / {ENV_PREFIX}_INCLUDE_DIR at one"
     ))
 }
@@ -330,9 +334,10 @@ fn pkg_config(args: &[&str]) -> Result<String, String> {
     let not_found = |detail: String| {
         format!(
             "could not find {PKG_CONFIG_NAME} with pkg-config ({detail}). Install the OpenJPEG \
-             {REQUIRED_MAJOR}.{MIN_MINOR}+ development package and pkg-config (macOS: `brew install \
-             openjpeg pkg-config`; Debian/Ubuntu: `apt-get install libopenjp2-7-dev pkg-config`), \
-             or set {ENV_PREFIX}_LIB_DIR and {ENV_PREFIX}_INCLUDE_DIR"
+             {REQUIRED_MAJOR}.{MIN_MINOR}.{MIN_PATCH}+ development package and pkg-config (macOS: \
+             `brew install openjpeg pkg-config`; Ubuntu 24.04 and Debian 12 ship 2.5.0, so build \
+             {REQUIRED_MAJOR}.{MIN_MINOR}.{MIN_PATCH} from source there), or set \
+             {ENV_PREFIX}_LIB_DIR and {ENV_PREFIX}_INCLUDE_DIR"
         )
     };
     let output = Command::new(&program)

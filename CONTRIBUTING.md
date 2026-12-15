@@ -60,9 +60,9 @@ core (no Python), `crates/osml-imagery-io-py` the PyO3 bindings that maturin bui
 and `crates/osml-openjpeg-sys`, `crates/osml-libjpeg-turbo-sys`, and
 `crates/osml-libtiff-sys` the raw declarations for the three C libraries. Local
 builds link those libraries dynamically, found with pkg-config. Outside conda, install
-the development packages for libtiff >= 4.7, OpenJPEG >= 2.5, and libjpeg-turbo >= 3.1;
-`scripts/build-shared-deps.sh [PREFIX]` builds the pinned libjpeg-turbo, LERC, and
-libtiff where the system's are too old. If a test binary fails with
+the development packages for libtiff >= 4.7, OpenJPEG >= 2.5.3, and libjpeg-turbo >= 3.1;
+`scripts/build-shared-deps.sh [PREFIX]` builds the pinned OpenJPEG, libjpeg-turbo,
+LERC, and libtiff where the system's are too old. If a test binary fails with
 `Library not loaded`, prefix the command with
 `DYLD_LIBRARY_PATH="${CONDA_PREFIX}/lib"` (macOS) or set `LD_LIBRARY_PATH` (Linux).
 

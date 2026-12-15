@@ -33,8 +33,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      # libjpeg-turbo >= 3.1, libtiff >= 4.7, OpenJPEG >= 2.5 for the -sys crates'
-      # version guards (Ubuntu's own libjpeg-turbo and libtiff are too old).
+      # libjpeg-turbo >= 3.1, libtiff >= 4.7, OpenJPEG >= 2.5.3 for the -sys crates'
+      # version guards (Ubuntu's own copies of all three are too old).
       - name: Install system libraries
         uses: ./.github/actions/native-deps
 

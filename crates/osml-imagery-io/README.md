@@ -130,7 +130,7 @@ its parser and its native library:
 | Feature | Gates | Native library |
 |---|---|---|
 | `tiff` | TIFF/GeoTIFF/COG reader and writer | libtiff ≥ 4.7 (and libjpeg-turbo for JPEG-in-TIFF) |
-| `jpeg2000` | JPEG 2000 codestreams and JP2; NITF `IC=C8/M8` | OpenJPEG ≥ 2.5 |
+| `jpeg2000` | JPEG 2000 codestreams and JP2; NITF `IC=C8/M8` | OpenJPEG ≥ 2.5.3 |
 | `jpeg` | JPEG files; NITF `IC=C3/M3` | libjpeg-turbo ≥ 3.1 |
 | `png` | PNG reader and writer | none (pure Rust) |
 | `dted` | DTED reader and writer | none |
@@ -150,14 +150,14 @@ NITF TRE/DES definitions reach file I/O through
 The crate links libtiff, OpenJPEG, and libjpeg-turbo from the system through
 `osml-libtiff-sys`, `osml-openjpeg-sys`, and `osml-libjpeg-turbo-sys`. By
 default each is found with pkg-config and linked dynamically, so the development
-packages (headers and `.pc` files) for libtiff ≥ 4.7, OpenJPEG ≥ 2.5, and
+packages (headers and `.pc` files) for libtiff ≥ 4.7, OpenJPEG ≥ 2.5.3, and
 libjpeg-turbo ≥ 3.1 must be installed. The final binary chooses how they are
 linked: each `-sys` crate reads `OSML_<LIB>_SYS_LIB_DIR`, `_INCLUDE_DIR`, and
 `_STATIC=1` (see that crate's README). Those crates are implementation details;
 depend on this crate only.
 
-Several LTS distributions (Ubuntu 24.04, Debian 12) ship libtiff and
-libjpeg-turbo older than the versions above; the build fails with a version
+Several LTS distributions (Ubuntu 24.04, Debian 12) ship libtiff,
+libjpeg-turbo, and OpenJPEG older than the versions above; the build fails with a version
 error there until newer ones are installed. A consumer that needs only PNG,
 DTED, or uncompressed NITF can turn off `tiff`, `jpeg2000`, and `jpeg` and link
 no C library at all.

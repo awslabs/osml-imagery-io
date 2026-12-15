@@ -11,7 +11,7 @@ Three C libraries provide the compressed codecs:
 
 | Library | Purpose | `-sys` crate | `links` key | Core feature | Safe wrapper |
 |---------|---------|--------------|-------------|--------------|--------------|
-| OpenJPEG (`libopenjp2`) ≥ 2.5 | JPEG 2000 encode/decode | `osml-openjpeg-sys` | `osml_openjp2` | `jpeg2000` | `crates/osml-imagery-io/src/j2k/ffi.rs` |
+| OpenJPEG (`libopenjp2`) ≥ 2.5.3 | JPEG 2000 encode/decode | `osml-openjpeg-sys` | `osml_openjp2` | `jpeg2000` | `crates/osml-imagery-io/src/j2k/ffi.rs` |
 | libjpeg-turbo ≥ 3.1 (`libturbojpeg` + `libjpeg`) | JPEG encode/decode, 8- and 12-bit | `osml-libjpeg-turbo-sys` | `osml_turbojpeg` | `jpeg` | `crates/osml-imagery-io/src/jpeg/ffi.rs` |
 | libtiff (`libtiff-4`) ≥ 4.7 | TIFF container and tile codecs | `osml-libtiff-sys` | `osml_tiff` | `tiff` | `crates/osml-imagery-io/src/tiff/ffi.rs` |
 
@@ -114,11 +114,11 @@ of every linked Rust crate.
 ## Version Guards
 
 Each `build.rs` reads the version of the library it found and requires the pinned
-major version with at least the pinned minor:
+major version with at least the pinned minor (and, for OpenJPEG, patch):
 
 | Crate | Accepts | Version read from |
 |-------|---------|-------------------|
-| `osml-openjpeg-sys` | 2.x, x ≥ 5 | `opj_config.h` under `_INCLUDE_DIR`, or pkg-config |
+| `osml-openjpeg-sys` | 2.x, ≥ 2.5.3 | `opj_config.h` under `_INCLUDE_DIR`, or pkg-config |
 | `osml-libjpeg-turbo-sys` | 3.x, x ≥ 1 | `jconfig.h` (`LIBJPEG_TURBO_VERSION`) under `_INCLUDE_DIR`, or pkg-config |
 | `osml-libtiff-sys` | 4.x, x ≥ 7 | `tiffvers.h` under `_INCLUDE_DIR`, or pkg-config |
 
@@ -128,10 +128,15 @@ generated for. A build that cannot determine the version also fails. A newer min
 accepted because the declarations use only what the pinned headers contain, and these
 libraries keep their public declarations stable within a major version.
 
-Several LTS distributions (Ubuntu 24.04, Debian 12) ship libjpeg-turbo 2.1 and libtiff
-older than 4.7, so the guard fails there until newer versions are installed.
+OpenJPEG's floor is a patch release because of a correctness bug, not the declarations:
+releases before 2.5.3 segfault when writing TLM markers (uclouvain/openjpeg#1538), and
+the encoder always writes them.
+
+Several LTS distributions (Ubuntu 24.04, Debian 12) ship libjpeg-turbo 2.1, libtiff
+older than 4.7, and OpenJPEG 2.5.0, so the guard fails there until newer versions are
+installed.
 `scripts/build-shared-deps.sh [PREFIX]` builds shared copies of the pinned
-libjpeg-turbo, LERC, and libtiff for such systems; CI uses it.
+OpenJPEG, libjpeg-turbo, LERC, and libtiff for such systems; CI uses it.
 
 ## The libjpeg ABI Version
 
@@ -191,7 +196,7 @@ IJG libjpeg v9 added another compress-struct field; libjpeg-turbo does not emula
    `scripts/build-shared-deps.sh`, `scripts/generate-ffi-bindings.sh`,
    and `.github/workflows/release.yml` (plus the minimum in `environment.yml` where it
    names the library). Raising a minimum (not just
-   the patch) also means raising `MIN_MINOR` (or the major) in the `-sys` crate's
+   the patch) also means raising `MIN_MINOR` (or the major, or OpenJPEG's `MIN_PATCH`) in the `-sys` crate's
    `build.rs`, its README, and the version table above.
 3. **Rebuild the pinned headers and regenerate:**
    ```bash
