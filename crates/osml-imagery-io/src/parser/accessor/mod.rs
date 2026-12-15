@@ -396,7 +396,7 @@ impl<'a> StructureAccessor<'a> {
         self.ensure_parsed()?;
 
         // Handle repeated fields
-        if field.repeat.is_some() {
+        if let Some(repeat) = &field.repeat {
             // Check if we have cached element offsets
             let elem_offsets = self.repeat_offsets.borrow().get(&field_name).cloned();
             if let Some(offsets) = elem_offsets {
@@ -434,12 +434,7 @@ impl<'a> StructureAccessor<'a> {
                 }
                 return Ok(element_value);
             } else {
-                let count = self.get_actual_repeat_count(
-                    field.repeat.as_ref().unwrap(),
-                    &field_name,
-                    offset,
-                    field,
-                )?;
+                let count = self.get_actual_repeat_count(repeat, &field_name, offset, field)?;
                 let mut values = Vec::with_capacity(count.min(1000));
                 let mut current_offset = offset;
                 for i in 0..count {
@@ -450,7 +445,7 @@ impl<'a> StructureAccessor<'a> {
                     let value = self.read_field_value(field, current_offset, elem_size)?;
                     values.push(value);
                     current_offset += elem_size;
-                    if let RepeatSpec::Until(ref until_expr) = field.repeat.as_ref().unwrap() {
+                    if let RepeatSpec::Until(until_expr) = repeat {
                         let mut ctx = self.build_eval_context()?;
                         ctx.index = Some(i);
                         self.add_value_to_context(&mut ctx, "_", &values[i])?;

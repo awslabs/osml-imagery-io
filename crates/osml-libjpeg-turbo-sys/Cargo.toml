@@ -2,6 +2,7 @@
 name = "osml-libjpeg-turbo-sys"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Transitional implementation detail of osml-imagery-io: raw libjpeg-turbo declarations (TurboJPEG and libjpeg APIs, including 12-bit), linked from the system. No stability promise; may be replaced by turbojpeg-sys. Depend on osml-imagery-io instead."

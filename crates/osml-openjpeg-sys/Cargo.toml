@@ -2,6 +2,7 @@
 name = "osml-openjpeg-sys"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Transitional implementation detail of osml-imagery-io: raw OpenJPEG (libopenjp2) declarations, linked from the system. No stability promise; may be replaced by openjpeg-sys. Depend on osml-imagery-io instead."

@@ -2,6 +2,7 @@
 name = "osml-imagery-io"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Geospatial image format codecs (NITF, GeoTIFF) for the OversightML ecosystem"

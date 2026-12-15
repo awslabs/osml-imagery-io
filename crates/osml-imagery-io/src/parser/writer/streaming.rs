@@ -16,10 +16,7 @@ pub fn advance_past_false_conditions(
     evaluator: &ExpressionEvaluator,
     ctx: &EvalContext,
 ) -> usize {
-    loop {
-        let Some(field) = definition.fields.get(index) else {
-            break;
-        };
+    while let Some(field) = definition.fields.get(index) {
         let Some(ref condition) = field.condition else {
             break;
         };

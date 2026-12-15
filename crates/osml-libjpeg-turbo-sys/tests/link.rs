@@ -39,10 +39,10 @@ fn libjpeg_api_links_and_runs() {
 fn twelve_bit_entry_points_link() {
     // Taking the addresses forces the linker to resolve the symbols.
     let entry_points = [
-        sys::jpeg12_read_scanlines as usize,
-        sys::jpeg12_write_scanlines as usize,
-        sys::jpeg12_read_raw_data as usize,
-        sys::jpeg12_write_raw_data as usize,
+        sys::jpeg12_read_scanlines as *const () as usize,
+        sys::jpeg12_write_scanlines as *const () as usize,
+        sys::jpeg12_read_raw_data as *const () as usize,
+        sys::jpeg12_write_raw_data as *const () as usize,
     ];
     assert!(entry_points.iter().all(|&p| p != 0));
 }

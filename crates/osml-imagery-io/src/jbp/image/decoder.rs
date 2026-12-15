@@ -48,18 +48,22 @@ pub fn swap_be_to_ne(data: &[u8], bytes_per_pixel: usize) -> Vec<u8> {
     }
     match bytes_per_pixel {
         2 => data
-            .chunks_exact(2)
-            .flat_map(|c| u16::from_be_bytes([c[0], c[1]]).to_ne_bytes())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&c| u16::from_be_bytes(c).to_ne_bytes())
             .collect(),
         4 => data
-            .chunks_exact(4)
-            .flat_map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]).to_ne_bytes())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&c| u32::from_be_bytes(c).to_ne_bytes())
             .collect(),
         8 => data
-            .chunks_exact(8)
-            .flat_map(|c| {
-                u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).to_ne_bytes()
-            })
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .flat_map(|&c| u64::from_be_bytes(c).to_ne_bytes())
             .collect(),
         _ => data.to_vec(),
     }
@@ -81,10 +85,14 @@ pub(crate) fn swap_be_to_ne_into(src: &[u8], dst: &mut [u8], width: usize) {
     // size the compiler vectorizes the swap, which a byte loop over a runtime
     // `width` does not (about 2x slower on large blocks).
     fn swap<const N: usize>(src: &[u8], dst: &mut [u8]) {
-        for (d, s) in dst.chunks_exact_mut(N).zip(src.chunks_exact(N)) {
-            let mut v: [u8; N] = s.try_into().expect("chunks_exact yields N bytes");
-            v.reverse();
-            d.copy_from_slice(&v);
+        for (d, s) in dst
+            .as_chunks_mut::<N>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<N>().0)
+        {
+            *d = *s;
+            d.reverse();
         }
     }
     match width {
@@ -115,7 +123,7 @@ pub(crate) fn swap_width(
 /// encoding.
 pub(crate) fn swap_complex_halves(buf: &mut [u8]) {
     if cfg!(target_endian = "little") {
-        for px in buf.chunks_exact_mut(8) {
+        for px in buf.as_chunks_mut::<8>().0 {
             let (a, b) = px.split_at_mut(4);
             a.swap_with_slice(b);
         }
@@ -316,8 +324,10 @@ mod tests {
         assert_eq!(u64::from_ne_bytes(dst), 0x0102_0304_0506_0708);
         swap_be_to_ne_into(&[0xAB, 0xCD, 0x12, 0x34, 0, 1, 0xFF, 0xFE], &mut dst, 2);
         let halves: Vec<u16> = dst
-            .chunks_exact(2)
-            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_ne_bytes(c))
             .collect();
         assert_eq!(halves, [0xABCD, 0x1234, 0x0001, 0xFFFE]);
     }

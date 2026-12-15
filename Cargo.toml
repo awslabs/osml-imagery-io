@@ -19,6 +19,9 @@ default-members = [
 [workspace.package]
 version = "0.3.0"
 edition = "2021"
+# Minimum supported Rust: the highest rust-version among the dependencies
+# (serde-saphyr 3 needs 1.89; the code itself needs 1.88 for slice::as_chunks).
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/awslabs/osml-imagery-io"
 

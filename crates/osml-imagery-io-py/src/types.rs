@@ -5,6 +5,12 @@
 //! Python-visible names (`AssetType`, `PixelType`, and their members) are the
 //! core names.
 
+// pyo3 0.29's `#[pyclass(from_py_object)]` generates an extraction impl beside
+// each enum that clones the value, which clippy flags on these `Copy` types. An
+// allow on the enum does not reach the generated impl, so it is module-wide;
+// this module holds only the two enums and their `From` impls.
+#![allow(clippy::clone_on_copy)]
+
 use osml_imagery_io::{AssetType, PixelType};
 use pyo3::prelude::*;
 

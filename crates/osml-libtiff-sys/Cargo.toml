@@ -2,6 +2,7 @@
 name = "osml-libtiff-sys"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Transitional implementation detail of osml-imagery-io: raw libtiff declarations, linked from the system (libjpeg through osml-libjpeg-turbo-sys). No stability promise; may be replaced by libtiff-sys. Depend on osml-imagery-io instead."
