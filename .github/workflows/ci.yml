@@ -86,14 +86,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Python deps
         # The bindings crate's tests embed the runner's python3 through pyo3's
-        # auto-initialize and import fsspec at run time. Install fsspec into
-        # that same interpreter. Do NOT add actions/setup-python: on Linux it
+        # auto-initialize and import fsspec and numpy at run time. Install them
+        # into that same interpreter. numpy must be >= 2.1: the DLPack tests
+        # use its versioned (max_version) __dlpack__ as a producer. Do NOT add actions/setup-python: on Linux it
         # puts a relocated hostedtoolcache python on PATH whose stdlib the
         # embedded interpreter cannot locate (init_fs_encoding failure).
         run: |
           python3 --version
           python3 -c 'import sys; assert sys.version_info >= (3, 11), "pyo3 abi3-py311 needs Python >= 3.11"'
-          python3 -m pip install --break-system-packages fsspec
+          python3 -m pip install --break-system-packages fsspec 'numpy>=2.1'
       - run: cargo test --workspace
       # Already part of the workspace run; explicit so a doctest or example
       # regression is named in the log, and so each example runs end to end.
