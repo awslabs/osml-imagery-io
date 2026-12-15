@@ -25,7 +25,9 @@ compiles no C, and consumers never run bindgen.
 When `DOCS_RS` is set (a docs.rs build), the build script links nothing and
 skips the version guard.
 
-The build fails unless the library is OpenJPEG 2.x with x ≥ 5. The version is
+The build fails unless the library is OpenJPEG 2.5.3 or newer within major 2;
+earlier 2.5 releases crash in the encoder. Ubuntu 24.04 and Debian 12 ship 2.5.0,
+so build OpenJPEG from source there (or use conda or Homebrew). The version is
 read from `_INCLUDE_DIR/opj_config.h` when set, otherwise from
 `_LIB_DIR/pkgconfig/libopenjp2.pc` or `pkg-config --modversion`.
 

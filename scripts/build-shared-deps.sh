@@ -3,15 +3,15 @@
 # system's packages are too old, for CI and for developers outside conda.
 #
 # The osml-*-sys version guards require libjpeg-turbo >= 3.1, libtiff >= 4.7,
-# and OpenJPEG >= 2.5. Ubuntu 24.04 and Debian 12 ship libjpeg-turbo 2.1 and
-# libtiff 4.5, and Homebrew's libtiff is built without LERC, which core's
-# codec-configuration test requires. This script builds libjpeg-turbo, LERC,
-# and libtiff (against that libjpeg-turbo and LERC) as shared libraries into
-# one prefix. Everything else comes from the system package manager:
+# and OpenJPEG >= 2.5.3. Ubuntu 24.04 and Debian 12 ship libjpeg-turbo 2.1,
+# libtiff 4.5, and OpenJPEG 2.5.0, and Homebrew's libtiff is built without
+# LERC, which core's codec-configuration test requires. This script builds
+# OpenJPEG, libjpeg-turbo, LERC, and libtiff (against that libjpeg-turbo and
+# LERC) as shared libraries into one prefix, at the release wheel's pins, on
+# every platform. Everything else comes from the system package manager:
 #
-#   Ubuntu: apt-get install cmake nasm libopenjp2-7-dev libdeflate-dev \
-#                           libzstd-dev liblzma-dev zlib1g-dev
-#   macOS:  brew install cmake nasm openjpeg libdeflate zstd xz
+#   Ubuntu: apt-get install cmake nasm libdeflate-dev libzstd-dev liblzma-dev zlib1g-dev
+#   macOS:  brew install cmake nasm libdeflate zstd xz
 #
 # Then point pkg-config (and, on Linux, the loader) at the prefix:
 #
@@ -31,6 +31,7 @@
 set -euo pipefail
 
 # Version pins — keep in sync with scripts/build-static-deps.sh.
+OPENJPEG_VERSION="2.5.3"
 LIBJPEG_TURBO_VERSION="3.1.0"
 LERC_VERSION="4.1.0"
 LIBTIFF_VERSION="4.7.0"
@@ -76,6 +77,10 @@ build() { # <name> <source subdir> <cmake args...>
     cmake --build "$BUILD_DIR/build-$name" --config Release --parallel
     cmake --install "$BUILD_DIR/build-$name"
 }
+
+echo "Building OpenJPEG ${OPENJPEG_VERSION}..."
+fetch_extract "https://github.com/uclouvain/openjpeg/archive/refs/tags/v${OPENJPEG_VERSION}.tar.gz"
+build openjpeg "openjpeg-${OPENJPEG_VERSION}" -DBUILD_CODEC=OFF
 
 echo "Building libjpeg-turbo ${LIBJPEG_TURBO_VERSION}..."
 fetch_extract "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${LIBJPEG_TURBO_VERSION}/libjpeg-turbo-${LIBJPEG_TURBO_VERSION}.tar.gz"

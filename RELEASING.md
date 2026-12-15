@@ -116,7 +116,7 @@ Until this is configured, the publish step will fail with an authentication erro
 
 ## Pinned C Library Versions
 
-The release workflow pins specific versions of each native C library for reproducible builds. These are defined as environment variables at the top of `release.yml`, and the same pins appear in `scripts/build-static-deps.sh` (and, for the three codec libraries, `scripts/generate-ffi-bindings.sh`; for libjpeg-turbo, LERC, and libtiff, `scripts/build-shared-deps.sh`):
+The release workflow pins specific versions of each native C library for reproducible builds. These are defined as environment variables at the top of `release.yml`, and the same pins appear in `scripts/build-static-deps.sh` (and, for the three codec libraries, `scripts/generate-ffi-bindings.sh`; for OpenJPEG, libjpeg-turbo, LERC, and libtiff, `scripts/build-shared-deps.sh`):
 
 | Library | Version | Source |
 |---------|---------|--------|

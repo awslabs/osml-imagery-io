@@ -2,10 +2,11 @@ name: Native libraries
 description: >
   Install the C libraries the osml-*-sys crates link dynamically through
   pkg-config: libjpeg-turbo >= 3.1, libtiff >= 4.7 (with LERC), and
-  OpenJPEG >= 2.5. Ubuntu 24.04 ships libjpeg-turbo 2.1 and libtiff 4.5, and
-  Homebrew's libtiff has no LERC, so those three come from
-  scripts/build-shared-deps.sh (cached); OpenJPEG and libtiff's other codec
-  libraries come from the system package manager.
+  OpenJPEG >= 2.5.3. Ubuntu 24.04 ships libjpeg-turbo 2.1, libtiff 4.5, and
+  OpenJPEG 2.5.0, and Homebrew's libtiff has no LERC, so OpenJPEG,
+  libjpeg-turbo, LERC, and libtiff come from scripts/build-shared-deps.sh
+  (cached) at the release wheel's pins on both platforms; libtiff's other
+  codec libraries come from the system package manager.
 
 runs:
   using: composite
@@ -16,7 +17,7 @@ runs:
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
-          cmake nasm pkg-config libopenjp2-7-dev \
+          cmake nasm pkg-config \
           libdeflate-dev libzstd-dev liblzma-dev zlib1g-dev
 
     - name: Install system packages (macOS)
@@ -24,7 +25,7 @@ runs:
       shell: bash
       # cmake ships with the runner image; installing it through brew as well
       # can fail on the link step.
-      run: brew install nasm pkgconf openjpeg libdeflate zstd xz
+      run: brew install nasm pkgconf libdeflate zstd xz
 
     - name: Cache key
       id: key
@@ -33,7 +34,7 @@ runs:
       # OS image (ubuntu24, macos14, ...) rebuilds them.
       run: echo "image=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
 
-    - name: Restore libjpeg-turbo, LERC, libtiff
+    - name: Restore OpenJPEG, libjpeg-turbo, LERC, libtiff
       id: cache
       uses: actions/cache@v4
       with:
@@ -41,7 +42,7 @@ runs:
         path: ~/osml-shared-deps
         key: shared-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.image }}-${{ hashFiles('scripts/build-shared-deps.sh') }}
 
-    - name: Build libjpeg-turbo, LERC, libtiff
+    - name: Build OpenJPEG, libjpeg-turbo, LERC, libtiff
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: scripts/build-shared-deps.sh ~/osml-shared-deps
