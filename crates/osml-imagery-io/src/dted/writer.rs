@@ -384,8 +384,10 @@ impl DatasetWriterImpl for DTEDDatasetWriter {
         let cols = num_lon_lines as usize;
 
         let pixels: Vec<i16> = bsq_data
-            .chunks_exact(2)
-            .map(|c| i16::from_ne_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_ne_bytes(c))
             .collect();
 
         // Write data records (one per longitude column, west→east)
@@ -594,8 +596,10 @@ mod tests {
         assert_eq!(shape, [1, 4, 3]);
 
         let read_values: Vec<i16> = read_pixels
-            .chunks_exact(2)
-            .map(|c| i16::from_ne_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_ne_bytes(c))
             .collect();
 
         assert_eq!(read_values, values);
@@ -629,8 +633,10 @@ mod tests {
 
         assert_eq!(shape, [1, 2, 3]);
         let read_values: Vec<i16> = read_pixels
-            .chunks_exact(2)
-            .map(|c| i16::from_ne_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_ne_bytes(c))
             .collect();
         assert_eq!(read_values, values);
     }
@@ -806,8 +812,10 @@ mod tests {
         assert_eq!(shape, [1, 4, 3]);
 
         let read_values: Vec<i16> = read_pixels
-            .chunks_exact(2)
-            .map(|c| i16::from_ne_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_ne_bytes(c))
             .collect();
 
         assert_eq!(read_values, values);

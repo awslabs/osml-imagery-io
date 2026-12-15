@@ -2316,7 +2316,7 @@ mod tests {
         assert!(
             calls.iter().all(|&(_, len)| len < data.len()),
             "no single fetch should cover the whole file; calls={:?}",
-            &*calls
+            *calls
         );
     }
 

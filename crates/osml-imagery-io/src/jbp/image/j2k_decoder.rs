@@ -438,7 +438,7 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
         let params = J2KDecodeParams { resolution_level };
 
         // Decode the specific tile
-        let result = if self.decode_header.is_some() {
+        let result = if let Some(decode_header) = &self.decode_header {
             // Non-masked path: construct a minimal single-tile codestream from just
             // this tile's byte ranges. `ensure_tile_part_table` gives the per-tile
             // (offset, length) ranges from TLM (no scan) or a one-time SOT scan;
@@ -469,7 +469,6 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
                 .collect();
             let part_bytes: Vec<Vec<u8>> = self.codestream.read_ranges(&ranges)?;
             let part_slices: Vec<&[u8]> = part_bytes.iter().map(|v| v.as_slice()).collect();
-            let decode_header = self.decode_header.as_ref().unwrap();
             let minimal_codestream =
                 build_minimal_codestream_from_parts(decode_header, &part_slices);
             self.codec.decode_tile(&minimal_codestream, 0, &params)?

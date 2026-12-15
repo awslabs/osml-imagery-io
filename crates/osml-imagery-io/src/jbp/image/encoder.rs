@@ -41,18 +41,22 @@ pub fn swap_ne_to_be(data: &[u8], bytes_per_pixel: usize) -> Vec<u8> {
     }
     match bytes_per_pixel {
         2 => data
-            .chunks_exact(2)
-            .flat_map(|c| u16::from_ne_bytes([c[0], c[1]]).to_be_bytes())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&c| u16::from_ne_bytes(c).to_be_bytes())
             .collect(),
         4 => data
-            .chunks_exact(4)
-            .flat_map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]).to_be_bytes())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&c| u32::from_ne_bytes(c).to_be_bytes())
             .collect(),
         8 => data
-            .chunks_exact(8)
-            .flat_map(|c| {
-                u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).to_be_bytes()
-            })
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .flat_map(|&c| u64::from_ne_bytes(c).to_be_bytes())
             .collect(),
         _ => data.to_vec(),
     }

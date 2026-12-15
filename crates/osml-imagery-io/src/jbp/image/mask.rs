@@ -773,8 +773,8 @@ mod tests {
         assert_eq!(mask.block_offsets[2], 0);
 
         // Other blocks should be masked
-        for i in 3..12 {
-            assert_eq!(mask.block_offsets[i], EMPTY_BLOCK_OFFSET);
+        for &offset in &mask.block_offsets[3..12] {
+            assert_eq!(offset, EMPTY_BLOCK_OFFSET);
         }
     }
 }

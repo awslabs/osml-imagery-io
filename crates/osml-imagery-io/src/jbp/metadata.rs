@@ -1839,13 +1839,13 @@ mod property_tests {
 
         /// Strategy to generate a unique uppercase CETAG (3-6 chars, letters only)
         fn cetag_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(prop::char::ranges(vec!['A'..='Z'].into()), 3..=6)
+            prop::collection::vec(prop::char::range('A', 'Z'), 3..=6)
                 .prop_map(|chars| chars.into_iter().collect::<String>())
         }
 
         /// Strategy to generate a lowercase field name (3-8 chars)
         fn field_name_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(prop::char::ranges(vec!['a'..='z'].into()), 3..=8)
+            prop::collection::vec(prop::char::range('a', 'z'), 3..=8)
                 .prop_map(|chars| chars.into_iter().collect::<String>())
         }
 

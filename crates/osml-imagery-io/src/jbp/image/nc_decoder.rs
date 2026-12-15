@@ -1315,8 +1315,10 @@ mod tests {
             // The unpack produces BE u16, then swap_be_to_ne converts to native.
             // On all platforms, verify the u16 values are correct.
             let pixels: Vec<u16> = block_data
-                .chunks_exact(2)
-                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_ne_bytes(c))
                 .collect();
             assert_eq!(pixels, vec![0x123, 0x456, 0x789, 0xABC]);
         }
@@ -1355,8 +1357,10 @@ mod tests {
             assert_eq!(block_data.len(), 8);
 
             let pixels: Vec<u16> = block_data
-                .chunks_exact(2)
-                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_ne_bytes(c))
                 .collect();
             // BSQ: band0 pixels then band1 pixels
             assert_eq!(pixels, vec![0x100, 0x200, 0xFFF, 0x001]);
