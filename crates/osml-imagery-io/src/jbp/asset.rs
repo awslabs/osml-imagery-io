@@ -223,10 +223,17 @@ impl JBPImageAssetProvider {
         Ok(self.subheader_data.get().unwrap().as_bytes())
     }
 
-    /// Narrow the source buffer to this segment's image-data range **without
+    /// Narrow the source buffer to the image data the decoder reads **without
     /// fetching**, so a `Remote` source stays `Remote` and the decoder pulls only
     /// the ranges it needs (header + the requested tile's parts) on demand. For a
     /// resident (`Mapped`/`Heap`) source this is a zero-copy sub-view, unchanged.
+    ///
+    /// A mask table without block records (BMRLNTH = 0, pad-pixel records only)
+    /// gives no per-block offsets: the blocks follow the mask at IMDATOFF in the
+    /// layout of the unmasked compression (JBP §5.13.4.1–5.13.4.2), so the view
+    /// starts at IMDATOFF and the decoder's standard offset computation applies.
+    /// With block records, offsets are relative to IMDATOFF and are added
+    /// explicitly in `get_block`, so the view is the whole segment.
     fn image_data(&self) -> Result<OwnedBuffer, CodecError> {
         let start = self.location.data_offset as usize;
         let end = start + self.location.data_length as usize;
@@ -241,6 +248,21 @@ impl JBPImageAssetProvider {
                 self.source_data.len()
             )));
         }
+
+        let start = match self.mask {
+            Some(ref mask) if mask.block_mask_record_length == 0 => {
+                let imdatoff = mask.image_data_offset as usize;
+                if imdatoff > end - start {
+                    return Err(CodecError::Decode(format!(
+                        "Image data mask offset IMDATOFF={} exceeds image data length {}",
+                        imdatoff,
+                        end - start
+                    )));
+                }
+                start + imdatoff
+            }
+            _ => start,
+        };
         Ok(self.source_data.subview(start..end))
     }
 
@@ -1035,6 +1057,45 @@ mod tests {
     /// Create a valid NITF image segment for testing.
     /// Returns (file_data, subheader_length, image_data_length)
     fn create_valid_image_segment() -> (OwnedBuffer, u64, u64) {
+        build_image_segment(&ImageSegmentSpec::default(), vec![0u8; 64 * 64])
+    }
+
+    /// Image subheader fields the segment builder varies.
+    struct ImageSegmentSpec {
+        ic: &'static [u8; 2],
+        imode: u8,
+        nbands: u32,
+        nrows: u32,
+        ncols: u32,
+        nbpr: u32,
+        nbpc: u32,
+        nppbh: u32,
+        nppbv: u32,
+    }
+
+    impl Default for ImageSegmentSpec {
+        /// 64x64, one block, one 8-bit band, IC=NC, IMODE=B.
+        fn default() -> Self {
+            Self {
+                ic: b"NC",
+                imode: b'B',
+                nbands: 1,
+                nrows: 64,
+                ncols: 64,
+                nbpr: 1,
+                nbpc: 1,
+                nppbh: 64,
+                nppbv: 64,
+            }
+        }
+    }
+
+    /// Build an 8-bit INT image segment (subheader + `image_data`).
+    /// Returns (file_data, subheader_length, image_data_length)
+    fn build_image_segment(
+        spec: &ImageSegmentSpec,
+        image_data: Vec<u8>,
+    ) -> (OwnedBuffer, u64, u64) {
         let mut subheader = Vec::new();
 
         // IM (2) - Image segment marker
@@ -1076,17 +1137,19 @@ mod tests {
         // ISORCE (42)
         subheader.extend_from_slice(&[b' '; 42]);
 
-        // NROWS (8) - 64 rows
-        subheader.extend_from_slice(b"00000064");
-
-        // NCOLS (8) - 64 cols
-        subheader.extend_from_slice(b"00000064");
+        // NROWS (8), NCOLS (8)
+        subheader.extend_from_slice(format!("{:08}", spec.nrows).as_bytes());
+        subheader.extend_from_slice(format!("{:08}", spec.ncols).as_bytes());
 
         // PVTYPE (3)
         subheader.extend_from_slice(b"INT");
 
         // IREP (8)
-        subheader.extend_from_slice(b"MONO    ");
+        subheader.extend_from_slice(if spec.nbands == 1 {
+            b"MONO    "
+        } else {
+            b"MULTI   "
+        });
 
         // ICAT (8)
         subheader.extend_from_slice(b"VIS     ");
@@ -1103,36 +1166,35 @@ mod tests {
         // NICOM (1) - No comments
         subheader.push(b'0');
 
-        // IC (2) - No compression
-        subheader.extend_from_slice(b"NC");
+        // IC (2), plus COMRAT (4) unless IC is NC or NM
+        subheader.extend_from_slice(spec.ic);
+        if spec.ic != b"NC" && spec.ic != b"NM" {
+            subheader.extend_from_slice(&[b' '; 4]);
+        }
 
-        // NBANDS (1) - 1 band
-        subheader.push(b'1');
+        // NBANDS (1)
+        subheader.extend_from_slice(spec.nbands.to_string().as_bytes());
 
-        // Band info for 1 band
-        subheader.extend_from_slice(b"M "); // IREPBAND (2)
-        subheader.extend_from_slice(&[b' '; 6]); // ISUBCAT (6)
-        subheader.push(b'N'); // IFC (1)
-        subheader.extend_from_slice(&[b' '; 3]); // IMFLT (3)
-        subheader.push(b'0'); // NLUTS (1) - No LUTs
+        // Band info per band
+        for _ in 0..spec.nbands {
+            // IREPBAND (2)
+            subheader.extend_from_slice(if spec.nbands == 1 { b"M " } else { b"  " });
+            subheader.extend_from_slice(&[b' '; 6]); // ISUBCAT (6)
+            subheader.push(b'N'); // IFC (1)
+            subheader.extend_from_slice(&[b' '; 3]); // IMFLT (3)
+            subheader.push(b'0'); // NLUTS (1) - No LUTs
+        }
 
         // ISYNC (1)
         subheader.push(b'0');
 
         // IMODE (1)
-        subheader.push(b'B');
+        subheader.push(spec.imode);
 
-        // NBPR (4) - 1 block per row
-        subheader.extend_from_slice(b"0001");
-
-        // NBPC (4) - 1 block per column
-        subheader.extend_from_slice(b"0001");
-
-        // NPPBH (4) - 64 pixels per block horizontal
-        subheader.extend_from_slice(b"0064");
-
-        // NPPBV (4) - 64 pixels per block vertical
-        subheader.extend_from_slice(b"0064");
+        // NBPR (4), NBPC (4), NPPBH (4), NPPBV (4)
+        for v in [spec.nbpr, spec.nbpc, spec.nppbh, spec.nppbv] {
+            subheader.extend_from_slice(format!("{:04}", v).as_bytes());
+        }
 
         // NBPP (2) - 8 bits per pixel
         subheader.extend_from_slice(b"08");
@@ -1157,8 +1219,6 @@ mod tests {
 
         let subheader_len = subheader.len() as u64;
 
-        // Image data: 64x64 pixels, 1 band, 1 byte per pixel = 4096 bytes
-        let image_data = vec![0u8; 64 * 64];
         let image_data_len = image_data.len() as u64;
 
         let mut file_data = subheader;
@@ -1448,6 +1508,172 @@ mod tests {
         let dict = meta.entries(None);
         assert!(dict.contains_key("ID"));
         assert!(dict.contains_key("TITLE"));
+    }
+
+    // Masked NC (IC=NM) with a pad-pixel mask only (BMRLNTH=0): the blocks
+    // follow the mask table at IMDATOFF in the unmasked layout.
+
+    /// 8x8 image, 4x4 blocks (2x2 grid), 2 bands, every pixel distinct.
+    fn pad_only_mask_spec(imode: u8) -> ImageSegmentSpec {
+        ImageSegmentSpec {
+            ic: b"NM",
+            imode,
+            nbands: 2,
+            nrows: 8,
+            ncols: 8,
+            nbpr: 2,
+            nbpc: 2,
+            nppbh: 4,
+            nppbv: 4,
+        }
+    }
+
+    fn pad_only_mask_pixel(band: u32, row: u32, col: u32) -> u8 {
+        (band * 64 + row * 8 + col) as u8
+    }
+
+    /// Image data for [`pad_only_mask_spec`]: a mask table with BMRLNTH=0,
+    /// TMRLNTH=4 and an 8-bit pad code, then the pixels laid out per IMODE.
+    /// `imdatoff` overrides the computed IMDATOFF.
+    fn pad_only_mask_image_data(spec: &ImageSegmentSpec, imdatoff: Option<u32>) -> Vec<u8> {
+        let blocks = spec.nbpr * spec.nbpc;
+        let records = if spec.imode == b'S' {
+            blocks * spec.nbands
+        } else {
+            blocks
+        };
+        // IMDATOFF(4) + BMRLNTH(2) + TMRLNTH(2) + TPXCDLNTH(2) + TPXCD(1) + TMR records
+        let header_len = 11 + 4 * records;
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&imdatoff.unwrap_or(header_len).to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes()); // BMRLNTH: no block mask
+        data.extend_from_slice(&4u16.to_be_bytes()); // TMRLNTH
+        data.extend_from_slice(&8u16.to_be_bytes()); // TPXCDLNTH
+        data.push(0xFF); // TPXCD
+        for _ in 0..records {
+            data.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes()); // no pad pixels
+        }
+
+        let px = |b, br: u32, bc: u32, r: u32, c: u32| {
+            pad_only_mask_pixel(b, br * spec.nppbv + r, bc * spec.nppbh + c)
+        };
+        let block_grid =
+            || (0..spec.nbpc).flat_map(move |br| (0..spec.nbpr).map(move |bc| (br, bc)));
+        let (bands, rows, cols) = (0..spec.nbands, 0..spec.nppbv, 0..spec.nppbh);
+        match spec.imode {
+            b'B' => {
+                for (br, bc) in block_grid() {
+                    for b in bands.clone() {
+                        for r in rows.clone() {
+                            data.extend(cols.clone().map(|c| px(b, br, bc, r, c)));
+                        }
+                    }
+                }
+            }
+            b'P' => {
+                for (br, bc) in block_grid() {
+                    for r in rows.clone() {
+                        for c in cols.clone() {
+                            data.extend(bands.clone().map(|b| px(b, br, bc, r, c)));
+                        }
+                    }
+                }
+            }
+            b'R' => {
+                for (br, bc) in block_grid() {
+                    for r in rows.clone() {
+                        for b in bands.clone() {
+                            data.extend(cols.clone().map(|c| px(b, br, bc, r, c)));
+                        }
+                    }
+                }
+            }
+            b'S' => {
+                for b in bands.clone() {
+                    for (br, bc) in block_grid() {
+                        for r in rows.clone() {
+                            data.extend(cols.clone().map(|c| px(b, br, bc, r, c)));
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("test IMODE"),
+        }
+        assert_eq!(data.len() as u32, header_len + 8 * 8 * 2);
+        data
+    }
+
+    fn pad_only_mask_provider(imode: u8, imdatoff: Option<u32>) -> JBPImageAssetProvider {
+        let spec = pad_only_mask_spec(imode);
+        let image_data = pad_only_mask_image_data(&spec, imdatoff);
+        let (file_data, subheader_len, image_data_len) = build_image_segment(&spec, image_data);
+        let metadata = create_test_metadata(create_test_definition());
+        let location = SegmentLocation::new(0, subheader_len, subheader_len, image_data_len);
+        JBPImageAssetProvider::new(
+            "image:0".to_string(),
+            "Test Image".to_string(),
+            "A test image segment".to_string(),
+            vec![crate::Role::DATA],
+            location,
+            file_data,
+            metadata,
+            create_test_registry(),
+            test_format(),
+        )
+        .unwrap()
+    }
+
+    fn assert_pad_only_mask_blocks(imode: u8) {
+        let provider = pad_only_mask_provider(imode, None);
+        for br in 0..2 {
+            for bc in 0..2 {
+                assert!(provider.has_block(br, bc, 0).unwrap());
+                let (bytes, shape) = provider
+                    .get_block(br, bc, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                assert_eq!(shape, [2, 4, 4]);
+                let expected: Vec<u8> = (0..2)
+                    .flat_map(|b| {
+                        (0..4).flat_map(move |r| {
+                            (0..4).map(move |c| pad_only_mask_pixel(b, br * 4 + r, bc * 4 + c))
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    bytes, expected,
+                    "IMODE {} block ({br}, {bc})",
+                    imode as char
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pad_only_mask_imode_b_reads_pixels_after_imdatoff() {
+        assert_pad_only_mask_blocks(b'B');
+    }
+
+    #[test]
+    fn pad_only_mask_imode_p_reads_pixels_after_imdatoff() {
+        assert_pad_only_mask_blocks(b'P');
+    }
+
+    #[test]
+    fn pad_only_mask_imode_r_reads_pixels_after_imdatoff() {
+        assert_pad_only_mask_blocks(b'R');
+    }
+
+    #[test]
+    fn pad_only_mask_imode_s_reads_pixels_after_imdatoff() {
+        assert_pad_only_mask_blocks(b'S');
+    }
+
+    #[test]
+    fn pad_only_mask_imdatoff_beyond_data_is_an_error() {
+        let provider = pad_only_mask_provider(b'B', Some(1_000_000));
+        assert!(provider.get_block(0, 0, 0, None).is_err());
     }
 
     // Remote-backing tests: the slice-first conversion must work over a `Remote`
