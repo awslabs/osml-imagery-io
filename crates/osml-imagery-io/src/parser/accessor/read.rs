@@ -3,10 +3,8 @@
 //! This module handles reading and parsing field values from binary buffers,
 //! including integer decoding with endianness support.
 
-use std::borrow::Cow;
-
 use crate::parser::error::AccessError;
-use crate::parser::types::{Endian, FieldDefinition, FieldType};
+use crate::parser::types::{decode_text, Endian, FieldDefinition, FieldType};
 use crate::parser::value::Value;
 
 /// Fold the first `size` bytes into a `u64` honoring the declared byte order.
@@ -120,15 +118,16 @@ pub fn read_field_value_from_bytes<'a>(
 ) -> Result<Value<'a>, AccessError> {
     match &field.field_type {
         FieldType::String => {
-            // Convert to string (encoding metadata is advisory for reading;
-            // real-world producers frequently deviate from spec encodings)
-            let s = std::str::from_utf8(bytes).map_err(|e| AccessError::EncodingError {
+            // ECS-A decodes one character per byte; everything else as UTF-8
+            // (encoding metadata is otherwise advisory for reading: real-world
+            // producers frequently deviate from spec encodings)
+            let s = decode_text(field.encoding, bytes).map_err(|e| AccessError::EncodingError {
                 path: field.id.clone(),
                 encoding: "UTF-8".to_string(),
                 message: e.to_string(),
             })?;
 
-            Ok(Value::String(Cow::Borrowed(s)))
+            Ok(Value::String(s))
         }
         FieldType::Bytes => Ok(Value::Bytes(bytes)),
         FieldType::UnsignedInt(byte_size) => {

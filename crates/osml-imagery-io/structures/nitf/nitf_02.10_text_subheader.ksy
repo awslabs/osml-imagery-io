@@ -48,61 +48,61 @@ seq:
   - id: TSCLAS
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text security classification (T, S, C, R, or U).
 
   - id: TSCLSY
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text security classification system.
 
   - id: TSCODE
     type: str
     size: 11
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text codewords.
 
   - id: TSCTLH
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text control and handling.
 
   - id: TSREL
     type: str
     size: 20
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text releasing instructions.
 
   - id: TSDCTP
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text declassification type.
 
   - id: TSDCDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Text declassification date.
 
   - id: TSDCXM
     type: str
     size: 4
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text declassification exemption.
 
   - id: TSDG
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text downgrade.
 
   - id: TSDGDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Text downgrade date.
 
   - id: TSCLTX
@@ -114,7 +114,7 @@ seq:
   - id: TSCATP
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text classification authority type.
 
   - id: TSCAUT
@@ -126,19 +126,19 @@ seq:
   - id: TSCRSN
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text classification reason.
 
   - id: TSSRDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Text security source date.
 
   - id: TSCTLN
     type: str
     size: 15
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Text security control number.
 
   # Encryption

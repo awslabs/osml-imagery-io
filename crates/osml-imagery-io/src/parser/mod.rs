@@ -27,6 +27,7 @@ pub mod writer;
 pub use accessor::StructureAccessor;
 pub use error::{AccessError, WriteError};
 pub use registry::StructureRegistry;
+pub(crate) use types::{encode_text, Encoding};
 pub use types::{FieldDefinition, FieldType, StructureDefinition};
 pub use value::Value;
 pub use writer::StructureWriter;
@@ -35,4 +36,4 @@ pub use writer::StructureWriter;
 #[cfg(test)]
 pub(crate) use expression::{Expression, ExpressionEvaluator, Literal};
 #[cfg(test)]
-pub(crate) use types::{Encoding, RepeatSpec, SizeSpec};
+pub(crate) use types::{RepeatSpec, SizeSpec};

@@ -3,6 +3,7 @@
 //! This module contains the fundamental types used to represent structure
 //! definitions parsed from KSY YAML files.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::expression::{Expression, Node};
@@ -287,7 +288,9 @@ pub enum Encoding {
     BcsN,
     /// NITF Basic Character Set - Numeric Positive Integer (digits 0-9 only)
     BcsNPI,
-    /// NITF Extended Character Set - Alphanumeric
+    /// NITF Extended Character Set - Alphanumeric: one byte per character,
+    /// codes 0x20–0x7E and 0xA0–0xFF (JBP §4.6.3.1), which coincide with
+    /// ISO 8859-1 (JBP Annex D, Table D-1)
     EcsA,
     /// Full UTF-8 (multi-byte sequences valid; validated at sequence level)
     Utf8,
@@ -324,8 +327,8 @@ impl Encoding {
                 // Positive integer subset: digits 0-9 and space only
                 (0x30..=0x39).contains(&byte) || byte == 0x20
             }
-            Encoding::EcsA => byte >= 0x20, // Extended allows broader range
-            Encoding::Utf8 => true,         // sequence-level check done in validate()
+            Encoding::EcsA => matches!(byte, 0x20..=0x7E | 0xA0..=0xFF),
+            Encoding::Utf8 => true, // sequence-level check done in validate()
         }
     }
 
@@ -338,6 +341,41 @@ impl Encoding {
             _ => data.iter().all(|&b| self.is_valid_byte(b)),
         }
     }
+}
+
+/// Decode the bytes of a string field according to its declared encoding.
+///
+/// ECS-A is a single-byte character set (JBP §4.6.3.1) whose codes are the
+/// ISO 8859-1 code points (JBP Annex D, Table D-1), so each byte decodes to the
+/// character with the same value: 0xC2 0xBF is the two characters `Â¿`, not
+/// the UTF-8 sequence for `¿`. Every other encoding decodes as UTF-8; the
+/// declared encoding is otherwise advisory on read, because real-world
+/// producers often deviate from it.
+pub(crate) fn decode_text(
+    encoding: Option<Encoding>,
+    bytes: &[u8],
+) -> Result<Cow<'_, str>, std::str::Utf8Error> {
+    if encoding == Some(Encoding::EcsA) && !bytes.is_ascii() {
+        return Ok(Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect()));
+    }
+    std::str::from_utf8(bytes).map(Cow::Borrowed)
+}
+
+/// Encode a string for a field with the given encoding: the inverse of
+/// [`decode_text`].
+///
+/// ECS-A encodes one byte per character, so a character above U+00FF has no
+/// encoding and is returned as the error. Every other encoding writes the
+/// string's UTF-8 bytes.
+pub(crate) fn encode_text(encoding: Option<Encoding>, s: &str) -> Result<Cow<'_, [u8]>, char> {
+    if encoding == Some(Encoding::EcsA) && !s.is_ascii() {
+        return s
+            .chars()
+            .map(|c| u8::try_from(c).map_err(|_| c))
+            .collect::<Result<Vec<u8>, char>>()
+            .map(Cow::Owned);
+    }
+    Ok(Cow::Borrowed(s.as_bytes()))
 }
 
 /// Byte order (endianness).
@@ -567,6 +605,77 @@ mod tests {
         // is_valid_byte always true (sequence context required)
         assert!(Encoding::Utf8.is_valid_byte(0x80));
         assert!(Encoding::Utf8.is_valid_byte(0xFF));
+    }
+
+    #[test]
+    fn encoding_ecs_a_validation() {
+        assert!(Encoding::EcsA.is_valid_byte(0x20));
+        assert!(Encoding::EcsA.is_valid_byte(0x7E));
+        assert!(Encoding::EcsA.is_valid_byte(0xA0));
+        assert!(Encoding::EcsA.is_valid_byte(0xB5)); // µ
+        assert!(Encoding::EcsA.is_valid_byte(0xFF));
+        // LF, CR, DEL and the C1 control range are not ECS-A (JBP §4.6.3.1)
+        assert!(!Encoding::EcsA.is_valid_byte(0x0A));
+        assert!(!Encoding::EcsA.is_valid_byte(0x0D));
+        assert!(!Encoding::EcsA.is_valid_byte(0x7F));
+        assert!(!Encoding::EcsA.is_valid_byte(0x80));
+        assert!(!Encoding::EcsA.is_valid_byte(0x9F));
+    }
+
+    #[test]
+    fn decode_text_ecs_a_is_one_character_per_byte() {
+        let decoded = decode_text(Some(Encoding::EcsA), b"\xC2\xBF  ").unwrap();
+        assert_eq!(decoded, "\u{C2}\u{BF}  "); // "Â¿", not "¿"
+        assert_eq!(decoded.chars().count(), 4);
+        // A lone high byte, invalid as UTF-8, still decodes
+        assert_eq!(decode_text(Some(Encoding::EcsA), b"\xB5m").unwrap(), "µm");
+        // ASCII borrows
+        assert!(matches!(
+            decode_text(Some(Encoding::EcsA), b"plain").unwrap(),
+            Cow::Borrowed("plain")
+        ));
+    }
+
+    #[test]
+    fn decode_text_other_encodings_are_utf8() {
+        assert_eq!(decode_text(Some(Encoding::Utf8), b"\xC2\xBF").unwrap(), "¿");
+        assert_eq!(decode_text(None, b"\xC2\xBF").unwrap(), "¿");
+        assert!(decode_text(Some(Encoding::BcsA), b"\xB5").is_err());
+        assert!(decode_text(Some(Encoding::Utf8), b"\xB5").is_err());
+    }
+
+    #[test]
+    fn encode_text_ecs_a_is_one_byte_per_character() {
+        assert_eq!(
+            encode_text(Some(Encoding::EcsA), "\u{C2}\u{BF}")
+                .unwrap()
+                .as_ref(),
+            b"\xC2\xBF"
+        );
+        assert_eq!(
+            encode_text(Some(Encoding::EcsA), "µm").unwrap().as_ref(),
+            b"\xB5m"
+        );
+        assert_eq!(encode_text(Some(Encoding::EcsA), "a€b"), Err('€'));
+        // Other encodings keep UTF-8
+        assert_eq!(
+            encode_text(Some(Encoding::Utf8), "¿").unwrap().as_ref(),
+            b"\xC2\xBF"
+        );
+        assert_eq!(encode_text(None, "¿").unwrap().as_ref(), b"\xC2\xBF");
+    }
+
+    #[test]
+    fn ecs_a_text_round_trips_every_byte() {
+        let bytes: Vec<u8> = (0x20..=0x7E).chain(0xA0..=0xFF).collect();
+        let decoded = decode_text(Some(Encoding::EcsA), &bytes).unwrap();
+        assert_eq!(decoded.chars().count(), bytes.len());
+        assert_eq!(
+            encode_text(Some(Encoding::EcsA), &decoded)
+                .unwrap()
+                .as_ref(),
+            &bytes[..]
+        );
     }
 
     #[test]

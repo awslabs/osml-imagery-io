@@ -45,61 +45,61 @@ seq:
   - id: ISCLAS
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image security classification (T, S, C, R, or U).
 
   - id: ISCLSY
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image security classification system.
 
   - id: ISCODE
     type: str
     size: 11
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image codewords.
 
   - id: ISCTLH
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image control and handling.
 
   - id: ISREL
     type: str
     size: 20
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image releasing instructions.
 
   - id: ISDCTP
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image declassification type.
 
   - id: ISDCDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Image declassification date.
 
   - id: ISDCXM
     type: str
     size: 4
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image declassification exemption.
 
   - id: ISDG
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image downgrade.
 
   - id: ISDGDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Image downgrade date.
 
   - id: ISCLTX
@@ -111,7 +111,7 @@ seq:
   - id: ISCATP
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image classification authority type.
 
   - id: ISCAUT
@@ -123,19 +123,19 @@ seq:
   - id: ISCRSN
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image classification reason.
 
   - id: ISSRDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Image security source date.
 
   - id: ISCTLN
     type: str
     size: 15
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Image security control number.
 
   # Encryption

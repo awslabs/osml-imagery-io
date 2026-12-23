@@ -61,61 +61,61 @@ seq:
   - id: FSCLAS
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File security classification (T, S, C, R, or U).
 
   - id: FSCLSY
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File security classification system.
 
   - id: FSCODE
     type: str
     size: 11
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File codewords.
 
   - id: FSCTLH
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File control and handling.
 
   - id: FSREL
     type: str
     size: 20
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File releasing instructions.
 
   - id: FSDCTP
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File declassification type.
 
   - id: FSDCDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: File declassification date.
 
   - id: FSDCXM
     type: str
     size: 4
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File declassification exemption.
 
   - id: FSDG
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File downgrade.
 
   - id: FSDGDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: File downgrade date.
 
   - id: FSCLTX
@@ -127,7 +127,7 @@ seq:
   - id: FSCATP
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File classification authority type.
 
   - id: FSCAUT
@@ -139,19 +139,19 @@ seq:
   - id: FSCRSN
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File classification reason.
 
   - id: FSSRDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: File security source date.
 
   - id: FSCTLN
     type: str
     size: 15
-    encoding: BCS-A
+    encoding: ECS-A
     doc: File security control number.
 
   # Copy and Version Numbers
@@ -190,7 +190,7 @@ seq:
   - id: OPHONE
     type: str
     size: 18
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Originator's phone number.
 
   # File Length

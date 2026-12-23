@@ -164,6 +164,11 @@ with IO.open(["image.ntf"], "r") as dataset:
     comrat = meta.get("COMRAT")           # None if IC is "NC" or "NM"
 ```
 
+Text fields such as `FTITLE`, `ONAME`, `IID2` and the security fields use the
+NITF Extended Character Set (ECS-A), which has one byte per character with the
+ISO 8859-1 (Latin-1) code points. They decode one character per byte: the bytes
+`0xC2 0xBF` read as the two characters `"Â¿"`, not as UTF-8 for `"¿"`.
+
 #### TRE Fields as Nested Dictionaries
 
 TRE (Tagged Record Extension) fields are grouped under their CETAG as nested
@@ -409,6 +414,12 @@ writer.metadata = file_meta
 Fields you don't set keep their defaults — `FSCLAS` defaults to `"U"`,
 `OSTAID` defaults to `"OSML_IO"`, `CLEVEL` defaults to `"03"`, and text
 fields default to blank.
+
+Header text values, including asset titles (written to `IID2`, `TXTITL` and
+`SNAME`), are encoded one byte per character and padded or truncated to the
+field's width in bytes. Characters up to U+00FF (`"é"`, `"µ"`) are accepted;
+a character above U+00FF (`"€"`, CJK) has no single-byte code, and writing it
+raises `ValueError` naming the field.
 
 #### Image Subheader Fields
 

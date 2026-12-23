@@ -42,7 +42,7 @@ class TestAssetProviderPolymorphism:
                 max_codepoint=ord('z')
             )
         ),
-        title=st.text(min_size=1, max_size=50),
+        title=st.text(min_size=1, max_size=50, alphabet=st.characters(max_codepoint=0xFF)),
         description=st.text(max_size=100),
         asset_type=st.sampled_from([AssetType.Text, AssetType.Data]),
     )
@@ -92,7 +92,7 @@ class TestAssetProviderPolymorphism:
                 max_codepoint=ord('z')
             )
         ),
-        title=st.text(min_size=1, max_size=50),
+        title=st.text(min_size=1, max_size=50, alphabet=st.characters(max_codepoint=0xFF)),
         description=st.text(max_size=100),
         num_cols=st.integers(min_value=16, max_value=128),
         num_rows=st.integers(min_value=16, max_value=128),

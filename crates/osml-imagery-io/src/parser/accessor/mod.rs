@@ -14,7 +14,6 @@ mod iterator;
 mod offset;
 pub(crate) mod read;
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,7 +21,7 @@ use std::sync::Arc;
 use crate::parser::error::AccessError;
 use crate::parser::expression::{EvalContext, EvalResult, ExpressionEvaluator, Node};
 use crate::parser::types::{
-    Endian, FieldDefinition, FieldType, RepeatSpec, SizeSpec, StructureDefinition,
+    decode_text, Endian, FieldDefinition, FieldType, RepeatSpec, SizeSpec, StructureDefinition,
 };
 use crate::parser::value::Value;
 
@@ -809,8 +808,8 @@ impl<'a> StructureAccessor<'a> {
 
         match &field.field_type {
             FieldType::String => {
-                let s = std::str::from_utf8(data).unwrap_or("");
-                Ok(Value::String(Cow::Borrowed(s)))
+                let s = decode_text(field.encoding, data).unwrap_or(Cow::Borrowed(""));
+                Ok(Value::String(s))
             }
             FieldType::Bytes => Ok(Value::Bytes(data)),
             FieldType::UnsignedInt(bytes) => {
@@ -1198,13 +1197,14 @@ impl<'a> StructureAccessor<'a> {
 
                 let value = match &field.field_type {
                     FieldType::String => {
-                        let s =
-                            std::str::from_utf8(bytes).map_err(|e| AccessError::EncodingError {
+                        let s = decode_text(field.encoding, bytes).map_err(|e| {
+                            AccessError::EncodingError {
                                 path: field.id.clone(),
                                 encoding: "UTF-8".to_string(),
                                 message: e.to_string(),
-                            })?;
-                        Value::String(Cow::Borrowed(s))
+                            }
+                        })?;
+                        Value::String(s)
                     }
                     FieldType::Bytes => Value::Bytes(bytes),
                     FieldType::UnsignedInt(byte_size) => {
