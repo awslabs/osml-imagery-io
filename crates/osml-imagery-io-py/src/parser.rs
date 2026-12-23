@@ -420,7 +420,8 @@ fn python_dict_to_json(values: &Bound<'_, PyDict>) -> PyResult<HashMap<String, s
 ///
 /// Handles ``None``, ``bool``, ``int``, ``float``, ``str``, ``list``/``tuple``,
 /// and ``dict``. Floats preserve fractional representation via
-/// `Number::from_f64`. ``bytes``-typed fields are passed as hex strings (see
+/// `Number::from_f64`; NaN and infinities become ``"NaN"``/``"Infinity"``/
+/// ``"-Infinity"``. ``bytes``-typed fields are passed as hex strings (see
 /// :meth:`StructureDefinition.encode`), so raw ``bytes`` objects are not a
 /// supported input type here.
 fn python_value_to_json(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
@@ -435,9 +436,14 @@ fn python_value_to_json(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value>
         Ok(serde_json::json!(n))
     } else if let Ok(f) = value.cast::<PyFloat>() {
         let n: f64 = f.extract()?;
-        serde_json::Number::from_f64(n)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| PyValueError::new_err(format!("Cannot convert float {} to JSON", n)))
+        // JSON has no NaN/infinity; use the strings `decode` returns for them,
+        // which `encode` parses back for an IEEE 754 field.
+        Ok(match serde_json::Number::from_f64(n) {
+            Some(num) => serde_json::Value::Number(num),
+            None if n.is_nan() => serde_json::Value::String("NaN".to_string()),
+            None if n > 0.0 => serde_json::Value::String("Infinity".to_string()),
+            None => serde_json::Value::String("-Infinity".to_string()),
+        })
     } else if let Ok(s) = value.cast::<PyString>() {
         Ok(serde_json::Value::String(s.extract()?))
     } else if let Ok(list) = value.cast::<PyList>() {

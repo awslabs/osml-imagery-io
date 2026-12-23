@@ -88,6 +88,23 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// JSON form of an IEEE 754 field value.
+///
+/// JSON numbers cannot be NaN or infinite, but TREs carry them on purpose
+/// (BANDSB ATMOSPHERIC_ADJUSTMENT_ALTITUDE is NaN unless the adjustment
+/// surface is "within atmosphere", STDI-0002 Vol 1 App X Table X.6-1). A
+/// non-finite value decodes to the string `"NaN"`, `"Infinity"` or
+/// `"-Infinity"`, which [`encode_value`](writer::encode) parses back for a
+/// float field, so the field round-trips instead of disappearing.
+fn float_to_json(f: f64) -> serde_json::Value {
+    match serde_json::Number::from_f64(f) {
+        Some(n) => serde_json::Value::Number(n),
+        None if f.is_nan() => serde_json::Value::String("NaN".to_string()),
+        None if f > 0.0 => serde_json::Value::String("Infinity".to_string()),
+        None => serde_json::Value::String("-Infinity".to_string()),
+    }
+}
+
 /// Convert a serde_json::Value to a WriteValue for scalar types.
 fn json_to_write_value(value: &serde_json::Value) -> Option<WriteValue> {
     match value {
@@ -634,7 +651,7 @@ fn value_to_json_seeded(
         }
         Value::Unsigned(n) => Some(serde_json::Value::Number((*n).into())),
         Value::Signed(n) => Some(serde_json::Value::Number((*n).into())),
-        Value::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
+        Value::Float(f) => Some(float_to_json(*f)),
         Value::Array(arr) => {
             // Every element shares the same enclosing scope, and each carries the
             // same referencing field — a parameterized element reference binds its
@@ -1409,5 +1426,52 @@ mod tests {
         );
         let reencoded = encode_fields(&def, &decoded, false).expect("re-encode");
         assert_eq!(reencoded, encoded);
+    }
+
+    /// Two big-endian IEEE 754 fields, 4 and 8 bytes wide.
+    fn float_def() -> StructureDefinition {
+        StructureDefinition::new("floats")
+            .with_field(
+                FieldDefinition::new("F4", FieldType::Float(4)).with_size(SizeSpec::fixed(4)),
+            )
+            .with_field(
+                FieldDefinition::new("F8", FieldType::Float(8)).with_size(SizeSpec::fixed(8)),
+            )
+    }
+
+    #[test]
+    fn non_finite_floats_round_trip_as_strings() {
+        let def = float_def();
+        for (f4, f8, f4_json, f8_json) in [
+            (f32::NAN, f64::NAN, "NaN", "NaN"),
+            (f32::INFINITY, f64::NEG_INFINITY, "Infinity", "-Infinity"),
+        ] {
+            let mut raw = f4.to_be_bytes().to_vec();
+            raw.extend_from_slice(&f8.to_be_bytes());
+
+            let decoded = decode_fields(&def, &raw, None);
+            assert_eq!(decoded.get("F4"), Some(&serde_json::json!(f4_json)));
+            assert_eq!(decoded.get("F8"), Some(&serde_json::json!(f8_json)));
+
+            let reencoded = encode_fields(&def, &decoded, false).expect("re-encode");
+            assert_eq!(reencoded, raw);
+        }
+    }
+
+    #[test]
+    fn finite_floats_stay_numbers_and_bad_strings_error() {
+        let def = float_def();
+        let mut raw = 1.5f32.to_be_bytes().to_vec();
+        raw.extend_from_slice(&(-2.25f64).to_be_bytes());
+        let decoded = decode_fields(&def, &raw, None);
+        assert_eq!(decoded.get("F4"), Some(&serde_json::json!(1.5)));
+        assert_eq!(decoded.get("F8"), Some(&serde_json::json!(-2.25)));
+
+        let mut fields = decoded.clone();
+        fields.insert("F4".to_string(), serde_json::json!("not a float"));
+        assert!(matches!(
+            encode_fields(&def, &fields, false),
+            Err(WriteError::ConversionError { .. })
+        ));
     }
 }
