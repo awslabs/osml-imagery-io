@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # A manual run also tests on Intel macOS (see test-rust).
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,6 +23,12 @@ env:
 # Platforms: 64-bit Linux (glibc) and macOS on both architectures. Windows is not
 # supported yet (osml-libjpeg-turbo-sys's libjpeg declarations are LP64-only and
 # osml-libtiff-sys cannot link statically on MSVC), so there is no Windows job.
+#
+# Intel macOS (macos-15-intel) runs test-rust only when this workflow is started
+# by hand (workflow_dispatch), not on pull requests or pushes: Homebrew has no
+# Intel macOS bottles, so native-deps compiles from source there and the job
+# takes 30-45 minutes. The release workflow's smoke job also installs and
+# imports the x86_64 macOS wheel on macos-15-intel at every release.
 #
 # Rust jobs link the C libraries dynamically through pkg-config, as a crates.io
 # consumer would (.github/actions/native-deps). Python jobs install one abi3
@@ -77,8 +85,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15: arm64; macos-15-intel: x86_64.
-        os: [ubuntu-24.04, macos-15, macos-15-intel]
+        # macos-15: arm64; macos-15-intel: x86_64, manual runs only (see the
+        # Platforms comment above).
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '["ubuntu-24.04", "macos-15", "macos-15-intel"]'
+          || '["ubuntu-24.04", "macos-15"]') }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

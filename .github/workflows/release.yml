@@ -410,7 +410,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # x86_64 and aarch64 Linux; arm64 (macos-15) and x86_64 (macos-15-intel) macOS.
+        # x86_64 and aarch64 Linux; arm64 (macos-15) and x86_64 (macos-15-intel)
+        # macOS. CI runs on Intel macOS only when started by hand, so this is the
+        # one automatic Intel check.
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
         python: ["3.11", "3.15"]
     steps:
