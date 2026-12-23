@@ -1,15 +1,14 @@
 """Spec-fidelity anchor for the PRJPSB (Appendix P) TRE.
 
-``PRJPSB`` (Table P-3) had parse-desynchronizing defects before the
-BUG_TRE_KSY_SPEC_CONFORMANCE Phase 3 fix: it led with an 80-byte ``PRJ`` name
-field instead of the spec ``PRN`` (3 BCS-A), placed ``XOR``/``YOR`` *before* the
-count and loop instead of last, and gave each loop element an invented 80-byte
-``PTB`` field on top of the single 15-byte ``PRJn`` parameter.
+Table P-3 lists ``PRN`` (projection name) as 3 BCS-A, but the same table
+defines ``CEL = 113 + (NUM_PRJ x 15)`` with a range of 00113 to 00248, and
+gives PRN the default "Transverse Mercator" (19 characters). Only an 80-byte
+PRN satisfies both: PRN80 + PCO2 + NUM_PRJ1 + XOR15 + YOR15 = 113. Conformance
+test files written by other producers use the 80-byte layout; a 3-byte PRN
+desynchronizes every later field (PCO reads "ns", NUM_PRJ reads "v").
 
-Each test asserts, against a spec-derived field configuration, the properties a
-self-consistent round trip cannot catch -- **field presence**, **field width**,
-**field order**, and **absolute total encoded length** taken from the spec's
-byte layout. They fail against the pre-fix ``.ksy``.
+The tests assert field width, field order, absolute length against the CEL
+rule, and a byte-for-byte round trip of a record laid out like those files.
 
 Spec: STDI-0002 Vol 1, Appendix P (GeoSDE) -- PRJPSB Table P-3 (pp. P-26 to P-28).
 """
@@ -21,70 +20,74 @@ from aws.osml.io import StructureRegistry
 
 STRUCTURES_DIR = Path("crates/osml-imagery-io/structures")
 
+# A Transverse Mercator PRJPSB with three parameters (central meridian,
+# scale factor, latitude of origin) and a 500 km false easting: CEL 158.
+TRANSVERSE_MERCATOR = (
+    b"Transverse Mercator".ljust(80)
+    + b"TC"
+    + b"3"
+    + b"-0000069.000000"
+    + b"00000000.999600"
+    + b"00000000.000000"
+    + b"000000500000000"
+    + b"000000010000000"
+)
+
 
 @pytest.fixture
-def registry():
+def definition():
     reg = StructureRegistry()
     reg.add_search_path(str(STRUCTURES_DIR))
-    return reg
+    defn = reg.get("tre_prjpsb")
+    assert defn is not None
+    return defn
+
+
+def _record(num_prj: int) -> dict:
+    return {
+        "PRN": "Transverse Mercator".ljust(80),
+        "PCO": "TC",
+        "NUM_PRJ": str(num_prj),
+        "PROJECTION_PARAMS": [{"PRJ": str(i).zfill(15)} for i in range(num_prj)],
+        "XOR": "0" * 15,
+        "YOR": "0" * 15,
+    }
 
 
 class TestPrjpsb:
-    """PRJPSB: PRN(3), PCO(2), NUM_PRJ(1), PRJn(15) loop, then XOR/YOR last."""
+    """PRJPSB: PRN(80), PCO(2), NUM_PRJ(1), PRJn(15) loop, then XOR/YOR last."""
 
-    def _record(self, num_prj: int) -> dict:
-        return {
-            "PRN": "TC ",
-            "PCO": "TC",
-            "NUM_PRJ": str(num_prj),
-            "PROJECTION_PARAMS": [
-                {"PRJ": str(i).zfill(15)} for i in range(num_prj)
-            ],
-            "XOR": "0" * 15,
-            "YOR": "0" * 15,
-        }
+    def test_decodes_transverse_mercator(self, definition):
+        """Every field lands on its spec offset; nothing shifts into the next."""
+        assert len(TRANSVERSE_MERCATOR) == 113 + 3 * 15
 
-    def test_field_names_sizes_and_order(self, registry):
-        """PRN(3)/PCO(2)/NUM_PRJ(1) lead; no invented PTB; XOR/YOR are last."""
-        defn = registry.get("tre_prjpsb")
-        assert defn is not None
+        decoded = definition.decode(TRANSVERSE_MERCATOR)
 
-        decoded = defn.decode(defn.encode(self._record(2)))
+        assert decoded["PRN"].rstrip() == "Transverse Mercator"
+        assert len(decoded["PRN"]) == 80
+        assert decoded["PCO"] == "TC"
+        assert decoded["NUM_PRJ"] == "3"
+        assert [p["PRJ"] for p in decoded["PROJECTION_PARAMS"]] == [
+            "-0000069.000000",
+            "00000000.999600",
+            "00000000.000000",
+        ]
+        assert decoded["XOR"] == "000000500000000"
+        assert decoded["YOR"] == "000000010000000"
 
-        assert len(decoded["PRN"]) == 3, "PRN must be the 3-byte name field"
-        assert len(decoded["PCO"]) == 2, "PCO must be 2 bytes"
-        assert len(decoded["NUM_PRJ"]) == 1, "NUM_PRJ must be 1 byte"
-        # The invented 80-byte name field must be gone.
-        assert "PRJ" not in decoded, "the pre-fix 80-byte PRJ field must be gone"
+    def test_transverse_mercator_round_trips(self, definition):
+        assert definition.encode(definition.decode(TRANSVERSE_MERCATOR)) == TRANSVERSE_MERCATOR
 
-        # Each loop element is a single 15-byte BCS-N parameter, no PTB.
-        params = decoded["PROJECTION_PARAMS"]
-        assert len(params) == 2
-        for p in params:
-            assert len(p["PRJ"]) == 15, "PRJn must be a single 15-byte parameter"
-            assert "PTB" not in p, "the invented 80-byte PTB must be gone"
+    @pytest.mark.parametrize("num_prj", [0, 1, 9])
+    def test_total_length_matches_cel_rule(self, definition, num_prj):
+        """Encoded length is CEL = 113 + NUM_PRJ*15 (00113 to 00248)."""
+        raw = definition.encode(_record(num_prj))
+        assert len(raw) == 113 + num_prj * 15
 
-        # XOR/YOR carry through the round trip (they now trail the loop).
-        assert len(decoded["XOR"]) == 15
-        assert len(decoded["YOR"]) == 15
-
-    @pytest.mark.parametrize("num_prj", [0, 1, 5])
-    def test_total_length(self, registry, num_prj):
-        """Record length follows the field table: 36 + NUM_PRJ*15.
-
-        (The Table P-3 CEL formula 113 + NUM_PRJ*15 is stale -- it reflects the
-        legacy 80-byte name field; the authoritative field rows give PRN=3.)
-        """
-        defn = registry.get("tre_prjpsb")
-        assert defn is not None
-
-        raw = defn.encode(self._record(num_prj))
-        # PRN3 + PCO2 + NUM_PRJ1 + PRJn(15*n) + XOR15 + YOR15
-        expected = 3 + 2 + 1 + num_prj * 15 + 15 + 15
-        assert len(raw) == expected
-
-    def test_round_trip(self, registry):
-        defn = registry.get("tre_prjpsb")
-        assert defn is not None
-        raw = defn.encode(self._record(3))
-        assert defn.encode(defn.decode(raw)) == raw
+    def test_field_order(self, definition):
+        """The PRJn loop sits between NUM_PRJ and the trailing XOR/YOR."""
+        raw = definition.encode(_record(2))
+        assert raw[80:82] == b"TC"
+        assert raw[82:83] == b"2"
+        assert raw[83:113] == b"0" * 15 + b"1".zfill(15)
+        assert raw[113:] == b"0" * 30

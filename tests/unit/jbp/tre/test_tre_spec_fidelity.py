@@ -499,14 +499,15 @@ SPEC_ANCHORS = [
         tre="tre_prjpsb",
         spec="STDI-0002 Vol 1, App P, Table P-3 (pp. P-26 to P-28)",
         values={
-            "PRN": "TC ", "PCO": "TC", "NUM_PRJ": "2",
+            "PRN": "Transverse Mercator".ljust(80), "PCO": "TC", "NUM_PRJ": "2",
             "PROJECTION_PARAMS": [
                 {"PRJ": str(i).zfill(15)} for i in range(2)
             ],
             "XOR": "0" * 15, "YOR": "0" * 15,
         },
-        total_bytes=66,  # PRN3 + PCO2 + NUM_PRJ1 + 2*PRJ15 + XOR15 + YOR15
-        field_widths={"PRN": 3, "NUM_PRJ": 1},
+        # PRN80 + PCO2 + NUM_PRJ1 + 2*PRJ15 + XOR15 + YOR15 = CEL 113 + 2*15
+        total_bytes=143,
+        field_widths={"PRN": 80, "NUM_PRJ": 1},
     ),
     SpecAnchor(
         tre="tre_maplob",

@@ -424,12 +424,13 @@ impl DefinitionLoader {
                     | Some("s8le") => Ok(SizeSpec::Fixed(8)),
                     Some("f4") | Some("f4be") | Some("f4le") => Ok(SizeSpec::Fixed(4)),
                     Some("f8") | Some("f8be") | Some("f8le") => Ok(SizeSpec::Fixed(8)),
-                    Some(type_name) if !type_name.starts_with("str") => {
+                    Some(type_name) if !type_name.starts_with("str") && type_name != "bytes" => {
                         // Type references don't need explicit size - size comes from the type
                         Ok(SizeSpec::Fixed(0))
                     }
                     _ => {
-                        // For strings without size, check if there's a size-eos flag
+                        // Strings and bytes have no implicit size: without `size`
+                        // they need a size-eos flag
                         if raw.size_eos.unwrap_or(false) {
                             Ok(SizeSpec::Eos)
                         } else {
@@ -1145,6 +1146,38 @@ seq:
         let def = DefinitionLoader::load_str(yaml).unwrap();
         assert_eq!(def.fields[0].field_type, FieldType::String);
         assert!(matches!(def.fields[0].size, SizeSpec::Fixed(100)));
+    }
+
+    #[test]
+    fn load_ksy_with_bytes_size_eos() {
+        // `bytes` is not a type reference: `size-eos` must give it the rest of
+        // the data, not a zero size.
+        let yaml = r#"
+meta:
+  id: test_struct
+seq:
+  - id: stuffing
+    type: bytes
+    size-eos: true
+"#;
+        let def = DefinitionLoader::load_str(yaml).unwrap();
+        assert_eq!(def.fields[0].field_type, FieldType::Bytes);
+        assert!(matches!(def.fields[0].size, SizeSpec::Eos));
+    }
+
+    #[test]
+    fn load_ksy_bytes_without_size_is_an_error() {
+        let yaml = r#"
+meta:
+  id: test_struct
+seq:
+  - id: data
+    type: bytes
+"#;
+        assert!(matches!(
+            DefinitionLoader::load_str(yaml),
+            Err(LoadError::MissingField { .. })
+        ));
     }
 
     #[test]
