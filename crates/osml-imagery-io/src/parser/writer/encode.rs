@@ -4,7 +4,7 @@
 //! into binary format according to field definitions.
 
 use crate::parser::error::WriteError;
-use crate::parser::types::{Encoding, Endian, FieldDefinition, FieldType};
+use crate::parser::types::{encode_text, Encoding, Endian, FieldDefinition, FieldType};
 
 use super::integer::{encode_signed, encode_unsigned};
 use super::validation::{get_pad_char, validate_encoding};
@@ -97,7 +97,9 @@ pub fn encode_value(
 /// For BCS-N and BCS-NPI fields, values that are too short are left-padded
 /// with zeros (numeric convention), and values that are too long are
 /// auto-formatted by parsing as a number and reformatting to fit. For other
-/// encodings, short values are right-padded with spaces.
+/// encodings, short values are right-padded with spaces. ECS-A values encode
+/// one byte per character (see [`encode_text`]), so the width check and the
+/// padding count bytes on disk, not UTF-8 bytes.
 pub fn encode_string(
     s: &str,
     field: &FieldDefinition,
@@ -115,7 +117,8 @@ pub fn encode_string(
         s
     };
 
-    let bytes = value.as_bytes();
+    let encoded = encode_field_text(value, field, path)?;
+    let bytes = encoded.as_ref();
 
     if bytes.len() > size {
         return Err(WriteError::ValueTooLarge {
@@ -140,6 +143,22 @@ pub fn encode_string(
     }
 
     Ok(result)
+}
+
+/// Encode a string field's text with [`encode_text`], reporting a character the
+/// field's encoding cannot represent (an ECS-A character above U+00FF).
+pub fn encode_field_text<'s>(
+    s: &'s str,
+    field: &FieldDefinition,
+    path: &str,
+) -> Result<std::borrow::Cow<'s, [u8]>, WriteError> {
+    encode_text(field.encoding, s).map_err(|c| WriteError::ValidationError {
+        path: path.to_string(),
+        message: format!(
+            "Character {:?} (U+{:04X}) is not an ECS-A character (one byte, up to U+00FF)",
+            c, c as u32
+        ),
+    })
 }
 
 /// Format a numeric string to fit a fixed-width field.

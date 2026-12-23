@@ -521,11 +521,11 @@ fn encode_eos_value(
 ) -> Result<Vec<u8>, WriteError> {
     let bytes = match value {
         WriteValue::String(s) => {
-            let b = s.as_bytes();
+            let b = encode::encode_field_text(s, field, path)?;
             if let Some(encoding) = field.encoding {
-                validate_encoding(b, encoding, path, strict)?;
+                validate_encoding(&b, encoding, path, strict)?;
             }
-            b.to_vec()
+            b.into_owned()
         }
         WriteValue::Bytes(b) => b.clone(),
         _ => {

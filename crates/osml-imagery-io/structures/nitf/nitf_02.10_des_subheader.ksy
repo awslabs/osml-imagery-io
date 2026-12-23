@@ -34,61 +34,61 @@ seq:
   - id: DESCLAS
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES security classification (T, S, C, R, or U).
 
   - id: DESCLSY
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES security classification system.
 
   - id: DESCODE
     type: str
     size: 11
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES codewords.
 
   - id: DESCTLH
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES control and handling.
 
   - id: DESREL
     type: str
     size: 20
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES releasing instructions.
 
   - id: DESDCTP
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES declassification type.
 
   - id: DESDCDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: DES declassification date.
 
   - id: DESDCXM
     type: str
     size: 4
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES declassification exemption.
 
   - id: DESDG
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES downgrade.
 
   - id: DESDGDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: DES downgrade date.
 
   - id: DESCLTX
@@ -100,7 +100,7 @@ seq:
   - id: DESCATP
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES classification authority type.
 
   - id: DESCAUT
@@ -112,19 +112,19 @@ seq:
   - id: DESCRSN
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES classification reason.
 
   - id: DESSRDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: DES security source date.
 
   - id: DESCTLN
     type: str
     size: 15
-    encoding: BCS-A
+    encoding: ECS-A
     doc: DES security control number.
 
   # DES Overflowed Header Type (conditional on DESID)

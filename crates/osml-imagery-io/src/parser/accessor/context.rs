@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::parser::error::AccessError;
 use crate::parser::expression::{EvalContext, EvalResult, Expression, ExpressionEvaluator, Node};
 use crate::parser::types::{
-    Endian, FieldDefinition, FieldType, RepeatSpec, SizeSpec, StructureDefinition,
+    decode_text, Endian, FieldDefinition, FieldType, RepeatSpec, SizeSpec, StructureDefinition,
 };
 use crate::parser::value::Value;
 
@@ -165,8 +165,8 @@ fn read_simple_value<'a>(
 
     match &field.field_type {
         FieldType::String => {
-            let s = std::str::from_utf8(data).unwrap_or("");
-            Ok(Value::String(Cow::Borrowed(s)))
+            let s = decode_text(field.encoding, data).unwrap_or(Cow::Borrowed(""));
+            Ok(Value::String(s))
         }
         FieldType::Bytes => Ok(Value::Bytes(data)),
         FieldType::UnsignedInt(bytes) => {

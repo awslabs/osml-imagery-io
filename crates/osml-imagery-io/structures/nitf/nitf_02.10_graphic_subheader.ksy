@@ -34,61 +34,61 @@ seq:
   - id: SSCLAS
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic security classification (T, S, C, R, or U).
 
   - id: SSCLSY
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic security classification system.
 
   - id: SSCODE
     type: str
     size: 11
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic codewords.
 
   - id: SSCTLH
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic control and handling.
 
   - id: SSREL
     type: str
     size: 20
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic releasing instructions.
 
   - id: SSDCTP
     type: str
     size: 2
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic declassification type.
 
   - id: SSDCDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Graphic declassification date.
 
   - id: SSDCXM
     type: str
     size: 4
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic declassification exemption.
 
   - id: SSDG
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic downgrade.
 
   - id: SSDGDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Graphic downgrade date.
 
   - id: SSCLTX
@@ -100,7 +100,7 @@ seq:
   - id: SSCATP
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic classification authority type.
 
   - id: SSCAUT
@@ -112,19 +112,19 @@ seq:
   - id: SSCRSN
     type: str
     size: 1
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic classification reason.
 
   - id: SSSRDT
     type: str
     size: 8
-    encoding: BCS-N
+    encoding: ECS-A
     doc: Graphic security source date.
 
   - id: SSCTLN
     type: str
     size: 15
-    encoding: BCS-A
+    encoding: ECS-A
     doc: Graphic security control number.
 
   # Encryption

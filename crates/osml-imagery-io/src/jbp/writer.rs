@@ -28,7 +28,7 @@ use crate::jbp::tre::{
 };
 use crate::jbp::tre_fields::serialize_tre_groups_to_envelopes;
 use crate::jbp::types::{NitfFormat, SegmentType};
-use crate::parser::StructureRegistry;
+use crate::parser::{encode_text, Encoding, StructureRegistry};
 use crate::role::Role;
 use crate::traits::{AssetProvider, DatasetWriterImpl, ImageAssetProvider, MetadataProvider};
 // Used only by the test submodules (imported via `use super::*`).
@@ -39,41 +39,45 @@ use crate::types::AssetType;
 /// Maximum TRE data size for UDID field (UDIDL max 99999 - 3 bytes for UDOFL).
 const MAX_UDID_TRE_SIZE: usize = 99996;
 
-/// Truncate a UTF-8 string to at most `max_bytes` bytes, ensuring the result
-/// ends at a valid character boundary. Returns a string slice that is safe
-/// to use with byte-based operations.
+/// Encode a header or subheader text value into a fixed-width field: one byte
+/// per character, truncated to `size` bytes and right-padded with spaces
+/// (JBP-2021.2-017).
 ///
-/// NITF fields are fixed-width ASCII fields, so we need to truncate strings
-/// that may contain multi-byte UTF-8 characters without splitting a character.
-fn truncate_to_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    // Find the largest byte index <= max_bytes that is a char boundary
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+/// Header text fields are ECS-A or BCS-A, both single-byte sets whose codes
+/// are the ISO 8859-1 code points (JBP §4.6.3.1, Annex D Table D-1), so the
+/// field width counts characters and bytes alike. A character above U+00FF
+/// has no single-byte code and is rejected; `field` names it in the error.
+fn text_field(value: &str, size: usize, field: &str) -> Result<Vec<u8>, JBPError> {
+    let mut bytes = encode_text(Some(Encoding::EcsA), value)
+        .map_err(|c| JBPError::ValidationError {
+            message: format!(
+                "{field}: character {c:?} (U+{:04X}) is not an ECS-A character \
+                 (header text fields are one byte per character, up to U+00FF)",
+                c as u32
+            ),
+        })?
+        .into_owned();
+    bytes.truncate(size);
+    bytes.resize(size, b' ');
+    Ok(bytes)
 }
 
-/// Look up a metadata field by name, returning the value truncated/padded to
-/// `size` bytes. Falls back to `default` when the key is absent.
+/// Look up a metadata text field by name and encode it into `size` bytes with
+/// [`text_field`]. Falls back to `default` when the key is absent.
 ///
-/// For string fields the value is space-padded on the right. For binary fields
-/// (like FBKGC) callers should use [`get_metadata_bytes`] instead.
+/// For binary fields (like FBKGC) callers should use [`get_metadata_bytes`]
+/// instead.
 fn get_metadata_field(
     metadata_dict: &std::collections::HashMap<String, serde_json::Value>,
     key: &str,
     default: &str,
     size: usize,
-) -> String {
+) -> Result<Vec<u8>, JBPError> {
     let value = metadata_dict
         .get(key)
         .and_then(|v| v.as_str())
         .unwrap_or(default);
-    let truncated = truncate_to_bytes(value, size);
-    format!("{:width$}", truncated, width = size)
+    text_field(value, size, key)
 }
 
 /// Look up a binary metadata field by name, returning exactly `size` bytes.
@@ -120,55 +124,56 @@ fn write_security_fields(
     buf: &mut Vec<u8>,
     metadata_dict: &std::collections::HashMap<String, serde_json::Value>,
     prefix: &str,
-) {
+) -> Result<(), JBPError> {
     // xSCLAS (1)
-    let clas = get_metadata_field(metadata_dict, &format!("{prefix}CLAS"), "U", 1);
-    buf.extend_from_slice(clas.as_bytes());
+    let clas = get_metadata_field(metadata_dict, &format!("{prefix}CLAS"), "U", 1)?;
+    buf.extend_from_slice(&clas);
     // xSCLSY (2)
-    let clsy = get_metadata_field(metadata_dict, &format!("{prefix}CLSY"), "", 2);
-    buf.extend_from_slice(clsy.as_bytes());
+    let clsy = get_metadata_field(metadata_dict, &format!("{prefix}CLSY"), "", 2)?;
+    buf.extend_from_slice(&clsy);
     // xSCODE (11)
-    let code = get_metadata_field(metadata_dict, &format!("{prefix}CODE"), "", 11);
-    buf.extend_from_slice(code.as_bytes());
+    let code = get_metadata_field(metadata_dict, &format!("{prefix}CODE"), "", 11)?;
+    buf.extend_from_slice(&code);
     // xSCTLH (2)
-    let ctlh = get_metadata_field(metadata_dict, &format!("{prefix}CTLH"), "", 2);
-    buf.extend_from_slice(ctlh.as_bytes());
+    let ctlh = get_metadata_field(metadata_dict, &format!("{prefix}CTLH"), "", 2)?;
+    buf.extend_from_slice(&ctlh);
     // xSREL (20)
-    let rel = get_metadata_field(metadata_dict, &format!("{prefix}REL"), "", 20);
-    buf.extend_from_slice(rel.as_bytes());
+    let rel = get_metadata_field(metadata_dict, &format!("{prefix}REL"), "", 20)?;
+    buf.extend_from_slice(&rel);
     // xSDCTP (2)
-    let dctp = get_metadata_field(metadata_dict, &format!("{prefix}DCTP"), "", 2);
-    buf.extend_from_slice(dctp.as_bytes());
+    let dctp = get_metadata_field(metadata_dict, &format!("{prefix}DCTP"), "", 2)?;
+    buf.extend_from_slice(&dctp);
     // xSDCDT (8)
-    let dcdt = get_metadata_field(metadata_dict, &format!("{prefix}DCDT"), "", 8);
-    buf.extend_from_slice(dcdt.as_bytes());
+    let dcdt = get_metadata_field(metadata_dict, &format!("{prefix}DCDT"), "", 8)?;
+    buf.extend_from_slice(&dcdt);
     // xSDCXM (4)
-    let dcxm = get_metadata_field(metadata_dict, &format!("{prefix}DCXM"), "", 4);
-    buf.extend_from_slice(dcxm.as_bytes());
+    let dcxm = get_metadata_field(metadata_dict, &format!("{prefix}DCXM"), "", 4)?;
+    buf.extend_from_slice(&dcxm);
     // xSDG (1)
-    let dg = get_metadata_field(metadata_dict, &format!("{prefix}DG"), "", 1);
-    buf.extend_from_slice(dg.as_bytes());
+    let dg = get_metadata_field(metadata_dict, &format!("{prefix}DG"), "", 1)?;
+    buf.extend_from_slice(&dg);
     // xSDGDT (8)
-    let dgdt = get_metadata_field(metadata_dict, &format!("{prefix}DGDT"), "", 8);
-    buf.extend_from_slice(dgdt.as_bytes());
+    let dgdt = get_metadata_field(metadata_dict, &format!("{prefix}DGDT"), "", 8)?;
+    buf.extend_from_slice(&dgdt);
     // xSCLTX (43)
-    let cltx = get_metadata_field(metadata_dict, &format!("{prefix}CLTX"), "", 43);
-    buf.extend_from_slice(cltx.as_bytes());
+    let cltx = get_metadata_field(metadata_dict, &format!("{prefix}CLTX"), "", 43)?;
+    buf.extend_from_slice(&cltx);
     // xSCATP (1)
-    let catp = get_metadata_field(metadata_dict, &format!("{prefix}CATP"), "", 1);
-    buf.extend_from_slice(catp.as_bytes());
+    let catp = get_metadata_field(metadata_dict, &format!("{prefix}CATP"), "", 1)?;
+    buf.extend_from_slice(&catp);
     // xSCAUT (40)
-    let caut = get_metadata_field(metadata_dict, &format!("{prefix}CAUT"), "", 40);
-    buf.extend_from_slice(caut.as_bytes());
+    let caut = get_metadata_field(metadata_dict, &format!("{prefix}CAUT"), "", 40)?;
+    buf.extend_from_slice(&caut);
     // xSCRSN (1)
-    let crsn = get_metadata_field(metadata_dict, &format!("{prefix}CRSN"), "", 1);
-    buf.extend_from_slice(crsn.as_bytes());
+    let crsn = get_metadata_field(metadata_dict, &format!("{prefix}CRSN"), "", 1)?;
+    buf.extend_from_slice(&crsn);
     // xSSRDT (8)
-    let srdt = get_metadata_field(metadata_dict, &format!("{prefix}SRDT"), "", 8);
-    buf.extend_from_slice(srdt.as_bytes());
+    let srdt = get_metadata_field(metadata_dict, &format!("{prefix}SRDT"), "", 8)?;
+    buf.extend_from_slice(&srdt);
     // xSCTLN (15)
-    let ctln = get_metadata_field(metadata_dict, &format!("{prefix}CTLN"), "", 15);
-    buf.extend_from_slice(ctln.as_bytes());
+    let ctln = get_metadata_field(metadata_dict, &format!("{prefix}CTLN"), "", 15)?;
+    buf.extend_from_slice(&ctln);
+    Ok(())
 }
 
 /// Maximum TRE data size for IXSHD field (IXSHDL max 99999 - 3 bytes for IXSOFL).
@@ -827,7 +832,7 @@ impl JBPDatasetWriter {
         if envelopes.is_empty() {
             // No TREs, create subheader without TRE data
             return Ok((
-                self.create_image_subheader_with_tres(asset, &[], None, &validated_hints),
+                self.create_image_subheader_with_tres(asset, &[], None, &validated_hints)?,
                 None,
                 validated_hints,
             ));
@@ -857,7 +862,7 @@ impl JBPDatasetWriter {
             &tre_bytes,
             overflow_data.as_ref(),
             &validated_hints,
-        );
+        )?;
 
         Ok((subheader, overflow_data, validated_hints))
     }
@@ -883,7 +888,7 @@ impl JBPDatasetWriter {
         // Extract TRE bytes from asset metadata if registry is available
         let tre_bytes = self.extract_tre_bytes_from_asset(asset)?;
         Ok((
-            self.create_image_subheader_with_tres(asset, &tre_bytes, None, &validated_hints),
+            self.create_image_subheader_with_tres(asset, &tre_bytes, None, &validated_hints)?,
             validated_hints,
         ))
     }
@@ -1848,7 +1853,7 @@ impl JBPDatasetWriter {
         tre_bytes: &[u8],
         overflow: Option<&OverflowTreData>,
         hints: &EncodingHints,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, CodecError> {
         // Extract image properties from the asset provider
         let props = Self::extract_image_properties(asset);
 
@@ -1856,16 +1861,9 @@ impl JBPDatasetWriter {
         let metadata = asset.provider.metadata();
         let metadata_dict = metadata.entries(None);
 
-        // Helper to get metadata value or default
-        let get_field = |key: &str, default: &str, max_len: usize| -> String {
-            metadata_dict
-                .get(key)
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| default.to_string())
-                .chars()
-                .take(max_len)
-                .collect::<String>()
+        // Helper to get a metadata text field (or its default) as field bytes
+        let get_field = |key: &str, default: &str, size: usize| {
+            get_metadata_field(&metadata_dict, key, default, size)
         };
 
         let mut subheader = Vec::new();
@@ -1873,26 +1871,26 @@ impl JBPDatasetWriter {
         // IM (2) - File Part Type
         subheader.extend_from_slice(b"IM");
         // IID1 (10) - Image Identifier 1 (use metadata if provided, else asset.key)
-        let iid1_default = truncate_to_bytes(&asset.key, 10);
-        let iid1 = format!("{:10}", get_field("IID1", iid1_default, 10));
-        subheader.extend_from_slice(iid1.as_bytes());
+        let iid1_default = asset.key.as_str();
+        let iid1 = get_field("IID1", iid1_default, 10)?;
+        subheader.extend_from_slice(&iid1);
         // IDATIM (14) - Image Date and Time
-        let idatim = format!("{:14}", get_field("IDATIM", "", 14));
-        subheader.extend_from_slice(idatim.as_bytes());
+        let idatim = get_field("IDATIM", "", 14)?;
+        subheader.extend_from_slice(&idatim);
         // TGTID (17) - Target Identifier
-        let tgtid = format!("{:17}", get_field("TGTID", "", 17));
-        subheader.extend_from_slice(tgtid.as_bytes());
+        let tgtid = get_field("TGTID", "", 17)?;
+        subheader.extend_from_slice(&tgtid);
         // IID2 (80) - Image Identifier 2 (use metadata if provided, else asset.title)
-        let iid2_default = truncate_to_bytes(&asset.title, 80);
-        let iid2 = format!("{:80}", get_field("IID2", iid2_default, 80));
-        subheader.extend_from_slice(iid2.as_bytes());
+        let iid2_default = asset.title.as_str();
+        let iid2 = get_field("IID2", iid2_default, 80)?;
+        subheader.extend_from_slice(&iid2);
         // ISCLAS through ISCTLN — security classification block
-        write_security_fields(&mut subheader, &metadata_dict, "IS");
+        write_security_fields(&mut subheader, &metadata_dict, "IS")?;
         // ENCRYP (1) - Encryption
         subheader.extend_from_slice(b"0");
         // ISORCE (42) - Image Source (use metadata if provided)
-        let isorce = format!("{:42}", get_field("ISORCE", "", 42));
-        subheader.extend_from_slice(isorce.as_bytes());
+        let isorce = get_field("ISORCE", "", 42)?;
+        subheader.extend_from_slice(&isorce);
         // NROWS (8) - Number of Significant Rows
         subheader.extend_from_slice(format!("{:08}", props.nrows).as_bytes());
         // NCOLS (8) - Number of Significant Columns
@@ -1902,20 +1900,20 @@ impl JBPDatasetWriter {
         // IREP (8) - Image Representation
         subheader.extend_from_slice(format!("{:8}", props.irep).as_bytes());
         // ICAT (8) - Image Category
-        let icat = get_field("ICAT", "VIS", 8);
-        subheader.extend_from_slice(format!("{:8}", icat).as_bytes());
+        let icat = get_field("ICAT", "VIS", 8)?;
+        subheader.extend_from_slice(&icat);
         // ABPP (2) - Actual Bits Per Pixel
         subheader.extend_from_slice(format!("{:02}", props.abpp).as_bytes());
         // PJUST (1) - Pixel Justification
         subheader.extend_from_slice(b"R");
         // ICORDS (1) - Image Coordinate Representation
-        let icords = get_field("ICORDS", "", 1);
-        subheader.extend_from_slice(format!("{:1}", icords).as_bytes());
+        let icords = get_field("ICORDS", "", 1)?;
+        subheader.extend_from_slice(&icords);
         // IGEOLO (60) - Image Geographic Location (conditional on ICORDS)
         // Present when ICORDS is not blank/empty
-        if !icords.trim().is_empty() {
-            let igeolo = get_field("IGEOLO", "", 60);
-            subheader.extend_from_slice(format!("{:60}", igeolo).as_bytes());
+        if icords != b" " {
+            let igeolo = get_field("IGEOLO", "", 60)?;
+            subheader.extend_from_slice(&igeolo);
         }
         // NICOM (1) - Number of Image Comments
         subheader.extend_from_slice(b"0");
@@ -2036,7 +2034,7 @@ impl JBPDatasetWriter {
         // For now, we don't use IXSHD (extended subheader), only UDID
         subheader.extend_from_slice(b"00000");
 
-        subheader
+        Ok(subheader)
     }
 
     /// Extract TRE bytes from an asset's metadata.
@@ -2101,7 +2099,7 @@ impl JBPDatasetWriter {
     }
 
     /// Create a minimal text subheader.
-    fn create_text_subheader(&self, asset: &QueuedAsset) -> Vec<u8> {
+    fn create_text_subheader(&self, asset: &QueuedAsset) -> Result<Vec<u8>, CodecError> {
         let mut subheader = Vec::new();
 
         // Get metadata for user-settable fields
@@ -2111,29 +2109,29 @@ impl JBPDatasetWriter {
         // TE (2) - File Part Type
         subheader.extend_from_slice(b"TE");
         // TEXTID (7) - Text Identifier
-        let textid = format!("{:7}", truncate_to_bytes(&asset.key, 7));
-        subheader.extend_from_slice(textid.as_bytes());
+        let textid = text_field(&asset.key, 7, "TEXTID")?;
+        subheader.extend_from_slice(&textid);
         // TXTALVL (3) - Text Attachment Level
         subheader.extend_from_slice(b"000");
         // TXTDT (14) - Text Date and Time
-        let txtdt = get_metadata_field(&metadata_dict, "TXTDT", "", 14);
-        subheader.extend_from_slice(txtdt.as_bytes());
+        let txtdt = get_metadata_field(&metadata_dict, "TXTDT", "", 14)?;
+        subheader.extend_from_slice(&txtdt);
         // TXTITL (80) - Text Title
-        let txtitl = format!("{:80}", truncate_to_bytes(&asset.title, 80));
-        subheader.extend_from_slice(txtitl.as_bytes());
+        let txtitl = text_field(&asset.title, 80, "TXTITL")?;
+        subheader.extend_from_slice(&txtitl);
         // Security fields (TSCLAS through TSCTLN)
-        write_security_fields(&mut subheader, &metadata_dict, "TS");
+        write_security_fields(&mut subheader, &metadata_dict, "TS")?;
         // ENCRYP (1) - Encryption
         subheader.extend_from_slice(b"0");
         // TXTFMT (3) - Text Format
-        let txtfmt = get_metadata_field(&metadata_dict, "TXTFMT", "MTF", 3);
-        subheader.extend_from_slice(txtfmt.as_bytes());
+        let txtfmt = get_metadata_field(&metadata_dict, "TXTFMT", "MTF", 3)?;
+        subheader.extend_from_slice(&txtfmt);
 
-        subheader
+        Ok(subheader)
     }
 
     /// Create a minimal graphic subheader.
-    fn create_graphic_subheader(&self, asset: &QueuedAsset) -> Vec<u8> {
+    fn create_graphic_subheader(&self, asset: &QueuedAsset) -> Result<Vec<u8>, CodecError> {
         let mut subheader = Vec::new();
 
         // Get metadata for user-settable fields
@@ -2143,44 +2141,44 @@ impl JBPDatasetWriter {
         // SY (2) - File Part Type
         subheader.extend_from_slice(b"SY");
         // SID (10) - Graphic Identifier
-        let sid = format!("{:10}", truncate_to_bytes(&asset.key, 10));
-        subheader.extend_from_slice(sid.as_bytes());
+        let sid = text_field(&asset.key, 10, "SID")?;
+        subheader.extend_from_slice(&sid);
         // SNAME (20) - Graphic Name
-        let sname = format!("{:20}", truncate_to_bytes(&asset.title, 20));
-        subheader.extend_from_slice(sname.as_bytes());
+        let sname = text_field(&asset.title, 20, "SNAME")?;
+        subheader.extend_from_slice(&sname);
         // Security fields (SSCLAS through SSCTLN)
-        write_security_fields(&mut subheader, &metadata_dict, "SS");
+        write_security_fields(&mut subheader, &metadata_dict, "SS")?;
         // ENCRYP (1) - Encryption
         subheader.extend_from_slice(b"0");
         // SFMT (1) - Graphic Type
-        let sfmt = get_metadata_field(&metadata_dict, "SFMT", "C", 1);
-        subheader.extend_from_slice(sfmt.as_bytes());
+        let sfmt = get_metadata_field(&metadata_dict, "SFMT", "C", 1)?;
+        subheader.extend_from_slice(&sfmt);
         // SSTRUCT (13) - Reserved
         subheader.extend_from_slice(&[0u8; 13]);
         // SDLVL (3) - Graphic Display Level
-        let sdlvl = get_metadata_field(&metadata_dict, "SDLVL", "001", 3);
-        subheader.extend_from_slice(sdlvl.as_bytes());
+        let sdlvl = get_metadata_field(&metadata_dict, "SDLVL", "001", 3)?;
+        subheader.extend_from_slice(&sdlvl);
         // SALVL (3) - Graphic Attachment Level
-        let salvl = get_metadata_field(&metadata_dict, "SALVL", "000", 3);
-        subheader.extend_from_slice(salvl.as_bytes());
+        let salvl = get_metadata_field(&metadata_dict, "SALVL", "000", 3)?;
+        subheader.extend_from_slice(&salvl);
         // SLOC (10) - Graphic Location
-        let sloc = get_metadata_field(&metadata_dict, "SLOC", "0000000000", 10);
-        subheader.extend_from_slice(sloc.as_bytes());
+        let sloc = get_metadata_field(&metadata_dict, "SLOC", "0000000000", 10)?;
+        subheader.extend_from_slice(&sloc);
         // SBND1 (10) - First Graphic Bound Location
-        let sbnd1 = get_metadata_field(&metadata_dict, "SBND1", "0000000000", 10);
-        subheader.extend_from_slice(sbnd1.as_bytes());
+        let sbnd1 = get_metadata_field(&metadata_dict, "SBND1", "0000000000", 10)?;
+        subheader.extend_from_slice(&sbnd1);
         // SCOLOR (1) - Graphic Color
-        let scolor = get_metadata_field(&metadata_dict, "SCOLOR", "C", 1);
-        subheader.extend_from_slice(scolor.as_bytes());
+        let scolor = get_metadata_field(&metadata_dict, "SCOLOR", "C", 1)?;
+        subheader.extend_from_slice(&scolor);
         // SBND2 (10) - Second Graphic Bound Location
-        let sbnd2 = get_metadata_field(&metadata_dict, "SBND2", "0000000000", 10);
-        subheader.extend_from_slice(sbnd2.as_bytes());
+        let sbnd2 = get_metadata_field(&metadata_dict, "SBND2", "0000000000", 10)?;
+        subheader.extend_from_slice(&sbnd2);
         // SRES2 (2) - Reserved
         subheader.extend_from_slice(b"00");
         // SXSHDL (5) - Graphic Extended Subheader Data Length
         subheader.extend_from_slice(b"00000");
 
-        subheader
+        Ok(subheader)
     }
 
     /// Create a minimal DES subheader.
@@ -2196,10 +2194,10 @@ impl JBPDatasetWriter {
             .get("DESID")
             .and_then(|v| v.as_str())
             .unwrap_or(&asset.key);
-        if desid_raw.is_empty() || desid_raw.len() > 25 {
+        if desid_raw.is_empty() || desid_raw.chars().count() > 25 {
             return Err(CodecError::Encode(format!(
                 "DESID must be 1-25 characters, got {} characters",
-                desid_raw.len()
+                desid_raw.chars().count()
             )));
         }
 
@@ -2208,21 +2206,21 @@ impl JBPDatasetWriter {
             .get("DESVER")
             .and_then(|v| v.as_str())
             .unwrap_or("01");
-        if desver_raw.len() != 2 {
+        if desver_raw.chars().count() != 2 {
             return Err(CodecError::Encode(format!(
                 "DESVER must be exactly 2 characters, got {} characters",
-                desver_raw.len()
+                desver_raw.chars().count()
             )));
         }
 
         // DE (2) - File Part Type
         subheader.extend_from_slice(b"DE");
         // DESID (25) - DES Identifier
-        let desid = format!("{:25}", truncate_to_bytes(desid_raw, 25));
-        subheader.extend_from_slice(desid.as_bytes());
+        let desid = text_field(desid_raw, 25, "DESID")?;
+        subheader.extend_from_slice(&desid);
         // DESVER (2) - DES Version
-        let desver = format!("{:2}", truncate_to_bytes(desver_raw, 2));
-        subheader.extend_from_slice(desver.as_bytes());
+        let desver = text_field(desver_raw, 2, "DESVER")?;
+        subheader.extend_from_slice(&desver);
         // Security fields (DECLAS through DESCTLN) — uses "DES" prefix
         // Note: DES security fields use "DE" prefix for DECLAS but "DES" for the rest.
         // The NITF spec names are: DECLAS, DESCLSY, DESCODE, DESCTLH, DESREL,
@@ -2232,44 +2230,44 @@ impl JBPDatasetWriter {
         // With prefix="DE", that gives DECLAS, DECLSY — but spec says DESCLSY.
         // We handle this by using prefix "DES" for the xSCLSY..xSCTLN fields
         // and a separate lookup for DECLAS.
-        let declas = get_metadata_field(&metadata_dict, "DECLAS", "U", 1);
-        subheader.extend_from_slice(declas.as_bytes());
-        let desclsy = get_metadata_field(&metadata_dict, "DESCLSY", "", 2);
-        subheader.extend_from_slice(desclsy.as_bytes());
-        let descode = get_metadata_field(&metadata_dict, "DESCODE", "", 11);
-        subheader.extend_from_slice(descode.as_bytes());
-        let desctlh = get_metadata_field(&metadata_dict, "DESCTLH", "", 2);
-        subheader.extend_from_slice(desctlh.as_bytes());
-        let desrel = get_metadata_field(&metadata_dict, "DESREL", "", 20);
-        subheader.extend_from_slice(desrel.as_bytes());
-        let desdctp = get_metadata_field(&metadata_dict, "DESDCTP", "", 2);
-        subheader.extend_from_slice(desdctp.as_bytes());
-        let desdcdt = get_metadata_field(&metadata_dict, "DESDCDT", "", 8);
-        subheader.extend_from_slice(desdcdt.as_bytes());
-        let desdcxm = get_metadata_field(&metadata_dict, "DESDCXM", "", 4);
-        subheader.extend_from_slice(desdcxm.as_bytes());
-        let desdg = get_metadata_field(&metadata_dict, "DESDG", "", 1);
-        subheader.extend_from_slice(desdg.as_bytes());
-        let desdgdt = get_metadata_field(&metadata_dict, "DESDGDT", "", 8);
-        subheader.extend_from_slice(desdgdt.as_bytes());
-        let descltx = get_metadata_field(&metadata_dict, "DESCLTX", "", 43);
-        subheader.extend_from_slice(descltx.as_bytes());
-        let descatp = get_metadata_field(&metadata_dict, "DESCATP", "", 1);
-        subheader.extend_from_slice(descatp.as_bytes());
-        let descaut = get_metadata_field(&metadata_dict, "DESCAUT", "", 40);
-        subheader.extend_from_slice(descaut.as_bytes());
-        let descrsn = get_metadata_field(&metadata_dict, "DESCRSN", "", 1);
-        subheader.extend_from_slice(descrsn.as_bytes());
-        let dessrdt = get_metadata_field(&metadata_dict, "DESSRDT", "", 8);
-        subheader.extend_from_slice(dessrdt.as_bytes());
-        let desctln = get_metadata_field(&metadata_dict, "DESCTLN", "", 15);
-        subheader.extend_from_slice(desctln.as_bytes());
+        let declas = get_metadata_field(&metadata_dict, "DECLAS", "U", 1)?;
+        subheader.extend_from_slice(&declas);
+        let desclsy = get_metadata_field(&metadata_dict, "DESCLSY", "", 2)?;
+        subheader.extend_from_slice(&desclsy);
+        let descode = get_metadata_field(&metadata_dict, "DESCODE", "", 11)?;
+        subheader.extend_from_slice(&descode);
+        let desctlh = get_metadata_field(&metadata_dict, "DESCTLH", "", 2)?;
+        subheader.extend_from_slice(&desctlh);
+        let desrel = get_metadata_field(&metadata_dict, "DESREL", "", 20)?;
+        subheader.extend_from_slice(&desrel);
+        let desdctp = get_metadata_field(&metadata_dict, "DESDCTP", "", 2)?;
+        subheader.extend_from_slice(&desdctp);
+        let desdcdt = get_metadata_field(&metadata_dict, "DESDCDT", "", 8)?;
+        subheader.extend_from_slice(&desdcdt);
+        let desdcxm = get_metadata_field(&metadata_dict, "DESDCXM", "", 4)?;
+        subheader.extend_from_slice(&desdcxm);
+        let desdg = get_metadata_field(&metadata_dict, "DESDG", "", 1)?;
+        subheader.extend_from_slice(&desdg);
+        let desdgdt = get_metadata_field(&metadata_dict, "DESDGDT", "", 8)?;
+        subheader.extend_from_slice(&desdgdt);
+        let descltx = get_metadata_field(&metadata_dict, "DESCLTX", "", 43)?;
+        subheader.extend_from_slice(&descltx);
+        let descatp = get_metadata_field(&metadata_dict, "DESCATP", "", 1)?;
+        subheader.extend_from_slice(&descatp);
+        let descaut = get_metadata_field(&metadata_dict, "DESCAUT", "", 40)?;
+        subheader.extend_from_slice(&descaut);
+        let descrsn = get_metadata_field(&metadata_dict, "DESCRSN", "", 1)?;
+        subheader.extend_from_slice(&descrsn);
+        let dessrdt = get_metadata_field(&metadata_dict, "DESSRDT", "", 8)?;
+        subheader.extend_from_slice(&dessrdt);
+        let desctln = get_metadata_field(&metadata_dict, "DESCTLN", "", 15)?;
+        subheader.extend_from_slice(&desctln);
         // DESOFLW (6) - DES Overflowed Header Type
-        let desoflw = get_metadata_field(&metadata_dict, "DESOFLW", "", 6);
-        subheader.extend_from_slice(desoflw.as_bytes());
+        let desoflw = get_metadata_field(&metadata_dict, "DESOFLW", "", 6)?;
+        subheader.extend_from_slice(&desoflw);
         // DESITEM (3) - DES Data Item Overflowed
-        let desitem = get_metadata_field(&metadata_dict, "DESITEM", "", 3);
-        subheader.extend_from_slice(desitem.as_bytes());
+        let desitem = get_metadata_field(&metadata_dict, "DESITEM", "", 3)?;
+        subheader.extend_from_slice(&desitem);
         // DESSHL (4) - DES User-Defined Subheader Length
         subheader.extend_from_slice(b"0000");
 
@@ -2292,8 +2290,8 @@ impl JBPDatasetWriter {
                     .map(|(subheader, _)| subheader)
                     .unwrap_or_default())
             }
-            SegmentType::Text => Ok(self.create_text_subheader(asset)),
-            SegmentType::Graphic => Ok(self.create_graphic_subheader(asset)),
+            SegmentType::Text => self.create_text_subheader(asset),
+            SegmentType::Graphic => self.create_graphic_subheader(asset),
             SegmentType::DataExtension | SegmentType::ReservedExtension => {
                 self.create_des_subheader(asset)
             }
@@ -2421,32 +2419,32 @@ impl JBPDatasetWriter {
             .map_err(|e| JBPError::IoError { source: e })?;
 
         // CLEVEL (2)
-        let clevel = get_metadata_field(&metadata_dict, "CLEVEL", "03", 2);
+        let clevel = get_metadata_field(&metadata_dict, "CLEVEL", "03", 2)?;
         writer
-            .write_all(clevel.as_bytes())
+            .write_all(&clevel)
             .map_err(|e| JBPError::IoError { source: e })?;
         // STYPE (4)
         writer
             .write_all(b"BF01")
             .map_err(|e| JBPError::IoError { source: e })?;
         // OSTAID (10)
-        let ostaid = get_metadata_field(&metadata_dict, "OSTAID", "OSML_IO", 10);
+        let ostaid = get_metadata_field(&metadata_dict, "OSTAID", "OSML_IO", 10)?;
         writer
-            .write_all(ostaid.as_bytes())
+            .write_all(&ostaid)
             .map_err(|e| JBPError::IoError { source: e })?;
         // FDT (14)
-        let fdt = get_metadata_field(&metadata_dict, "FDT", "", 14);
+        let fdt = get_metadata_field(&metadata_dict, "FDT", "", 14)?;
         writer
-            .write_all(fdt.as_bytes())
+            .write_all(&fdt)
             .map_err(|e| JBPError::IoError { source: e })?;
         // FTITLE (80)
-        let ftitle = get_metadata_field(&metadata_dict, "FTITLE", "", 80);
+        let ftitle = get_metadata_field(&metadata_dict, "FTITLE", "", 80)?;
         writer
-            .write_all(ftitle.as_bytes())
+            .write_all(&ftitle)
             .map_err(|e| JBPError::IoError { source: e })?;
         // Security fields (FSCLAS through FSCTLN) — 13 fields using "FS" prefix
         let mut security_buf = Vec::new();
-        write_security_fields(&mut security_buf, &metadata_dict, "FS");
+        write_security_fields(&mut security_buf, &metadata_dict, "FS")?;
         writer
             .write_all(&security_buf)
             .map_err(|e| JBPError::IoError { source: e })?;
@@ -2468,14 +2466,14 @@ impl JBPDatasetWriter {
             .write_all(&fbkgc)
             .map_err(|e| JBPError::IoError { source: e })?;
         // ONAME (24)
-        let oname = get_metadata_field(&metadata_dict, "ONAME", "", 24);
+        let oname = get_metadata_field(&metadata_dict, "ONAME", "", 24)?;
         writer
-            .write_all(oname.as_bytes())
+            .write_all(&oname)
             .map_err(|e| JBPError::IoError { source: e })?;
         // OPHONE (18)
-        let ophone = get_metadata_field(&metadata_dict, "OPHONE", "", 18);
+        let ophone = get_metadata_field(&metadata_dict, "OPHONE", "", 18)?;
         writer
-            .write_all(ophone.as_bytes())
+            .write_all(&ophone)
             .map_err(|e| JBPError::IoError { source: e })?;
 
         // FL (12) - File Length
@@ -4641,6 +4639,77 @@ mod tests {
         round_trip_file_header_tres(NitfFormat::Nsif10, "round_trip.nsif");
     }
 
+    /// ECS-A header fields hold one character per byte (JBP §4.6.3.1). A file
+    /// header whose FTITLE starts with the bytes 0xC2 0xBF reads as the two
+    /// characters "Â¿" (not the UTF-8 "¿") and writes back byte for byte. The
+    /// same holds for the other ECS-A fields, including security fields such
+    /// as FSCODE and FSDGDT and the originator fields.
+    #[test]
+    fn file_header_ecs_a_fields_round_trip_byte_for_byte() {
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+        use file_header_offsets as off;
+
+        let dir = tempdir().unwrap();
+        let mut original = write_with_format_and_file_metadata(
+            &dir.path().join("original.ntf"),
+            NitfFormat::Nitf21,
+            None,
+        );
+        // Patch ECS-A content into fixed-width fields; lengths are unchanged.
+        const FTITLE: usize = 39;
+        const FSCODE: usize = 122;
+        const FSDGDT: usize = 170;
+        const ONAME: usize = 300;
+        const OPHONE: usize = 324;
+        for (offset, value) in [
+            (FTITLE, &b"\xC2\xBF title"[..]),
+            (FSCODE, b"\xC2\xBF\xC2\xBF"),
+            (FSDGDT, b"\xC2\xBF"),
+            (ONAME, b"Ren\xE9e \xB5"),
+            (OPHONE, b"\xC2\xBF"),
+        ] {
+            original[offset..offset + value.len()].copy_from_slice(value);
+        }
+
+        let reader =
+            JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(original.clone())).unwrap();
+        let metadata = reader.metadata();
+        let entries = metadata.entries(None);
+        let ftitle = entries["FTITLE"].as_str().unwrap();
+        assert_eq!(ftitle.trim_end(), "\u{C2}\u{BF} title");
+        assert_eq!(ftitle.chars().count(), 80, "one character per byte");
+        assert_eq!(entries["FSCODE"].as_str().unwrap().trim_end(), "Â¿Â¿");
+        assert_eq!(entries["FSDGDT"].as_str().unwrap().trim_end(), "Â¿");
+        assert_eq!(entries["ONAME"].as_str().unwrap().trim_end(), "Renée µ");
+        assert_eq!(entries["OPHONE"].as_str().unwrap().trim_end(), "Â¿");
+
+        let copy = write_with_format_and_file_metadata(
+            &dir.path().join("copy.ntf"),
+            NitfFormat::Nitf21,
+            Some(metadata),
+        );
+        let hl: usize = std::str::from_utf8(&original[off::HL..off::HL + 6])
+            .unwrap()
+            .parse()
+            .unwrap();
+        // FBKGC (3 binary bytes) is not a text field and does not yet survive
+        // the metadata round trip; compare everything around it.
+        const FBKGC: usize = 297;
+        assert_eq!(
+            &copy[..FBKGC],
+            &original[..FBKGC],
+            "file header up to FBKGC"
+        );
+        assert_eq!(
+            &copy[FBKGC + 3..hl],
+            &original[FBKGC + 3..hl],
+            "file header after FBKGC"
+        );
+        assert_eq!(copy.len(), original.len());
+    }
+
     /// A TRE read out of `UDHD` is written back into `XHD` and still survives.
     ///
     /// The writer places every file-header TRE in XHD — the spec-preferred
@@ -6612,7 +6681,7 @@ mod metadata_writing_tests {
         let asset = make_asset("txt1", AssetType::Text, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_text_subheader(&asset);
+        let subheader = writer.create_text_subheader(&asset).unwrap();
 
         // TE(2) + TEXTID(7) + TXTALVL(3) + TXTDT(14) + TXTITL(80) = 106
         // TSCLAS at offset 106
@@ -6636,7 +6705,7 @@ mod metadata_writing_tests {
         let asset = make_asset("txt1", AssetType::Text, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_text_subheader(&asset);
+        let subheader = writer.create_text_subheader(&asset).unwrap();
 
         // TXTDT at offset: 2 + 7 + 3 = 12
         assert_eq!(
@@ -6652,7 +6721,7 @@ mod metadata_writing_tests {
         let asset = make_asset("txt1", AssetType::Text, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_text_subheader(&asset);
+        let subheader = writer.create_text_subheader(&asset).unwrap();
 
         // TXTFMT is the last field: total size - 3
         let len = subheader.len();
@@ -6669,7 +6738,7 @@ mod metadata_writing_tests {
         let asset = make_asset("txt1", AssetType::Text, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_text_subheader(&asset);
+        let subheader = writer.create_text_subheader(&asset).unwrap();
 
         // TSCLAS defaults to "U"
         assert_eq!(extract_str(&subheader, 106, 1), "U");
@@ -6688,7 +6757,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset);
+        let subheader = writer.create_graphic_subheader(&asset).unwrap();
 
         // SY(2) + SID(10) + SNAME(20) = 32
         // SSCLAS at offset 32
@@ -6707,7 +6776,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset);
+        let subheader = writer.create_graphic_subheader(&asset).unwrap();
 
         // SFMT offset: 32(before security) + 167(security) + 1(ENCRYP) = 200
         assert_eq!(extract_str(&subheader, 200, 1), "C", "SFMT should be 'C'");
@@ -6719,7 +6788,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset);
+        let subheader = writer.create_graphic_subheader(&asset).unwrap();
 
         // SDLVL offset: 200 + 1(SFMT) + 13(SSTRUCT) = 214
         assert_eq!(
@@ -6735,7 +6804,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset);
+        let subheader = writer.create_graphic_subheader(&asset).unwrap();
 
         // SLOC offset: 214 + 3(SDLVL) + 3(SALVL) = 220
         assert_eq!(
@@ -6751,7 +6820,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset);
+        let subheader = writer.create_graphic_subheader(&asset).unwrap();
 
         // SSCLAS defaults to "U"
         assert_eq!(extract_str(&subheader, 32, 1), "U");
@@ -6937,7 +7006,9 @@ mod metadata_writing_tests {
             ..EncodingHints::default()
         };
 
-        let subheader = writer.create_image_subheader_with_tres(&asset, &[], None, &hints);
+        let subheader = writer
+            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .unwrap();
 
         // IM(2) + IID1(10) + IDATIM(14) + TGTID(17) + IID2(80) = 123
         // ISCLAS at offset 123
@@ -6966,7 +7037,9 @@ mod metadata_writing_tests {
             ..EncodingHints::default()
         };
 
-        let subheader = writer.create_image_subheader_with_tres(&asset, &[], None, &hints);
+        let subheader = writer
+            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .unwrap();
 
         // After security block (123 + 167 = 290), ENCRYP(1), ISORCE(42),
         // NROWS(8), NCOLS(8), PVTYPE(3), IREP(8) = 70
@@ -6990,7 +7063,9 @@ mod metadata_writing_tests {
             ..EncodingHints::default()
         };
 
-        let subheader = writer.create_image_subheader_with_tres(&asset, &[], None, &hints);
+        let subheader = writer
+            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .unwrap();
 
         // ICORDS at offset: 360 + 8(ICAT) + 2(ABPP) + 1(PJUST) = 371
         let icords = extract_str(&subheader, 371, 1);
@@ -7008,7 +7083,9 @@ mod metadata_writing_tests {
             ..EncodingHints::default()
         };
 
-        let subheader = writer.create_image_subheader_with_tres(&asset, &[], None, &hints);
+        let subheader = writer
+            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .unwrap();
 
         // ISCLAS defaults to "U"
         assert_eq!(extract_str(&subheader, 123, 1), "U");
@@ -7026,18 +7103,16 @@ mod metadata_writing_tests {
     fn get_metadata_field_returns_value_from_dict() {
         let mut dict = HashMap::new();
         dict.insert("FTITLE".to_string(), serde_json::json!("My Title"));
-        assert_eq!(
-            get_metadata_field(&dict, "FTITLE", "", 80).trim(),
-            "My Title"
-        );
+        let result = get_metadata_field(&dict, "FTITLE", "", 80).unwrap();
+        assert_eq!(result.len(), 80);
+        assert_eq!(result.trim_ascii_end(), b"My Title");
     }
 
     #[test]
     fn get_metadata_field_returns_default_when_missing() {
         let dict = HashMap::new();
-        let result = get_metadata_field(&dict, "FTITLE", "default", 10);
-        assert!(result.starts_with("default"));
-        assert_eq!(result.len(), 10);
+        let result = get_metadata_field(&dict, "FTITLE", "default", 10).unwrap();
+        assert_eq!(result, b"default   ");
     }
 
     #[test]
@@ -7047,9 +7122,29 @@ mod metadata_writing_tests {
             "FIELD".to_string(),
             serde_json::json!("This is a very long value"),
         );
-        let result = get_metadata_field(&dict, "FIELD", "", 10);
-        assert_eq!(result.len(), 10);
-        assert_eq!(result, "This is a ");
+        let result = get_metadata_field(&dict, "FIELD", "", 10).unwrap();
+        assert_eq!(result, b"This is a ");
+    }
+
+    /// ECS-A text is one byte per character: "Â¿" (as read from the bytes
+    /// 0xC2 0xBF) writes back as those two bytes, and the field is padded to
+    /// its width in bytes, not characters.
+    #[test]
+    fn get_metadata_field_encodes_ecs_a_one_byte_per_character() {
+        let mut dict = HashMap::new();
+        dict.insert("FTITLE".to_string(), serde_json::json!("\u{C2}\u{BF}µ"));
+        let result = get_metadata_field(&dict, "FTITLE", "", 8).unwrap();
+        assert_eq!(result, b"\xC2\xBF\xB5     ");
+    }
+
+    #[test]
+    fn get_metadata_field_rejects_characters_outside_ecs_a() {
+        let mut dict = HashMap::new();
+        dict.insert("ONAME".to_string(), serde_json::json!("price €5"));
+        let err = get_metadata_field(&dict, "ONAME", "", 24).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("ONAME"), "{message}");
+        assert!(message.contains("U+20AC"), "{message}");
     }
 
     #[test]
@@ -7079,7 +7174,7 @@ mod metadata_writing_tests {
     fn write_security_fields_produces_correct_size() {
         let dict = HashMap::new();
         let mut buf = Vec::new();
-        write_security_fields(&mut buf, &dict, "FS");
+        write_security_fields(&mut buf, &dict, "FS").unwrap();
         // 1+2+11+2+20+2+8+4+1+8+43+1+40+1+8+15 = 167
         assert_eq!(buf.len(), 167, "Security block should be 167 bytes");
     }
@@ -7090,7 +7185,7 @@ mod metadata_writing_tests {
         dict.insert("FSCLAS".to_string(), serde_json::json!("S"));
         dict.insert("FSCLSY".to_string(), serde_json::json!("US"));
         let mut buf = Vec::new();
-        write_security_fields(&mut buf, &dict, "FS");
+        write_security_fields(&mut buf, &dict, "FS").unwrap();
         assert_eq!(extract_str(&buf, 0, 1), "S");
         assert_eq!(extract_str(&buf, 1, 2), "US");
     }
