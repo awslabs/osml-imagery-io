@@ -109,7 +109,7 @@ class TestBandsbWaveLengthUnitConditional:
 
         assert decoded["EXISTENCE_MASK"] == mask
         assert "WAVE_LENGTH_UNIT" not in decoded
-        assert "NIIRS" in decoded
+        assert decoded["BANDS"][0]["NIIRS"] == "3.5"
 
     def test_b24_set_includes_wave_length_unit(self):
         """When b24 (CWAVE) is set, WAVE_LENGTH_UNIT must be present."""
@@ -125,7 +125,7 @@ class TestBandsbWaveLengthUnitConditional:
         assert decoded["EXISTENCE_MASK"] == mask
         assert "WAVE_LENGTH_UNIT" in decoded
         assert decoded["WAVE_LENGTH_UNIT"] == "U"
-        assert "CWAVE" in decoded
+        assert decoded["BANDS"][0]["CWAVE"] == "0000.55"
 
     def test_b19_set_includes_wave_length_unit(self):
         """When b19 (LBOUND/UBOUND) is set, WAVE_LENGTH_UNIT must be present."""
@@ -142,8 +142,8 @@ class TestBandsbWaveLengthUnitConditional:
         assert decoded["EXISTENCE_MASK"] == mask
         assert "WAVE_LENGTH_UNIT" in decoded
         assert decoded["WAVE_LENGTH_UNIT"] == "W"
-        assert "LBOUND" in decoded
-        assert "UBOUND" in decoded
+        assert decoded["BANDS"][0]["LBOUND"] == "0800.00"
+        assert decoded["BANDS"][0]["UBOUND"] == "1200.00"
 
     def test_multiple_wavelength_bits_includes_wave_length_unit(self):
         """When multiple wavelength bits are set, WAVE_LENGTH_UNIT is still read once."""
@@ -159,8 +159,7 @@ class TestBandsbWaveLengthUnitConditional:
 
         assert "WAVE_LENGTH_UNIT" in decoded
         assert decoded["WAVE_LENGTH_UNIT"] == "U"
-        assert "CWAVE" in decoded
-        assert "FWHM" in decoded
+        assert decoded["BANDS"][0] == {"CWAVE": "0000.55", "FWHM": "0000.10"}
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +192,7 @@ _PER_BAND_OFFSET = 118 + 4
 
 def _bandsb_value(mask: int, count: int) -> dict:
     """A BANDSB value dict for ``encode`` with the fixed header and the per-band
-    arrays required by ``mask`` populated for ``count`` bands.
+    records (``BANDS``) required by ``mask`` populated for ``count`` bands.
 
     Only the b14/b13/b11/b10 groups are exercised here (the groups under test);
     the mask passed in must not enable other per-band bits.
@@ -215,22 +214,24 @@ def _bandsb_value(mask: int, count: int) -> dict:
         "DATA_FLD_1": "00" * 48,
         "EXISTENCE_MASK": mask,
     }
+    band: dict = {}
     if mask & _B14:
-        value["BAND_ROW_GSD"] = ["0001.00"] * count
-        value["BAND_ROW_GSD_UNIT"] = ["M"] * count
-        value["BAND_COL_GSD"] = ["0001.00"] * count
-        value["BAND_COL_GSD_UNIT"] = ["M"] * count
+        band["BAND_ROW_GSD"] = "0001.00"
+        band["BAND_ROW_GSD_UNIT"] = "M"
+        band["BAND_COL_GSD"] = "0001.00"
+        band["BAND_COL_GSD_UNIT"] = "M"
     if mask & _B13:
-        value["BAND_ROW_GSD_UNC"] = ["0000.10"] * count
-        value["BAND_COL_GSD_UNC"] = ["0000.10"] * count
+        band["BAND_ROW_GSD_UNC"] = "0000.10"
+        band["BAND_COL_GSD_UNC"] = "0000.10"
     if mask & _B11:
-        value["BAND_SPT_RESP_FUNCTION_ROW"] = ["0001.00"] * count
-        value["BAND_SPT_RESP_UNIT_ROW"] = ["M"] * count
-        value["BAND_SPT_RESP_FUNCTION_COL"] = ["0001.00"] * count
-        value["BAND_SPT_RESP_UNIT_COL"] = ["M"] * count
+        band["BAND_SPT_RESP_FUNCTION_ROW"] = "0001.00"
+        band["BAND_SPT_RESP_UNIT_ROW"] = "M"
+        band["BAND_SPT_RESP_FUNCTION_COL"] = "0001.00"
+        band["BAND_SPT_RESP_UNIT_COL"] = "M"
     if mask & _B10:
-        value["BAND_SPT_RESP_UNC_ROW"] = ["0000.10"] * count
-        value["BAND_SPT_RESP_UNC_COL"] = ["0000.10"] * count
+        band["BAND_SPT_RESP_UNC_ROW"] = "0000.10"
+        band["BAND_SPT_RESP_UNC_COL"] = "0000.10"
+    value["BANDS"] = [dict(band) for _ in range(count)]
     return value
 
 
@@ -274,16 +275,17 @@ class TestBandsbUncertaintyGroupWidths:
         """The four invented per-band unit fields must not appear in a decode."""
         defn = _get_bandsb_definition()
         decoded = defn.decode(defn.encode(_bandsb_value(_B14 | _B13 | _B11 | _B10, 1)))
+        band = decoded["BANDS"][0]
         for gone in (
             "BAND_ROW_GSD_UNC_UNIT",
             "BAND_COL_GSD_UNC_UNIT",
             "BAND_SPT_RESP_UNC_UNIT_ROW",
             "BAND_SPT_RESP_UNC_UNIT_COL",
         ):
-            assert gone not in decoded, f"invented field {gone} must be removed"
+            assert gone not in band, f"invented field {gone} must be removed"
         # The uncertainty payloads themselves are still present.
-        assert "BAND_ROW_GSD_UNC" in decoded
-        assert "BAND_SPT_RESP_UNC_ROW" in decoded
+        assert "BAND_ROW_GSD_UNC" in band
+        assert "BAND_SPT_RESP_UNC_ROW" in band
 
     def test_gsd_group_interleaved_field_order(self):
         """b14|b13 GSD fields serialize in spec order, unit AFTER its uncertainty.
@@ -296,12 +298,12 @@ class TestBandsbUncertaintyGroupWidths:
         """
         defn = _get_bandsb_definition()
         value = _bandsb_value(_B14 | _B13, count=1)
-        value["BAND_ROW_GSD"] = ["RRRRRRR"]
-        value["BAND_ROW_GSD_UNC"] = ["uuuuuuu"]
-        value["BAND_ROW_GSD_UNIT"] = ["M"]
-        value["BAND_COL_GSD"] = ["CCCCCCC"]
-        value["BAND_COL_GSD_UNC"] = ["vvvvvvv"]
-        value["BAND_COL_GSD_UNIT"] = ["R"]
+        value["BANDS"][0]["BAND_ROW_GSD"] = "RRRRRRR"
+        value["BANDS"][0]["BAND_ROW_GSD_UNC"] = "uuuuuuu"
+        value["BANDS"][0]["BAND_ROW_GSD_UNIT"] = "M"
+        value["BANDS"][0]["BAND_COL_GSD"] = "CCCCCCC"
+        value["BANDS"][0]["BAND_COL_GSD_UNC"] = "vvvvvvv"
+        value["BANDS"][0]["BAND_COL_GSD_UNIT"] = "R"
 
         raw = defn.encode(value)
         region = raw[_PER_BAND_OFFSET:]
@@ -314,12 +316,12 @@ class TestBandsbUncertaintyGroupWidths:
         """b11|b10 spatial-response fields serialize in spec order (unit last per axis)."""
         defn = _get_bandsb_definition()
         value = _bandsb_value(_B11 | _B10, count=1)
-        value["BAND_SPT_RESP_FUNCTION_ROW"] = ["FFFFFFF"]
-        value["BAND_SPT_RESP_UNC_ROW"] = ["ggggggg"]
-        value["BAND_SPT_RESP_UNIT_ROW"] = ["M"]
-        value["BAND_SPT_RESP_FUNCTION_COL"] = ["HHHHHHH"]
-        value["BAND_SPT_RESP_UNC_COL"] = ["iiiiiii"]
-        value["BAND_SPT_RESP_UNIT_COL"] = ["R"]
+        value["BANDS"][0]["BAND_SPT_RESP_FUNCTION_ROW"] = "FFFFFFF"
+        value["BANDS"][0]["BAND_SPT_RESP_UNC_ROW"] = "ggggggg"
+        value["BANDS"][0]["BAND_SPT_RESP_UNIT_ROW"] = "M"
+        value["BANDS"][0]["BAND_SPT_RESP_FUNCTION_COL"] = "HHHHHHH"
+        value["BANDS"][0]["BAND_SPT_RESP_UNC_COL"] = "iiiiiii"
+        value["BANDS"][0]["BAND_SPT_RESP_UNIT_COL"] = "R"
 
         raw = defn.encode(value)
         region = raw[_PER_BAND_OFFSET:]
@@ -332,3 +334,64 @@ class TestBandsbUncertaintyGroupWidths:
         defn = _get_bandsb_definition()
         raw = defn.encode(_bandsb_value(_B14 | _B13 | _B11 | _B10, 2))
         assert defn.encode(defn.decode(raw)) == raw
+
+
+# ---------------------------------------------------------------------------
+# Field order: WAVE_LENGTH_UNIT position and the per-band record loop
+# (App X, Table X.6-1, pp. X-27/X-28)
+# ---------------------------------------------------------------------------
+#
+# WAVE_LENGTH_UNIT follows DATA_FLD_2, after the b31/b30/b29 cube fields, and
+# the per-band loop repeats every present per-band field once per band:
+# BAD_BAND1 CWAVE1 FWHM1 BAD_BAND2 CWAVE2 FWHM2 ... The earlier definition read
+# WAVE_LENGTH_UNIT straight after EXISTENCE_MASK (one byte into
+# RADIOMETRIC_ADJUSTMENT_SURFACE whenever b31 was also set) and read the
+# per-band fields field-major (all BAD_BANDs, then all CWAVEs).
+
+_B31 = 0x80000000  # RADIOMETRIC_ADJUSTMENT_SURFACE(24) ATMOSPHERIC_ADJUSTMENT_ALTITUDE(4)
+_B27 = 0x08000000  # BAD_BANDn(1)
+_B24 = 0x01000000  # CWAVEn(7)
+_B23 = 0x00800000  # FWHMn(7)
+
+
+def _b31_wavelength_blob() -> bytes:
+    """Two-band BANDSB with b31|b27|b24|b23, laid out per Table X.6-1."""
+    blob = _build_bandsb_header(count=2)
+    blob += struct.pack(">I", _B31 | _B27 | _B24 | _B23)
+    blob += b"DETECTOR".ljust(24)  # RADIOMETRIC_ADJUSTMENT_SURFACE
+    blob += struct.pack(">f", 1500.0)  # ATMOSPHERIC_ADJUSTMENT_ALTITUDE
+    blob += b"U"  # WAVE_LENGTH_UNIT, after the cube-level conditional fields
+    blob += b"1" + b"0.45000" + b"0.01000"  # band 1: BAD_BAND, CWAVE, FWHM
+    blob += b"0" + b"0.55000" + b"0.02000"  # band 2
+    return blob
+
+
+class TestBandsbFieldOrder:
+    """WAVE_LENGTH_UNIT precedes the per-band loop; bands are records."""
+
+    def test_decode_b31_with_wavelength_bits(self):
+        decoded = _get_bandsb_definition().decode(_b31_wavelength_blob())
+
+        assert decoded["RADIOMETRIC_ADJUSTMENT_SURFACE"] == "DETECTOR".ljust(24)
+        assert decoded["ATMOSPHERIC_ADJUSTMENT_ALTITUDE"] == 1500.0
+        assert decoded["WAVE_LENGTH_UNIT"] == "U"
+        assert decoded["BANDS"] == [
+            {"BAD_BAND": "1", "CWAVE": "0.45000", "FWHM": "0.01000"},
+            {"BAD_BAND": "0", "CWAVE": "0.55000", "FWHM": "0.02000"},
+        ]
+
+    def test_re_encode_is_byte_identical(self):
+        defn = _get_bandsb_definition()
+        blob = _b31_wavelength_blob()
+        assert defn.encode(defn.decode(blob)) == blob
+
+    def test_no_per_band_bits_omits_loop(self):
+        """b31 alone: cube fields present, no WAVE_LENGTH_UNIT, no BANDS."""
+        blob = _build_bandsb_header(count=2)
+        blob += struct.pack(">I", _B31)
+        blob += b"DETECTOR".ljust(24) + struct.pack(">f", 0.0)
+        decoded = _get_bandsb_definition().decode(blob)
+
+        assert decoded["RADIOMETRIC_ADJUSTMENT_SURFACE"] == "DETECTOR".ljust(24)
+        assert "WAVE_LENGTH_UNIT" not in decoded
+        assert "BANDS" not in decoded

@@ -12,7 +12,8 @@ doc: |
   
   The EXISTENCE_MASK field (32-bit unsigned integer) controls which conditional
   fields are present. Each bit in the mask corresponds to specific optional
-  field groups. Per-band fields repeat COUNT times.
+  field groups. Per-band fields form one record per band (BANDS, COUNT
+  records); WAVE_LENGTH_UNIT precedes the loop, after DATA_FLD_2.
   
   Bit definitions (bit 31 = MSB, bit 0 = LSB):
     b31: RADIOMETRIC_ADJUSTMENT_SURFACE, ATMOSPHERIC_ADJUSTMENT_ALTITUDE
@@ -162,13 +163,6 @@ seq:
     type: u4
     doc: "32-bit existence mask controlling conditional fields."
 
-  - id: WAVE_LENGTH_UNIT
-    type: str
-    size: 1
-    encoding: BCS-A
-    if: "EXISTENCE_MASK & 0x01F80000 != 0"
-    doc: "Wavelength unit. U = micrometers, W = wavenumber (cm^-1). Conditional: present only when any of bits b24-b19 are set."
-
   # --- Bit 31 (0x80000000): Radiometric adjustment surface and atmospheric altitude ---
   - id: RADIOMETRIC_ADJUSTMENT_SURFACE
     type: str
@@ -198,335 +192,27 @@ seq:
     if: "EXISTENCE_MASK & 0x20000000 != 0"
     doc: "Reserved for future use."
 
-  # --- Bit 28 (0x10000000): BANDIDn (per-band) ---
-  - id: BANDID
-    type: str
-    size: 50
-    encoding: BCS-A
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x10000000 != 0"
-    doc: "Band identifier string. 50 BCS-A per band."
-
-  # --- Bit 27 (0x08000000): BAD_BANDn (per-band) ---
-  - id: BAD_BAND
-    type: str
-    size: 1
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x08000000 != 0"
-    doc: "Bad band indicator. 0 = good, 1 = bad."
-
-  # --- Bit 26 (0x04000000): NIIRSn (per-band) ---
-  - id: NIIRS
-    type: str
-    size: 3
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x04000000 != 0"
-    doc: "National Imagery Interpretability Rating Scale value per band."
-
-  # --- Bit 25 (0x02000000): FOCAL_LENn (per-band) ---
-  - id: FOCAL_LEN
-    type: str
-    size: 5
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x02000000 != 0"
-    doc: "Focal length per band in millimeters."
-
-  # --- Bit 24 (0x01000000): CWAVEn (per-band) ---
-  - id: CWAVE
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x01000000 != 0"
-    doc: "Center wavelength per band. Units from WAVE_LENGTH_UNIT."
-
-  # --- Bit 23 (0x00800000): FWHMn (per-band) ---
-  - id: FWHM
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00800000 != 0"
-    doc: "Full width at half maximum per band."
-
-  # --- Bit 22 (0x00400000): FWHM_UNCn (per-band) ---
-  # Note: If b22 is set, b23 must also be set per spec
-  - id: FWHM_UNC
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00400000 != 0"
-    doc: "FWHM uncertainty per band. Requires b23 (FWHM) also set."
-
-  # --- Bit 21 (0x00200000): NOM_WAVEn (per-band) ---
-  - id: NOM_WAVE
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00200000 != 0"
-    doc: "Nominal wavelength per band."
-
-  # --- Bit 20 (0x00100000): NOM_WAVE_UNCn (per-band) ---
-  # Note: If b20 is set, b21 must also be set per spec
-  - id: NOM_WAVE_UNC
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00100000 != 0"
-    doc: "Nominal wavelength uncertainty per band. Requires b21 (NOM_WAVE) also set."
-
-  # --- Bit 19 (0x00080000): LBOUNDn, UBOUNDn (per-band) ---
-  - id: LBOUND
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00080000 != 0"
-    doc: "Lower spectral bound per band."
-
-  - id: UBOUND
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00080000 != 0"
-    doc: "Upper spectral bound per band."
-
-  # --- Bit 18 (0x00040000): SCALE_FACTORn, ADDITIVE_FACTORn (per-band, IEEE754) ---
-  - id: BAND_SCALE_FACTOR
-    type: f4be
-    size: 4
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00040000 != 0"
-    doc: "Per-band scale factor. IEEE 754 single-precision float."
-
-  - id: BAND_ADDITIVE_FACTOR
-    type: f4be
-    size: 4
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00040000 != 0"
-    doc: "Per-band additive factor. IEEE 754 single-precision float."
-
-  # --- Bit 17 (0x00020000): START_TIMEn (per-band) ---
-  - id: START_TIME
-    type: str
-    size: 16
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00020000 != 0"
-    doc: "Start time per band. YYYYMMDDhhmmss.s format."
-
-  # --- Bit 16 (0x00010000): INT_TIMEn (per-band) ---
-  - id: INT_TIME
-    type: str
-    size: 6
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00010000 != 0"
-    doc: "Integration time per band in milliseconds."
-
-  # --- Bit 15 (0x00008000): CALDRKn, CALIBRATION_SENSITIVITYn (per-band) ---
-  - id: CALDRK
-    type: str
-    size: 6
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00008000 != 0"
-    doc: "Calibration dark current per band."
-
-  - id: CALIBRATION_SENSITIVITY
-    type: str
-    size: 5
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00008000 != 0"
-    doc: "Calibration sensitivity per band."
-
-  - id: BAND_ROW_GSD
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00004000 != 0"
-    doc: "Per-band row ground sample distance."
-
-  - id: BAND_ROW_GSD_UNC
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00002000 != 0"
-    doc: "Per-band row GSD uncertainty (b13). Requires b14 also set."
-
-  - id: BAND_ROW_GSD_UNIT
+  - id: WAVE_LENGTH_UNIT
     type: str
     size: 1
     encoding: BCS-A
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00004000 != 0"
-    doc: "Per-band row GSD unit (M/R) — applies to BAND_ROW_GSD and BAND_ROW_GSD_UNC."
+    if: "EXISTENCE_MASK & 0x01F80000 != 0"
+    doc: |
+      Wavelength unit for the per-band wavelength fields. U = micrometers,
+      W = wavenumber (cm^-1). Conditional: present only when any of bits
+      b24-b19 are set. Follows DATA_FLD_2, immediately before the per-band
+      loop (Table X.6-1, p. X-27).
 
-  - id: BAND_COL_GSD
-    type: str
-    size: 7
-    encoding: BCS-N
+  # --- Per-band loop (bits b28-b6) ---
+  # Table X.6-1: "The following fields repeat once for each band", so each band
+  # carries one record of every present per-band field (BANDID1, BAD_BAND1, ...,
+  # then BANDID2, ...). The loop is omitted when no per-band bit is set.
+  - id: BANDS
+    type: band_entry
     repeat: expr
     repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00004000 != 0"
-    doc: "Per-band column ground sample distance."
-
-  - id: BAND_COL_GSD_UNC
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00002000 != 0"
-    doc: "Per-band column GSD uncertainty (b13). Requires b14 also set."
-
-  - id: BAND_COL_GSD_UNIT
-    type: str
-    size: 1
-    encoding: BCS-A
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00004000 != 0"
-    doc: "Per-band column GSD unit (M/R) — applies to BAND_COL_GSD and BAND_COL_GSD_UNC."
-
-  # --- Bit 12 (0x00001000): BKNOISEn, SCNNOISEn (per-band) ---
-  - id: BKNOISE
-    type: str
-    size: 5
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00001000 != 0"
-    doc: "Background noise level per band."
-
-  - id: SCNNOISE
-    type: str
-    size: 5
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00001000 != 0"
-    doc: "Scanner noise level per band."
-
-  - id: BAND_SPT_RESP_FUNCTION_ROW
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000800 != 0"
-    doc: "Per-band spatial response function across rows."
-
-  - id: BAND_SPT_RESP_UNC_ROW
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000400 != 0"
-    doc: "Per-band spatial response uncertainty across rows (b10). Requires b11 also set."
-
-  - id: BAND_SPT_RESP_UNIT_ROW
-    type: str
-    size: 1
-    encoding: BCS-A
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000800 != 0"
-    doc: "Per-band row spatial response unit (M/R) — applies to the row function and its uncertainty."
-
-  - id: BAND_SPT_RESP_FUNCTION_COL
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000800 != 0"
-    doc: "Per-band spatial response function across columns."
-
-  - id: BAND_SPT_RESP_UNC_COL
-    type: str
-    size: 7
-    encoding: BCS-N
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000400 != 0"
-    doc: "Per-band spatial response uncertainty across columns (b10). Requires b11 also set."
-
-  - id: BAND_SPT_RESP_UNIT_COL
-    type: str
-    size: 1
-    encoding: BCS-A
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000800 != 0"
-    doc: "Per-band column spatial response unit (M/R) — applies to the column function and its uncertainty."
-
-  # --- Bit 9 (0x00000200): DATA_FLD_3n (per-band) ---
-  - id: DATA_FLD_3
-    type: bytes
-    size: 16
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000200 != 0"
-    doc: "Reserved per-band data field 3."
-
-  # --- Bit 8 (0x00000100): DATA_FLD_4n (per-band) ---
-  - id: DATA_FLD_4
-    type: bytes
-    size: 24
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000100 != 0"
-    doc: "Reserved per-band data field 4."
-
-  # --- Bit 7 (0x00000080): DATA_FLD_5n (per-band) ---
-  - id: DATA_FLD_5
-    type: bytes
-    size: 32
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000080 != 0"
-    doc: "Reserved per-band data field 5."
-
-  # --- Bit 6 (0x00000040): DATA_FLD_6n (per-band) ---
-  - id: DATA_FLD_6
-    type: bytes
-    size: 48
-    repeat: expr
-    repeat-expr: COUNT.to_i
-    if: "EXISTENCE_MASK & 0x00000040 != 0"
-    doc: "Reserved per-band data field 6."
+    if: "EXISTENCE_MASK & 0x1FFFFFC0 != 0"
+    doc: "Per-band records, one per band. Fields are gated on the enclosing EXISTENCE_MASK."
 
   # --- Bits 5-1: Reserved (always 0, no fields) ---
 
@@ -549,3 +235,270 @@ seq:
           UCBANDk (7 BCS-A): unit of measure
           Then per-band: APNkn/APRkn/APAkn based on CAPFk
       Captured as raw bytes due to switch-on-value limitation.
+
+types:
+  band_entry:
+    doc: |
+      One band's record in the BANDSB per-band loop (Table X.6-1, pp. X-27 to
+      X-30). Each field is present when its EXISTENCE_MASK bit is set;
+      EXISTENCE_MASK resolves from the enclosing scope.
+    seq:
+      # --- Bit 28 (0x10000000): BANDIDn (per-band) ---
+      - id: BANDID
+        type: str
+        size: 50
+        encoding: BCS-A
+        if: "EXISTENCE_MASK & 0x10000000 != 0"
+        doc: "Band identifier string. 50 BCS-A per band."
+
+      # --- Bit 27 (0x08000000): BAD_BANDn (per-band) ---
+      - id: BAD_BAND
+        type: str
+        size: 1
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x08000000 != 0"
+        doc: "Bad band indicator. 0 = good, 1 = bad."
+
+      # --- Bit 26 (0x04000000): NIIRSn (per-band) ---
+      - id: NIIRS
+        type: str
+        size: 3
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x04000000 != 0"
+        doc: "National Imagery Interpretability Rating Scale value per band."
+
+      # --- Bit 25 (0x02000000): FOCAL_LENn (per-band) ---
+      - id: FOCAL_LEN
+        type: str
+        size: 5
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x02000000 != 0"
+        doc: "Focal length per band in millimeters."
+
+      # --- Bit 24 (0x01000000): CWAVEn (per-band) ---
+      - id: CWAVE
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x01000000 != 0"
+        doc: "Center wavelength per band. Units from WAVE_LENGTH_UNIT."
+
+      # --- Bit 23 (0x00800000): FWHMn (per-band) ---
+      - id: FWHM
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00800000 != 0"
+        doc: "Full width at half maximum per band."
+
+      # --- Bit 22 (0x00400000): FWHM_UNCn (per-band) ---
+      # Note: If b22 is set, b23 must also be set per spec
+      - id: FWHM_UNC
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00400000 != 0"
+        doc: "FWHM uncertainty per band. Requires b23 (FWHM) also set."
+
+      # --- Bit 21 (0x00200000): NOM_WAVEn (per-band) ---
+      - id: NOM_WAVE
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00200000 != 0"
+        doc: "Nominal wavelength per band."
+
+      # --- Bit 20 (0x00100000): NOM_WAVE_UNCn (per-band) ---
+      # Note: If b20 is set, b21 must also be set per spec
+      - id: NOM_WAVE_UNC
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00100000 != 0"
+        doc: "Nominal wavelength uncertainty per band. Requires b21 (NOM_WAVE) also set."
+
+      # --- Bit 19 (0x00080000): LBOUNDn, UBOUNDn (per-band) ---
+      - id: LBOUND
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00080000 != 0"
+        doc: "Lower spectral bound per band."
+
+      - id: UBOUND
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00080000 != 0"
+        doc: "Upper spectral bound per band."
+
+      # --- Bit 18 (0x00040000): SCALE_FACTORn, ADDITIVE_FACTORn (per-band, IEEE754) ---
+      - id: BAND_SCALE_FACTOR
+        type: f4be
+        size: 4
+        if: "EXISTENCE_MASK & 0x00040000 != 0"
+        doc: "Per-band scale factor. IEEE 754 single-precision float."
+
+      - id: BAND_ADDITIVE_FACTOR
+        type: f4be
+        size: 4
+        if: "EXISTENCE_MASK & 0x00040000 != 0"
+        doc: "Per-band additive factor. IEEE 754 single-precision float."
+
+      # --- Bit 17 (0x00020000): START_TIMEn (per-band) ---
+      - id: START_TIME
+        type: str
+        size: 16
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00020000 != 0"
+        doc: "Start time per band. YYYYMMDDhhmmss.s format."
+
+      # --- Bit 16 (0x00010000): INT_TIMEn (per-band) ---
+      - id: INT_TIME
+        type: str
+        size: 6
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00010000 != 0"
+        doc: "Integration time per band in milliseconds."
+
+      # --- Bit 15 (0x00008000): CALDRKn, CALIBRATION_SENSITIVITYn (per-band) ---
+      - id: CALDRK
+        type: str
+        size: 6
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00008000 != 0"
+        doc: "Calibration dark current per band."
+
+      - id: CALIBRATION_SENSITIVITY
+        type: str
+        size: 5
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00008000 != 0"
+        doc: "Calibration sensitivity per band."
+
+      - id: BAND_ROW_GSD
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00004000 != 0"
+        doc: "Per-band row ground sample distance."
+
+      - id: BAND_ROW_GSD_UNC
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00002000 != 0"
+        doc: "Per-band row GSD uncertainty (b13). Requires b14 also set."
+
+      - id: BAND_ROW_GSD_UNIT
+        type: str
+        size: 1
+        encoding: BCS-A
+        if: "EXISTENCE_MASK & 0x00004000 != 0"
+        doc: "Per-band row GSD unit (M/R) — applies to BAND_ROW_GSD and BAND_ROW_GSD_UNC."
+
+      - id: BAND_COL_GSD
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00004000 != 0"
+        doc: "Per-band column ground sample distance."
+
+      - id: BAND_COL_GSD_UNC
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00002000 != 0"
+        doc: "Per-band column GSD uncertainty (b13). Requires b14 also set."
+
+      - id: BAND_COL_GSD_UNIT
+        type: str
+        size: 1
+        encoding: BCS-A
+        if: "EXISTENCE_MASK & 0x00004000 != 0"
+        doc: "Per-band column GSD unit (M/R) — applies to BAND_COL_GSD and BAND_COL_GSD_UNC."
+
+      # --- Bit 12 (0x00001000): BKNOISEn, SCNNOISEn (per-band) ---
+      - id: BKNOISE
+        type: str
+        size: 5
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00001000 != 0"
+        doc: "Background noise level per band."
+
+      - id: SCNNOISE
+        type: str
+        size: 5
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00001000 != 0"
+        doc: "Scanner noise level per band."
+
+      - id: BAND_SPT_RESP_FUNCTION_ROW
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00000800 != 0"
+        doc: "Per-band spatial response function across rows."
+
+      - id: BAND_SPT_RESP_UNC_ROW
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00000400 != 0"
+        doc: "Per-band spatial response uncertainty across rows (b10). Requires b11 also set."
+
+      - id: BAND_SPT_RESP_UNIT_ROW
+        type: str
+        size: 1
+        encoding: BCS-A
+        if: "EXISTENCE_MASK & 0x00000800 != 0"
+        doc: "Per-band row spatial response unit (M/R) — applies to the row function and its uncertainty."
+
+      - id: BAND_SPT_RESP_FUNCTION_COL
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00000800 != 0"
+        doc: "Per-band spatial response function across columns."
+
+      - id: BAND_SPT_RESP_UNC_COL
+        type: str
+        size: 7
+        encoding: BCS-N
+        if: "EXISTENCE_MASK & 0x00000400 != 0"
+        doc: "Per-band spatial response uncertainty across columns (b10). Requires b11 also set."
+
+      - id: BAND_SPT_RESP_UNIT_COL
+        type: str
+        size: 1
+        encoding: BCS-A
+        if: "EXISTENCE_MASK & 0x00000800 != 0"
+        doc: "Per-band column spatial response unit (M/R) — applies to the column function and its uncertainty."
+
+      # --- Bit 9 (0x00000200): DATA_FLD_3n (per-band) ---
+      - id: DATA_FLD_3
+        type: bytes
+        size: 16
+        if: "EXISTENCE_MASK & 0x00000200 != 0"
+        doc: "Reserved per-band data field 3."
+
+      # --- Bit 8 (0x00000100): DATA_FLD_4n (per-band) ---
+      - id: DATA_FLD_4
+        type: bytes
+        size: 24
+        if: "EXISTENCE_MASK & 0x00000100 != 0"
+        doc: "Reserved per-band data field 4."
+
+      # --- Bit 7 (0x00000080): DATA_FLD_5n (per-band) ---
+      - id: DATA_FLD_5
+        type: bytes
+        size: 32
+        if: "EXISTENCE_MASK & 0x00000080 != 0"
+        doc: "Reserved per-band data field 5."
+
+      # --- Bit 6 (0x00000040): DATA_FLD_6n (per-band) ---
+      - id: DATA_FLD_6
+        type: bytes
+        size: 48
+        if: "EXISTENCE_MASK & 0x00000040 != 0"
+        doc: "Reserved per-band data field 6."
