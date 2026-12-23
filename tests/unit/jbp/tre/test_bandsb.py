@@ -395,3 +395,27 @@ class TestBandsbFieldOrder:
         assert decoded["RADIOMETRIC_ADJUSTMENT_SURFACE"] == "DETECTOR".ljust(24)
         assert "WAVE_LENGTH_UNIT" not in decoded
         assert "BANDS" not in decoded
+
+
+class TestBandsbNonFiniteAltitude:
+    """ATMOSPHERIC_ADJUSTMENT_ALTITUDE is NaN unless the surface is "within
+    atmosphere" (Table X.6-1, p. X-27). JSON has no NaN, so it decodes to the
+    string ``"NaN"`` and must re-encode to the same bytes."""
+
+    def _blob(self) -> bytes:
+        blob = _build_bandsb_header(count=1)
+        blob += struct.pack(">I", _B31)
+        blob += b"DETECTOR".ljust(24) + bytes.fromhex("7fc00000")
+        return blob
+
+    def test_nan_decodes_and_round_trips(self):
+        defn = _get_bandsb_definition()
+        decoded = defn.decode(self._blob())
+        assert decoded["ATMOSPHERIC_ADJUSTMENT_ALTITUDE"] == "NaN"
+        assert defn.encode(decoded) == self._blob()
+
+    def test_python_nan_float_encodes(self):
+        defn = _get_bandsb_definition()
+        decoded = defn.decode(self._blob())
+        decoded["ATMOSPHERIC_ADJUSTMENT_ALTITUDE"] = float("nan")
+        assert defn.encode(decoded) == self._blob()

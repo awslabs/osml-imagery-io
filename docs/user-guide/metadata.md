@@ -311,6 +311,17 @@ CEDATA contains non-UTF-8 bytes — common in `ENGRDA`, `BANDSB`, and `PIXQLA` �
 cannot be represented as a string, and hex is what round-trips through the
 writer unchanged.
 
+#### Non-Finite IEEE 754 Values
+
+Binary floating-point TRE fields decode to Python `float`s, except NaN and
+infinities, which decode to the strings `"NaN"`, `"Infinity"` and `"-Infinity"`
+(TRE values pass through JSON, which cannot represent them). Some TREs use NaN
+on purpose — BANDSB `ATMOSPHERIC_ADJUSTMENT_ALTITUDE` is NaN unless the
+adjustment surface is "within atmosphere" — so a read → write round trip keeps
+it. `float(value)` turns the string into a Python float. When writing, give the
+string back: a metadata provider rejects a Python `float("nan")`, while
+`StructureDefinition.encode` accepts either form.
+
 #### Repeated Fields as Arrays
 
 Repeated fields in the image subheader (like band info) appear as Python lists

@@ -65,6 +65,18 @@ pub fn encode_value(
         (FieldType::Float(byte_size), WriteValue::Float(f)) => {
             encode_float(*f, *byte_size, endian, path)
         }
+        // Non-finite values arrive as the strings `decode_fields` produces for
+        // them ("NaN", "Infinity", "-Infinity"); numeric strings parse too.
+        (FieldType::Float(byte_size), WriteValue::String(s)) => {
+            let f = s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| WriteError::ConversionError {
+                    path: path.to_string(),
+                    message: format!("Cannot parse '{}' as a float", s),
+                })?;
+            encode_float(f, *byte_size, endian, path)
+        }
         // TypeRef fields accept raw bytes (pre-serialized nested structures).
         // The bytes are already the correct size from the sub-writer, so we
         // return them directly without size validation or padding.
