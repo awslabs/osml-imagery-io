@@ -626,6 +626,34 @@ mod tests {
         assert!(value.as_f64().is_err());
     }
 
+    #[test]
+    fn as_f64_accepts_non_finite_spellings() {
+        // Pins current behaviour: as_f64 defers to `str::parse::<f64>`, which accepts
+        // infinity and NaN spellings in any case. The non-numeric property-test
+        // generator must therefore never emit these.
+        for sign in ["", "+", "-"] {
+            for word in ["inf", "Inf", "INF", "infinity", "Infinity", "INFINITY"] {
+                let s = format!("{sign}{word}");
+                let v = Value::from_borrowed(&s).as_f64().unwrap();
+                assert!(v.is_infinite(), "{s:?} -> {v}");
+                assert_eq!(v.is_sign_negative(), sign == "-", "{s:?} -> {v}");
+            }
+            for word in ["nan", "NaN", "NAN"] {
+                let s = format!("{sign}{word}");
+                let v = Value::from_borrowed(&s).as_f64().unwrap();
+                assert!(v.is_nan(), "{s:?} -> {v}");
+            }
+        }
+        // as_f64 trims surrounding whitespace before parsing.
+        let v = Value::from_borrowed("  -inf  ").as_f64().unwrap();
+        assert!(
+            v.is_infinite() && v.is_sign_negative(),
+            "\"  -inf  \" -> {v}"
+        );
+        let v = Value::from_borrowed("  NaN  ").as_f64().unwrap();
+        assert!(v.is_nan(), "\"  NaN  \" -> {v}");
+    }
+
     // ==================== Value::Signed tests ====================
 
     #[test]
@@ -999,8 +1027,11 @@ mod property_tests {
         /// Generate a string that is definitely not a valid number
         fn non_numeric_string() -> impl Strategy<Value = String> {
             prop_oneof![
-                // Pure alphabetic strings (excluding 'e' and 'E' which could form scientific notation)
-                "[a-df-zA-DF-Z]{1,10}",
+                // Pure alphabetic strings (excluding 'e' and 'E' which could form scientific
+                // notation). The filter drops "inf", "infinity" and "nan" in any case, which
+                // `str::parse::<f64>` accepts.
+                "[a-df-zA-DF-Z]{1,10}"
+                    .prop_filter("must not be valid number", |s| s.parse::<f64>().is_err()),
                 // Mixed with special characters
                 "[a-zA-Z!@#$%^&*()]{2,10}"
                     .prop_filter("must not be valid number", |s| s.parse::<f64>().is_err()),
