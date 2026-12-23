@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::owned_buffer::OwnedBuffer;
-use crate::parser::codec::{self, value_to_json};
+use crate::parser::codec;
 use crate::parser::{StructureDefinition, StructureRegistry};
 use crate::traits::MetadataProvider;
 
@@ -244,17 +244,15 @@ impl TagStore {
             let tag = envelope.tag.trim();
             let value = match tre_fields::create_accessor(registry, tag, &envelope.data) {
                 Ok(Some(tre_accessor)) => {
+                    // `decode_fields` seeds nested types with the TRE's root
+                    // scope, so a nested `if:` on an enclosing field (BANDSB
+                    // `band_entry` on EXISTENCE_MASK) resolves the same way it
+                    // does for `StructureDefinition.decode`.
                     let tre_def = tre_accessor.definition.clone();
-                    let mut tre_dict = serde_json::Map::new();
-                    for field_path in tre_accessor.fields() {
-                        if let Ok(value) = tre_accessor.get(&field_path) {
-                            if let Some(json_value) =
-                                value_to_json(&value, Some(registry), Some(&tre_def))
-                            {
-                                tre_dict.insert(field_path, json_value);
-                            }
-                        }
-                    }
+                    let tre_dict: serde_json::Map<String, serde_json::Value> =
+                        codec::decode_fields(&tre_def, &envelope.data, Some(registry))
+                            .into_iter()
+                            .collect();
                     serde_json::Value::Object(tre_dict)
                 }
                 Ok(None) | Err(_) => {
@@ -347,6 +345,7 @@ impl TagStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::codec::value_to_json;
     use crate::parser::{FieldDefinition, FieldType, SizeSpec, StructureDefinition, Value};
 
     /// Create a simple test structure definition with a few fields.
@@ -1046,6 +1045,7 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
+    use crate::parser::codec::value_to_json;
     use crate::parser::{FieldDefinition, FieldType, SizeSpec, StructureDefinition, Value};
     use proptest::prelude::*;
 

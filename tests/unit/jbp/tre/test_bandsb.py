@@ -419,3 +419,53 @@ class TestBandsbNonFiniteAltitude:
         decoded = defn.decode(self._blob())
         decoded["ATMOSPHERIC_ADJUSTMENT_ALTITUDE"] = float("nan")
         assert defn.encode(decoded) == self._blob()
+
+
+class TestBandsbThroughFileReader:
+    """The file reader's metadata path must decode per-band records too.
+
+    ``band_entry`` fields are gated on the enclosing EXISTENCE_MASK, so the
+    reader has to seed nested records with the TRE's root scope, as
+    ``StructureDefinition.decode`` does; otherwise every record is ``{}``.
+    """
+
+    def test_per_band_records_survive_write_and_read(self, tmp_path):
+        import numpy as np
+        from aws.osml.io import (
+            IO,
+            BufferedImageAssetProvider,
+            BufferedMetadataProvider,
+            PixelType,
+        )
+
+        defn = _get_bandsb_definition()
+        bandsb = defn.decode(_b31_wavelength_blob())
+
+        img_meta = BufferedMetadataProvider()
+        img_meta["IC"] = "NC"
+        img_meta["IMODE"] = "B"
+        img_meta["ICAT"] = "VIS"
+        img_meta["BANDSB"] = bandsb
+        provider = BufferedImageAssetProvider.create(
+            key="image:0",
+            num_columns=8,
+            num_rows=8,
+            num_bands=1,
+            block_width=8,
+            block_height=8,
+            pixel_type=PixelType.UInt8,
+            metadata=img_meta,
+        )
+        provider.set_full_image(np.zeros((1, 8, 8), dtype=np.uint8))
+
+        path = tmp_path / "bandsb.ntf"
+        writer = IO.open([str(path)], "w", "nitf")
+        writer.add_asset("image:0", provider, "8x8", "test", ["data"])
+        writer.close()
+
+        with IO.open([str(path)], "r") as dataset:
+            read_back = dataset.get_asset("image:0").metadata["BANDSB"]
+
+        assert read_back["RADIOMETRIC_ADJUSTMENT_SURFACE"] == "DETECTOR".ljust(24)
+        assert read_back["BANDS"] == bandsb["BANDS"]
+        assert read_back["BANDS"][1]["CWAVE"] == "0.55000"
