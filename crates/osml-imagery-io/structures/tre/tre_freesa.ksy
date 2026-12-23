@@ -22,8 +22,11 @@ doc: |
 
 seq:
   - id: STUFFING
+    type: bytes
     size-eos: true
     doc: |
       Stuffing Bytes
       Variable length. Must contain only 0xFF bytes.
       This field exists solely to reserve space in the file structure.
+      Typed as bytes: 0xFF is not a character, so a string field cannot
+      hold it (decodes to a lowercase hex string, "ffff...").

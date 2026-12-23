@@ -13,14 +13,19 @@ doc: |
   Reference: STDI-0002 Volume 1, Appendix P - GEOSDE, Table P-3
   (pp. P-26 to P-28).
 
+  PRN is 80 bytes. Table P-3 lists its size as 3, but the same table
+  requires CEL = 113 + (NUM_PRJ x 15), which only holds with an 80-byte
+  PRN (80 + PCO 2 + NUM_PRJ 1 + XOR 15 + YOR 15 = 113). An 80-byte field
+  is also the only size that fits the default "Transverse Mercator".
+
 seq:
   - id: PRN
     type: str
-    size: 3
+    size: 80
     encoding: BCS-A
     doc: |
       Projection Name (PRN)
-      3 BCS-A. Name of the projection to which the image segment
+      80 BCS-A (Table P-3 says 3; see the CEL note above). Name of the projection to which the image segment
       refers (see Table P-20). Default value is "Transverse Mercator".
 
   - id: PCO
