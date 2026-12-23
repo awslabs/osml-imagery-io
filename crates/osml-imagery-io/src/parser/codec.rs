@@ -593,6 +593,11 @@ pub fn decode_fields(
 /// * `registry` - Optional structure registry for resolving Value::Struct types
 /// * `definition` - Optional parent structure definition whose `types` map
 ///   contains local type definitions (e.g., `image_segment_info`, `band_info_type`)
+///
+/// Nested structs start from an empty enclosing scope, so a nested `if:` or
+/// `size` on a parent field does not resolve; production decoding goes through
+/// [`decode_fields`], which seeds the root scope. Test-only for that reason.
+#[cfg(test)]
 pub fn value_to_json(
     value: &Value,
     registry: Option<&StructureRegistry>,
