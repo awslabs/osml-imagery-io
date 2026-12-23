@@ -118,12 +118,16 @@ def _bandsb_values() -> dict:
         "SPT_RESP_UNIT_COL": "M",
         "DATA_FLD_1": "00" * 48,
         "EXISTENCE_MASK": mask,
-        "BAND_ROW_GSD": ["0001.00"],
-        "BAND_ROW_GSD_UNIT": ["M"],
-        "BAND_COL_GSD": ["0001.00"],
-        "BAND_COL_GSD_UNIT": ["M"],
-        "BAND_ROW_GSD_UNC": ["0000.10"],
-        "BAND_COL_GSD_UNC": ["0000.10"],
+        "BANDS": [
+            {
+                "BAND_ROW_GSD": "0001.00",
+                "BAND_ROW_GSD_UNIT": "M",
+                "BAND_COL_GSD": "0001.00",
+                "BAND_COL_GSD_UNIT": "M",
+                "BAND_ROW_GSD_UNC": "0000.10",
+                "BAND_COL_GSD_UNC": "0000.10",
+            }
+        ],
     }
 
 
