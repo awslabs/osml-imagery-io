@@ -119,7 +119,8 @@ impl UncompressedBlockEncoder {
     ///
     /// Input is `bpp` bytes per pixel (big-endian) as produced by the native-to-BE
     /// swap. For NBPP <= 8: 1 byte per pixel. For NBPP 9-16: 2 bytes per pixel
-    /// (big-endian u16). Only the lowest `nbpp` bits of each pixel value are packed.
+    /// (big-endian u16). Only the lowest `nbpp` bits of each pixel value are packed,
+    /// which for an in-range signed value is its two's complement field (PVTYPE=SI).
     ///
     /// Values are packed right-justified: the NITF writer always sets PJUST=R, so
     /// no left-justification shift (JBP §5.13.2.15) applies here.
