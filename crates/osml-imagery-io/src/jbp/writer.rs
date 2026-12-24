@@ -204,40 +204,54 @@ fn resolve_display_levels(
     Ok((levels, graphic_levels))
 }
 
-/// Look up a binary metadata field by name, returning exactly `size` bytes.
-/// Falls back to `default` when the key is absent. Supports JSON arrays of
-/// integers (e.g. `[255, 0, 128]`) and base64-encoded strings.
+/// Look up a binary metadata field (such as FBKGC) by name, returning exactly
+/// `size` bytes. Falls back to `default` when the key is absent or null.
+///
+/// Accepts the two forms a caller can hold:
+///
+/// - a hex string of exactly `2 * size` digits (either case), which is how the
+///   reader exposes every binary field, so metadata copied from a dataset
+///   writes back byte for byte (`"007f00"` is the bytes `00 7f 00`);
+/// - a list of integers 0 to 255 (`[0, 127, 0]`), zero-padded when shorter
+///   than `size`.
+///
+/// Any other value is an error naming the field, rather than bytes that
+/// silently differ from what the caller meant.
 fn get_metadata_bytes(
     metadata_dict: &std::collections::HashMap<String, serde_json::Value>,
     key: &str,
     default: &[u8],
     size: usize,
-) -> Vec<u8> {
-    if let Some(val) = metadata_dict.get(key) {
-        // Try JSON array of integers first
-        if let Some(arr) = val.as_array() {
-            let bytes: Vec<u8> = arr
+) -> Result<Vec<u8>, JBPError> {
+    let invalid = |detail: String| JBPError::ValidationError {
+        message: format!(
+            "{key}: {detail} (expected a {}-digit hex string or a list of at most {size} \
+             integers 0 to 255)",
+            2 * size
+        ),
+    };
+    let mut bytes = match metadata_dict.get(key) {
+        None | Some(serde_json::Value::Null) => default.to_vec(),
+        Some(serde_json::Value::String(s)) => crate::parser::codec::decode_hex(s)
+            .filter(|bytes| bytes.len() == size)
+            .ok_or_else(|| invalid(format!("{s:?} is not a {size}-byte hex string")))?,
+        Some(serde_json::Value::Array(items)) => {
+            if items.len() > size {
+                return Err(invalid(format!("{} values is too many", items.len())));
+            }
+            items
                 .iter()
-                .filter_map(|v| v.as_u64().map(|n| n as u8))
-                .collect();
-            let mut result = bytes;
-            result.resize(size, 0);
-            result.truncate(size);
-            return result;
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| invalid(format!("{v} is not a byte value")))
+                })
+                .collect::<Result<Vec<u8>, _>>()?
         }
-        // Try raw string bytes (for short binary fields set as strings)
-        if let Some(s) = val.as_str() {
-            let bytes = s.as_bytes();
-            let mut result = bytes.to_vec();
-            result.resize(size, 0);
-            result.truncate(size);
-            return result;
-        }
-    }
-    let mut result = default.to_vec();
-    result.resize(size, 0);
-    result.truncate(size);
-    result
+        Some(other) => return Err(invalid(format!("{other} is not a hex string or list"))),
+    };
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 /// Write the 13-field security classification block common to all NITF
@@ -2510,7 +2524,7 @@ impl JBPDatasetWriter {
             .write_all(b"0")
             .map_err(|e| JBPError::IoError { source: e })?;
         // FBKGC (3) - binary field
-        let fbkgc = get_metadata_bytes(&metadata_dict, "FBKGC", &[0u8; 3], 3);
+        let fbkgc = get_metadata_bytes(&metadata_dict, "FBKGC", &[0u8; 3], 3)?;
         writer
             .write_all(&fbkgc)
             .map_err(|e| JBPError::IoError { source: e })?;
@@ -4696,7 +4710,8 @@ mod tests {
     /// header whose FTITLE starts with the bytes 0xC2 0xBF reads as the two
     /// characters "Â¿" (not the UTF-8 "¿") and writes back byte for byte. The
     /// same holds for the other ECS-A fields, including security fields such
-    /// as FSCODE and FSDGDT and the originator fields.
+    /// as FSCODE and FSDGDT and the originator fields, and for the binary
+    /// FBKGC, which the reader exposes as hex.
     #[test]
     fn file_header_ecs_a_fields_round_trip_byte_for_byte() {
         use crate::jbp::reader::JBPDatasetReader;
@@ -4716,8 +4731,12 @@ mod tests {
         const FSDGDT: usize = 170;
         const ONAME: usize = 300;
         const OPHONE: usize = 324;
+        // FBKGC is binary, not ECS-A, but rides along: the reader exposes it
+        // as hex and the writer must decode that back to the same 3 bytes.
+        const FBKGC: usize = 297;
         for (offset, value) in [
-            (FTITLE, &b"\xC2\xBF title"[..]),
+            (FBKGC, &b"\x00\x7f\x00"[..]),
+            (FTITLE, b"\xC2\xBF title"),
             (FSCODE, b"\xC2\xBF\xC2\xBF"),
             (FSDGDT, b"\xC2\xBF"),
             (ONAME, b"Ren\xE9e \xB5"),
@@ -4737,6 +4756,7 @@ mod tests {
         assert_eq!(entries["FSDGDT"].as_str().unwrap().trim_end(), "Â¿");
         assert_eq!(entries["ONAME"].as_str().unwrap().trim_end(), "Renée µ");
         assert_eq!(entries["OPHONE"].as_str().unwrap().trim_end(), "Â¿");
+        assert_eq!(entries["FBKGC"], "007f00");
 
         let copy = write_with_format_and_file_metadata(
             &dir.path().join("copy.ntf"),
@@ -4747,19 +4767,8 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        // FBKGC (3 binary bytes) is not a text field and does not yet survive
-        // the metadata round trip; compare everything around it.
-        const FBKGC: usize = 297;
-        assert_eq!(
-            &copy[..FBKGC],
-            &original[..FBKGC],
-            "file header up to FBKGC"
-        );
-        assert_eq!(
-            &copy[FBKGC + 3..hl],
-            &original[FBKGC + 3..hl],
-            "file header after FBKGC"
-        );
+        assert_eq!(&copy[FBKGC..FBKGC + 3], b"\x00\x7f\x00", "FBKGC");
+        assert_eq!(&copy[..hl], &original[..hl], "file header");
         assert_eq!(copy.len(), original.len());
     }
 
@@ -7205,14 +7214,14 @@ mod metadata_writing_tests {
     fn get_metadata_bytes_returns_array_values() {
         let mut dict = HashMap::new();
         dict.insert("FBKGC".to_string(), serde_json::json!([255, 128, 64]));
-        let result = get_metadata_bytes(&dict, "FBKGC", &[0, 0, 0], 3);
+        let result = get_metadata_bytes(&dict, "FBKGC", &[0, 0, 0], 3).unwrap();
         assert_eq!(result, vec![255, 128, 64]);
     }
 
     #[test]
     fn get_metadata_bytes_returns_default_when_missing() {
         let dict = HashMap::new();
-        let result = get_metadata_bytes(&dict, "FBKGC", &[10, 20, 30], 3);
+        let result = get_metadata_bytes(&dict, "FBKGC", &[10, 20, 30], 3).unwrap();
         assert_eq!(result, vec![10, 20, 30]);
     }
 
@@ -7220,8 +7229,51 @@ mod metadata_writing_tests {
     fn get_metadata_bytes_pads_short_arrays() {
         let mut dict = HashMap::new();
         dict.insert("FBKGC".to_string(), serde_json::json!([255]));
-        let result = get_metadata_bytes(&dict, "FBKGC", &[0, 0, 0], 3);
+        let result = get_metadata_bytes(&dict, "FBKGC", &[0, 0, 0], 3).unwrap();
         assert_eq!(result, vec![255, 0, 0]);
+    }
+
+    /// The reader exposes FBKGC as a hex string; the writer decodes the same
+    /// form, so copied metadata keeps its bytes (not the ASCII of the digits).
+    #[test]
+    fn get_metadata_bytes_decodes_hex_strings() {
+        for (hex, expected) in [("007f00", [0x00, 0x7f, 0x00]), ("7E7E7E", [0x7e; 3])] {
+            let mut dict = HashMap::new();
+            dict.insert("FBKGC".to_string(), serde_json::json!(hex));
+            let result = get_metadata_bytes(&dict, "FBKGC", &[0, 0, 0], 3).unwrap();
+            assert_eq!(result, expected, "{hex}");
+        }
+    }
+
+    #[test]
+    fn get_metadata_bytes_uses_default_for_null() {
+        let mut dict = HashMap::new();
+        dict.insert("FBKGC".to_string(), serde_json::Value::Null);
+        let result = get_metadata_bytes(&dict, "FBKGC", &[1, 2, 3], 3).unwrap();
+        assert_eq!(result, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn get_metadata_bytes_rejects_malformed_values() {
+        for value in [
+            serde_json::json!("007"),
+            serde_json::json!("007f0000"),
+            serde_json::json!("zz7f00"),
+            serde_json::json!([0, 256, 0]),
+            serde_json::json!([0, -1, 0]),
+            serde_json::json!([0, 0, 0, 0]),
+            serde_json::json!(["00", 0, 0]),
+            serde_json::json!(8323072),
+        ] {
+            let mut dict = HashMap::new();
+            dict.insert("FBKGC".to_string(), value.clone());
+            let err = get_metadata_bytes(&dict, "FBKGC", &[0, 0, 0], 3).unwrap_err();
+            assert!(
+                matches!(err, JBPError::ValidationError { .. }),
+                "{value}: {err}"
+            );
+            assert!(err.to_string().contains("FBKGC"), "{value}: {err}");
+        }
     }
 
     #[test]
