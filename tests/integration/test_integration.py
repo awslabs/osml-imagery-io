@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 from aws.osml.io import IO, AssetType
 
-from tests.integration import IntegrationEntry
+from tests.integration import IntegrationEntry, entry_param
 from tests.integration.conftest import load_manifest
 
 logger = logging.getLogger(__name__)
@@ -405,11 +405,7 @@ def determine_test_result(
 # =============================================================================
 
 _base_path, _manifest = load_manifest()
-_test_cases = [(entry.path, entry) for entry in _manifest.entries]
-_test_ids = [
-    f"{Path(entry.path).name}-{entry.label}" if entry.label else Path(entry.path).name
-    for entry in _manifest.entries
-]
+_test_cases = [entry_param(entry) for entry in _manifest.entries]
 
 
 @pytest.mark.integration
@@ -424,7 +420,6 @@ _test_ids = [
             marks=pytest.mark.skip(reason="No manifest entries found"),
         )
     ],
-    ids=_test_ids,
 )
 def test_integration(
     path: str,
@@ -442,6 +437,9 @@ def test_integration(
 
     For invalid entries: verifies the expected exception is raised with the
     expected type and message.
+
+    For known-failure entries (``xfail`` in the manifest): the same checks run,
+    and pytest reports the outcome as ``xfailed`` or ``xpassed``.
     """
     if entry is None:
         pytest.skip("No manifest entries found")
@@ -496,7 +494,9 @@ def test_integration(
         expected_message=entry.expected_message,
     )
 
-    if passed:
+    if entry.xfail:
+        integration_summary["xpassed" if passed else "xfailed"] += 1
+    elif passed:
         integration_summary["passed"] += 1
     else:
         integration_summary["failed"] += 1

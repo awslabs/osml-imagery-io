@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+import pytest
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,9 @@ class IntegrationEntry:
         description: Human-readable documentation of the test case
         expected_exception: Expected exception type name for negative tests
         expected_message: Expected substring in error message for negative tests
+        xfail: Reason this entry is a known failure. The entry keeps its normal
+            expected outcome, but not meeting it is reported as ``xfail``, and
+            meeting it as ``xpass``, rather than as a failure or a pass
     """
 
     __test__ = False
@@ -35,11 +39,39 @@ class IntegrationEntry:
     description: Optional[str] = None
     expected_exception: Optional[str] = None
     expected_message: Optional[str] = None
+    xfail: Optional[str] = None
 
     @property
     def expected_valid(self) -> bool:
         """True when no expected_exception and no expected_message."""
         return self.expected_exception is None and self.expected_message is None
+
+
+def _xfail_reason(entry_data: dict) -> Optional[str]:
+    """Return the entry's known-failure reason, or None when it has none.
+
+    Any non-empty value is a reason (a non-string is converted with ``str``);
+    an absent, empty or false value means the entry is not a known failure.
+    """
+    value = entry_data.get("xfail")
+    if value is None or value is False:
+        return None
+    reason = str(value).strip()
+    if not reason:
+        logger.warning("Ignoring empty 'xfail' for manifest entry %s", entry_data["path"])
+        return None
+    return reason
+
+
+def entry_param(entry: IntegrationEntry):
+    """Build the pytest parameter for one manifest entry.
+
+    A known-failure entry carries a non-strict ``xfail`` mark, so pytest reports
+    it as ``xfailed`` while it fails and as ``xpassed`` once it starts working.
+    """
+    test_id = f"{Path(entry.path).name}-{entry.label}" if entry.label else Path(entry.path).name
+    marks = [pytest.mark.xfail(reason=entry.xfail, strict=False)] if entry.xfail else []
+    return pytest.param(entry.path, entry, marks=marks, id=test_id)
 
 
 @dataclass
@@ -99,7 +131,16 @@ class IntegrationManifest:
                 description=entry_data.get("description"),
                 expected_exception=entry_data.get("expected_exception"),
                 expected_message=entry_data.get("expected_message"),
+                xfail=_xfail_reason(entry_data),
             )
+            if entry.xfail and not entry.expected_valid:
+                # The negative expectation would turn a fixed file into an
+                # xfail instead of an xpass, hiding the fix.
+                logger.warning(
+                    "Manifest entry %s has both 'xfail' and expected_exception/"
+                    "expected_message; a known failure should be a positive test",
+                    entry.path,
+                )
             entries.append(entry)
 
         return cls(entries=entries, base_path=base_path)
