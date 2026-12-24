@@ -175,18 +175,21 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture(scope="session", autouse=True)
 def integration_summary(request):
     """Collect and log integration test results at session end."""
-    results = {"total": 0, "passed": 0, "failed": 0, "skipped": 0}
+    results = {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "xfailed": 0, "xpassed": 0}
 
     yield results
 
     def _log_summary():
         if results["total"] > 0:
             logger.info(
-                "Integration test summary: %d total, %d passed, %d failed, %d skipped",
+                "Integration test summary: %d total, %d passed, %d failed, %d skipped, "
+                "%d known failures (%d now passing)",
                 results["total"],
                 results["passed"],
                 results["failed"],
                 results["skipped"],
+                results["xfailed"] + results["xpassed"],
+                results["xpassed"],
             )
 
     request.addfinalizer(_log_summary)

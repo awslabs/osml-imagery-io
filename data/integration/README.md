@@ -42,6 +42,13 @@ entries:
     tags: ["format"]
     expected_exception: "Exception"
     expected_message: "Invalid magic number"
+
+  # Known failure — a valid file the library cannot handle yet
+  - path: "source/category/valid_but_unsupported.ntf"
+    label: "KNOWN-FAILURE-01"
+    description: "Valid file using a compression the reader does not support yet"
+    tags: ["format"]
+    xfail: "C1 bi-level decode is not implemented"
 ```
 
 Each entry specifies:
@@ -50,6 +57,26 @@ Each entry specifies:
 - `description` — human-readable summary
 - `tags` — list of strings used for filtering (e.g. `format`, `sicd`, `slow`)
 - `expected_exception` / `expected_message` — for negative tests that should raise
+- `xfail` — the reason this entry is a known failure (see below)
+
+### Known failures
+
+Use `expected_exception` only for inputs that are genuinely malformed, where raising *is*
+the correct behavior. A valid file that the library cannot handle yet (an unsupported
+format version or compression, a decoder defect) is a positive test that fails: record it
+with `xfail: "<reason>"` instead, and keep `expected_exception` / `expected_message` off the
+entry. The reason should say what is missing or broken, or point at the issue that tracks it.
+
+The entry runs the same checks as any positive test, but pytest reports the result as
+`xfailed` while it fails and as `xpassed` once it starts working, instead of counting it
+as a pass either way. An `xpassed` entry does not fail the run; it is the cue to remove
+its `xfail` line. Any failure counts as the expected one, so keep the reason specific.
+
+List every known failure with its reason:
+
+```bash
+pytest tests/integration/ -m integration -rxX
+```
 
 To run integration tests:
 
