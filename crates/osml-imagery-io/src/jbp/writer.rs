@@ -2209,6 +2209,9 @@ impl JBPDatasetWriter {
         // TXTFMT (3) - Text Format
         let txtfmt = get_metadata_field(&metadata_dict, "TXTFMT", "MTF", 3)?;
         subheader.extend_from_slice(&txtfmt);
+        // TXSHDL (5) - Text Extended Subheader Data Length. Required even when no
+        // TREs follow (MIL-STD-2500C Table A-6); TXSOFL and TXSHD are omitted at 0.
+        subheader.extend_from_slice(b"00000");
 
         Ok(subheader)
     }
@@ -3531,6 +3534,47 @@ mod tests {
         assert!(path.exists());
         let data = std::fs::read(&path).unwrap();
         assert!(!data.is_empty());
+    }
+
+    #[test]
+    fn written_text_segment_is_framed_with_txshdl() {
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("text.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        let txt = AssetProvider::Text(Arc::new(TestTextAssetProvider::new(
+            "txt",
+            b"Hello".to_vec(),
+        )));
+        writer.add_asset("txt", txt, "Text", "", &[]).unwrap();
+        writer.close().unwrap();
+        let data = std::fs::read(&path).unwrap();
+
+        // NITF 2.1 file header (MIL-STD-2500C Table A-1): HL at 354, then
+        // NUMI(3) NUMS(3) NUMX(3) NUMT(3) LTSH001(4) LT001(5).
+        let field = |offset: usize, len: usize| -> usize {
+            std::str::from_utf8(&data[offset..offset + len])
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let hl = field(354, 6);
+        assert_eq!(field(369, 3), 1, "NUMT");
+        assert_eq!(field(372, 4), 282, "LTSH001 counts TXSHDL");
+        assert_eq!(field(376, 5), 5, "LT001");
+
+        // The subheader ends with TXSHDL = 00000 and the text data follows it.
+        assert_eq!(&data[hl..hl + 2], b"TE");
+        assert_eq!(&data[hl + 277..hl + 282], b"00000");
+        assert_eq!(&data[hl + 282..], b"Hello");
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(data)).unwrap();
+        let keys = reader.get_asset_keys(Some(AssetType::Text), None);
+        let meta = reader.get_asset(&keys[0]).unwrap().metadata().entries(None);
+        assert_eq!(meta.get("TXSHDL").and_then(|v| v.as_str()), Some("00000"));
     }
 
     #[test]
@@ -6785,10 +6829,9 @@ mod metadata_writing_tests {
 
         let subheader = writer.create_text_subheader(&asset).unwrap();
 
-        // TXTFMT is the last field: total size - 3
-        let len = subheader.len();
+        // TXTFMT at offset 274: TE through ENCRYP
         assert_eq!(
-            extract_str(&subheader, len - 3, 3),
+            extract_str(&subheader, 274, 3),
             "STA",
             "TXTFMT should match metadata value"
         );
@@ -6805,8 +6848,21 @@ mod metadata_writing_tests {
         // TSCLAS defaults to "U"
         assert_eq!(extract_str(&subheader, 106, 1), "U");
         // TXTFMT defaults to "MTF"
-        let len = subheader.len();
-        assert_eq!(extract_str(&subheader, len - 3, 3), "MTF");
+        assert_eq!(extract_str(&subheader, 274, 3), "MTF");
+    }
+
+    #[test]
+    fn text_subheader_ends_with_zero_txshdl() {
+        let asset = make_asset("txt1", AssetType::Text, MetaProvider::new());
+        let writer = make_writer();
+
+        let subheader = writer.create_text_subheader(&asset).unwrap();
+
+        // TE(2) + TEXTID(7) + TXTALVL(3) + TXTDT(14) + TXTITL(80) + Security(167)
+        // + ENCRYP(1) + TXTFMT(3) + TXSHDL(5) = 282 (MIL-STD-2500C Table A-6).
+        // With no TREs, TXSHDL is "00000" and TXSOFL/TXSHD are absent.
+        assert_eq!(subheader.len(), 282);
+        assert_eq!(extract_str(&subheader, 277, 5), "00000");
     }
 
     // =========================================================================
