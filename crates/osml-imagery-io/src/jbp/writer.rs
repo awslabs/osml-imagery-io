@@ -80,6 +80,36 @@ fn get_metadata_field(
     text_field(value, size, key)
 }
 
+/// Read a repeated text field (such as the image comments ICOM) from
+/// metadata as a list of strings, the shape the reader exposes it in.
+///
+/// Returns an empty list when the key is absent or null. Any other value than
+/// a list of at most `max` strings is an error naming the field.
+fn get_metadata_text_list<'a>(
+    metadata_dict: &'a std::collections::HashMap<String, serde_json::Value>,
+    key: &str,
+    max: usize,
+) -> Result<Vec<&'a str>, JBPError> {
+    let invalid = |detail: String| JBPError::ValidationError {
+        message: format!("{key}: {detail} (expected a list of at most {max} strings)"),
+    };
+    let items = match metadata_dict.get(key) {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => items,
+        Some(other) => return Err(invalid(format!("{other} is not a list"))),
+    };
+    if items.len() > max {
+        return Err(invalid(format!("{} values is too many", items.len())));
+    }
+    items
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| invalid(format!("{v} is not a string")))
+        })
+        .collect()
+}
+
 /// Read a display or attachment level (IDLVL, IALVL, SDLVL, SALVL, TXTALVL)
 /// from segment metadata and check it lies in `range`.
 ///
@@ -2049,8 +2079,13 @@ impl JBPDatasetWriter {
             let igeolo = get_field("IGEOLO", "", 60)?;
             subheader.extend_from_slice(&igeolo);
         }
-        // NICOM (1) - Number of Image Comments
-        subheader.extend_from_slice(b"0");
+        // NICOM (1) - Number of Image Comments, then ICOMn (80 each, ECS-A).
+        // The count is derived from the ICOM list, at most 9 (JBP Table 5.13-1).
+        let comments = get_metadata_text_list(&metadata_dict, "ICOM", 9)?;
+        subheader.extend_from_slice(comments.len().to_string().as_bytes());
+        for (n, comment) in comments.iter().enumerate() {
+            subheader.extend_from_slice(&text_field(comment, 80, &format!("ICOM{}", n + 1))?);
+        }
         // IC (2) - Image Compression (from encoding hints)
         subheader.extend_from_slice(format!("{:2}", hints.ic).as_bytes());
 
@@ -7291,6 +7326,82 @@ mod metadata_writing_tests {
         assert!(extract_str(&subheader, 360, 8).starts_with("VIS"));
         // ICORDS defaults to " "
         assert_eq!(extract_str(&subheader, 371, 1), " ");
+        // NICOM defaults to "0", followed directly by IC
+        assert_eq!(extract_str(&subheader, 372, 3), "0NC");
+    }
+
+    /// Build an image subheader for `meta` with 1x1 blocking.
+    fn image_subheader_for(meta: MetaProvider) -> Result<Vec<u8>, CodecError> {
+        let asset = make_asset("img:0", AssetType::Image, meta);
+        let hints = EncodingHints {
+            nppbh: 1,
+            nppbv: 1,
+            ..EncodingHints::default()
+        };
+        make_writer().create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
+    }
+
+    #[test]
+    fn image_comments_round_trip_byte_for_byte() {
+        let comments = [
+            "First image comment",
+            "Second comment caf\u{e9} \u{c2}\u{bf}",
+        ];
+        let subheader =
+            image_subheader_for(MetaProvider::new().set("ICOM", serde_json::json!(comments)))
+                .unwrap();
+
+        // NICOM at 372 (ICORDS blank, so no IGEOLO), then two 80-byte ICOMs, then IC.
+        assert_eq!(&subheader[372..373], b"2");
+        let mut expected = Vec::new();
+        for comment in comments {
+            expected.extend_from_slice(&text_field(comment, 80, "ICOM").unwrap());
+        }
+        assert_eq!(&subheader[373..533], expected.as_slice());
+        // ECS-A is one byte per character: e-acute is 0xE9, not UTF-8.
+        assert_eq!(&subheader[453 + 15..453 + 20], b"caf\xe9 ");
+        assert_eq!(&subheader[533..535], b"NC");
+
+        // Read the written file back and write its metadata again: the image
+        // subheader comes out identical.
+        let bytes = write_segments(vec![(
+            "img:0",
+            AssetType::Image,
+            MetaProvider::new().set("ICOM", serde_json::json!(comments)),
+        )])
+        .unwrap();
+        let read = read_segment_metadata(bytes, AssetType::Image).remove(0);
+        assert_eq!(field(&read, "NICOM"), "2");
+        let read_comments: Vec<String> = read["ICOM"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().trim_end().to_string())
+            .collect();
+        assert_eq!(read_comments, comments);
+        let rewritten = image_subheader_for(MetaProvider { data: read }).unwrap();
+        assert_eq!(rewritten, subheader);
+    }
+
+    #[test]
+    fn invalid_image_comments_are_rejected() {
+        for value in [
+            serde_json::json!(vec!["c"; 10]),
+            serde_json::json!("not a list"),
+            serde_json::json!([1, 2]),
+        ] {
+            let err = image_subheader_for(MetaProvider::new().set("ICOM", value.clone()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("ICOM"), "{value}: unexpected error: {err}");
+        }
+        // A character outside ECS-A names the comment it is in.
+        let err = image_subheader_for(
+            MetaProvider::new().set("ICOM", serde_json::json!(["ok", "\u{20ac}"])),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ICOM2"), "unexpected error: {err}");
     }
 
     // =========================================================================
