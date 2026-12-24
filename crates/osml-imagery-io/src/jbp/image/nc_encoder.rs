@@ -170,6 +170,30 @@ impl UncompressedBlockEncoder {
         packed
     }
 
+    /// Packs one band of a block (`block_rows × block_cols` pixels in container
+    /// form) into the bitstream of a full NPPBH × NPPBV block.
+    ///
+    /// A stored block is always NPPBH × NPPBV pixels: an edge block is filled on
+    /// the right and at the bottom (JBP-2021.2-063, JBP-2021.2-064), so each row
+    /// is expanded to NPPBH pixels before packing. Fill pixels are 0, as on the
+    /// byte-aligned path.
+    fn pack_band(&self, band_pixels: &[u8], block_rows: u32, block_cols: u32) -> Vec<u8> {
+        if block_rows == self.nppbv && block_cols == self.nppbh {
+            return self.pack_bitstream(band_pixels);
+        }
+        let bpp = self.bytes_per_pixel();
+        let stride = (self.nppbh as usize) * bpp;
+        let row_bytes = (block_cols as usize) * bpp;
+        let mut full = vec![0u8; stride * (self.nppbv as usize)];
+        for (dst, src) in full
+            .chunks_exact_mut(stride)
+            .zip(band_pixels.chunks_exact(row_bytes))
+        {
+            dst[..row_bytes].copy_from_slice(src);
+        }
+        self.pack_bitstream(&full)
+    }
+
     /// Calculate the actual dimensions of a block, handling edge blocks.
     ///
     /// Edge blocks may be smaller than the nominal block size if the image
@@ -280,7 +304,7 @@ impl UncompressedBlockEncoder {
                 let block_offset = band_offset + block_index * single_band_block_size;
                 let src_band_offset = (band as usize) * band_bytes;
                 let band_pixels = &data[src_band_offset..src_band_offset + band_bytes];
-                let packed = self.pack_bitstream(band_pixels);
+                let packed = self.pack_band(band_pixels, block_rows, block_cols);
                 self.encoded_data[block_offset..block_offset + packed.len()]
                     .copy_from_slice(&packed);
             }
@@ -331,7 +355,7 @@ impl UncompressedBlockEncoder {
             for band in 0..self.nbands as usize {
                 let src_band_offset = band * band_bytes;
                 let band_pixels = &data[src_band_offset..src_band_offset + band_bytes];
-                let packed = self.pack_bitstream(band_pixels);
+                let packed = self.pack_band(band_pixels, block_rows, block_cols);
                 let dst_band_offset = block_offset + band * packed_band_size;
                 self.encoded_data[dst_band_offset..dst_band_offset + packed.len()]
                     .copy_from_slice(&packed);
@@ -1291,6 +1315,110 @@ mod tests {
                 .into_test_parts();
             assert_eq!(shape, [2, 2, 2]);
             assert_eq!(decoded, pixels);
+        }
+
+        /// A right-edge block is stored at the full NPPBH width with fill pixels
+        /// (JBP-2021.2-064). The packed bytes are checked directly: a round trip
+        /// through this crate's own decoder would hide a missing fill.
+        #[test]
+        fn encode_1bpp_right_edge_block_is_filled() {
+            // 3 x 2 image in one 4 x 2 block: rows [1,0,1,fill], [0,1,1,fill].
+            let pixels: Vec<u8> = vec![1, 0, 1, 0, 1, 1];
+            let mut encoder = UncompressedBlockEncoder::new(2, 3, 1, 1, InterleaveMode::B, 4, 2);
+            encoder.encode_block(0, 0, &pixels, [1, 2, 3]).unwrap();
+            assert_eq!(Box::new(encoder).finalize().unwrap(), vec![0b1010_0110]);
+
+            // IMODE=S, two bands: each band's block is its own filled bitstream.
+            let pixels: Vec<u8> = vec![1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0];
+            let mut encoder = UncompressedBlockEncoder::new(2, 3, 2, 1, InterleaveMode::S, 4, 2);
+            encoder.encode_block(0, 0, &pixels, [2, 2, 3]).unwrap();
+            assert_eq!(
+                Box::new(encoder).finalize().unwrap(),
+                vec![0b1010_0110, 0b0110_1100]
+            );
+        }
+
+        #[test]
+        fn encode_12bpp_right_and_bottom_edge_block_is_filled() {
+            // 3 x 2 image in one 4 x 3 block: two stored rows of 3 pixels and a
+            // fill pixel, then a whole fill row.
+            let mut pixels = Vec::new();
+            for val in [0x123u16, 0x456, 0x789, 0xABC, 0xDEF, 0x321] {
+                pixels.extend_from_slice(&val.to_ne_bytes());
+            }
+            let mut encoder = UncompressedBlockEncoder::new(2, 3, 1, 12, InterleaveMode::B, 4, 3);
+            encoder.encode_block(0, 0, &pixels, [1, 2, 3]).unwrap();
+            let mut expected = vec![0x12, 0x34, 0x56, 0x78, 0x90, 0x00];
+            expected.extend([0xAB, 0xCD, 0xEF, 0x32, 0x10, 0x00]);
+            expected.extend([0; 6]);
+            assert_eq!(Box::new(encoder).finalize().unwrap(), expected);
+        }
+
+        /// Edge blocks round-trip for every sub-byte NBPP and both bit-packed
+        /// IMODEs, in a grid with right and bottom edge blocks.
+        #[test]
+        fn encode_sub_byte_edge_blocks_roundtrip() {
+            let (nrows, ncols, nppbh, nppbv, nbands) = (3u32, 7u32, 4u32, 2u32, 2u32);
+            for nbpp in [1u8, 2, 4, 12] {
+                let bpp = (nbpp as usize).div_ceil(8);
+                let max = (1u32 << nbpp) - 1;
+                for imode in [InterleaveMode::B, InterleaveMode::S] {
+                    let mut encoder = UncompressedBlockEncoder::new(
+                        nrows, ncols, nbands, nbpp, imode, nppbh, nppbv,
+                    );
+                    let (nbpc, nbpr) = encoder.block_grid_size();
+                    let mut blocks = Vec::new();
+                    for br in 0..nbpc {
+                        for bc in 0..nbpr {
+                            let (rows, cols) = encoder.actual_block_dimensions(br, bc);
+                            let mut block = Vec::new();
+                            for band in 0..nbands {
+                                for r in 0..rows {
+                                    for c in 0..cols {
+                                        let v = (band * 5 + (br * nppbv + r) * 3 + bc * nppbh + c)
+                                            % (max + 1);
+                                        match bpp {
+                                            1 => block.push(v as u8),
+                                            _ => block.extend_from_slice(&(v as u16).to_ne_bytes()),
+                                        }
+                                    }
+                                }
+                            }
+                            encoder
+                                .encode_block(br, bc, &block, [nbands, rows, cols])
+                                .unwrap();
+                            blocks.push((br, bc, rows, cols, block));
+                        }
+                    }
+                    let encoded = Box::new(encoder).finalize().unwrap();
+                    let decoder = UncompressedBlockDecoder::from_raw_params(
+                        OwnedBuffer::from_vec(encoded),
+                        nrows,
+                        ncols,
+                        nbpr,
+                        nbpc,
+                        nppbh,
+                        nppbv,
+                        nbands,
+                        nbpp,
+                        nbpp,
+                        PixelValueType::UnsignedInt,
+                        PixelJustification::Right,
+                        imode,
+                    );
+                    for (br, bc, rows, cols, block) in blocks {
+                        let (decoded, shape) = decoder
+                            .decode_block(br, bc, 0, None)
+                            .unwrap()
+                            .into_test_parts();
+                        assert_eq!(shape, [nbands, rows, cols]);
+                        assert_eq!(
+                            decoded, block,
+                            "NBPP {nbpp}, IMODE {imode:?}, block ({br}, {bc})"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]

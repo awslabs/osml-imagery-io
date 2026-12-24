@@ -243,6 +243,30 @@ impl UncompressedBlockDecoder {
         output
     }
 
+    /// Unpacks one band of a bit-packed block and appends its top-left
+    /// `actual_rows × actual_cols` pixels to `output`.
+    ///
+    /// A stored block is always NPPBH × NPPBV pixels: an image whose width or
+    /// height is not a multiple of the block size is filled on the right and at
+    /// the bottom (JBP-2021.2-063, JBP-2021.2-064). So every row of the bitstream
+    /// is NPPBH pixels long, and an edge block is cropped with that row stride.
+    fn unpack_band_into(
+        &self,
+        packed: &[u8],
+        actual_rows: u32,
+        actual_cols: u32,
+        output: &mut Vec<u8>,
+    ) {
+        let nominal_pixels = (self.nppbh as usize) * (self.nppbv as usize);
+        let unpacked = self.unpack_bitstream(packed, nominal_pixels);
+        let bpp = self.bytes_per_pixel();
+        let stride = (self.nppbh as usize) * bpp;
+        let row_bytes = (actual_cols as usize) * bpp;
+        for row in unpacked.chunks_exact(stride).take(actual_rows as usize) {
+            output.extend_from_slice(&row[..row_bytes]);
+        }
+    }
+
     /// The `PixelType` decoded blocks carry, as `JBPImageAssetProvider` reports it.
     fn pixel_type(&self) -> PixelType {
         self.pvtype.to_pixel_type(self.nbpp)
@@ -428,8 +452,7 @@ impl UncompressedBlockDecoder {
                 }
 
                 let packed = self.image_data.try_slice(block_offset..end)?;
-                let unpacked = self.unpack_bitstream(packed.as_bytes(), num_pixels);
-                output.extend_from_slice(&unpacked);
+                self.unpack_band_into(packed.as_bytes(), actual_rows, actual_cols, &mut output);
             }
 
             Ok(output)
@@ -499,8 +522,7 @@ impl UncompressedBlockDecoder {
                 let band_start = offset + band * packed_band_size;
                 let band_end = band_start + packed_band_size;
                 let packed = self.image_data.try_slice(band_start..band_end)?;
-                let unpacked = self.unpack_bitstream(packed.as_bytes(), num_pixels);
-                output.extend_from_slice(&unpacked);
+                self.unpack_band_into(packed.as_bytes(), actual_rows, actual_cols, &mut output);
             }
 
             return Ok(BlockBytes::Owned(output));
@@ -1384,6 +1406,131 @@ mod tests {
                 create_test_decoder(4, 4, 1, 1, 4, 4, 3, 12, InterleaveMode::B, vec![0u8; 72]);
             assert_eq!(decoder.packed_band_size_bytes(), 24);
             assert_eq!(decoder.block_size_bytes(), 72);
+        }
+    }
+
+    /// Right-edge blocks of bit-packed images: every stored row is NPPBH pixels
+    /// long (JBP-2021.2-063, JBP-2021.2-064), so the decoder must skip each row's
+    /// fill pixels.
+    mod bit_packed_edge_block_tests {
+        use super::*;
+
+        /// Packs `values` MSB-first at `nbpp` bits each, zero-padded to a byte.
+        fn pack(values: &[u32], nbpp: u8) -> Vec<u8> {
+            let nbpp = nbpp as usize;
+            let mut out = vec![0u8; (values.len() * nbpp).div_ceil(8)];
+            for (i, &v) in values.iter().enumerate() {
+                for b in 0..nbpp {
+                    if (v >> (nbpp - 1 - b)) & 1 == 1 {
+                        let bit = i * nbpp + b;
+                        out[bit / 8] |= 0x80 >> (bit % 8);
+                    }
+                }
+            }
+            out
+        }
+
+        fn decoded_values(data: &[u8], nbpp: u8) -> Vec<u32> {
+            if nbpp <= 8 {
+                data.iter().map(|&v| v as u32).collect()
+            } else {
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_ne_bytes(c) as u32)
+                    .collect()
+            }
+        }
+
+        /// The reproduction from the bug report: a 3 × 2 image in one 4 × 2
+        /// block, rows `[1,0,1,fill]` and `[0,1,1,fill]` packed to `0b1010_0110`.
+        #[test]
+        fn one_bit_three_columns_in_four_wide_block() {
+            for imode in [InterleaveMode::B, InterleaveMode::S] {
+                let decoder = create_test_decoder(2, 3, 1, 1, 4, 2, 1, 1, imode, vec![0b1010_0110]);
+                let (data, shape) = decoder
+                    .decode_block(0, 0, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                assert_eq!(shape, [1, 2, 3], "IMODE {imode:?}");
+                assert_eq!(data, vec![1, 0, 1, 0, 1, 1], "IMODE {imode:?}");
+            }
+        }
+
+        /// A 7 × 3 two-band image in 4 × 2 blocks: the right column of blocks is
+        /// 3 pixels wide and the bottom row 1 pixel tall. Fill pixels hold the
+        /// maximum value so reading one shows up as a wrong pixel.
+        #[test]
+        fn edge_blocks_skip_fill_pixels() {
+            let (nrows, ncols, nppbh, nppbv, nbands) = (3u32, 7u32, 4u32, 2u32, 2u32);
+            let (nbpr, nbpc) = (ncols.div_ceil(nppbh), nrows.div_ceil(nppbv));
+            for nbpp in [1u8, 2, 4, 12] {
+                let max = (1u32 << nbpp) - 1;
+                let value = |band: u32, row: u32, col: u32| -> u32 {
+                    if row >= nrows || col >= ncols {
+                        max
+                    } else {
+                        (band * 5 + row * 3 + col) % max
+                    }
+                };
+                // One band of one stored block: NPPBH × NPPBV pixels, filled.
+                let band_block = |band: u32, br: u32, bc: u32| -> Vec<u8> {
+                    let mut values = Vec::new();
+                    for r in 0..nppbv {
+                        for c in 0..nppbh {
+                            values.push(value(band, br * nppbv + r, bc * nppbh + c));
+                        }
+                    }
+                    pack(&values, nbpp)
+                };
+                for imode in [InterleaveMode::B, InterleaveMode::S] {
+                    let mut data = Vec::new();
+                    if imode == InterleaveMode::S {
+                        for band in 0..nbands {
+                            for br in 0..nbpc {
+                                for bc in 0..nbpr {
+                                    data.extend(band_block(band, br, bc));
+                                }
+                            }
+                        }
+                    } else {
+                        for br in 0..nbpc {
+                            for bc in 0..nbpr {
+                                for band in 0..nbands {
+                                    data.extend(band_block(band, br, bc));
+                                }
+                            }
+                        }
+                    }
+                    let decoder = create_test_decoder(
+                        nrows, ncols, nbpr, nbpc, nppbh, nppbv, nbands, nbpp, imode, data,
+                    );
+                    for br in 0..nbpc {
+                        for bc in 0..nbpr {
+                            let rows = nppbv.min(nrows - br * nppbv);
+                            let cols = nppbh.min(ncols - bc * nppbh);
+                            let mut expected = Vec::new();
+                            for band in 0..nbands {
+                                for r in 0..rows {
+                                    for c in 0..cols {
+                                        expected.push(value(band, br * nppbv + r, bc * nppbh + c));
+                                    }
+                                }
+                            }
+                            let (data, shape) = decoder
+                                .decode_block(br, bc, 0, None)
+                                .unwrap()
+                                .into_test_parts();
+                            assert_eq!(shape, [nbands, rows, cols]);
+                            assert_eq!(
+                                decoded_values(&data, nbpp),
+                                expected,
+                                "NBPP {nbpp}, IMODE {imode:?}, block ({br}, {bc})"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
