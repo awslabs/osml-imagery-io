@@ -12,7 +12,7 @@ use std::ptr;
 use crate::error::CodecError;
 
 use osml_libjpeg_turbo_sys::{
-    self as sys, tjhandle, TJPF_GRAY, TJPF_RGB, TJSAMP_420, TJSAMP_444, TJSAMP_GRAY,
+    self as sys, tjhandle, TJERR_WARNING, TJPF_GRAY, TJPF_RGB, TJSAMP_420, TJSAMP_444, TJSAMP_GRAY,
 };
 
 // =============================================================================
@@ -32,6 +32,43 @@ fn get_tj_error(handle: tjhandle) -> String {
                 .to_string()
         }
     }
+}
+
+/// Opening text of every warning (`JWRN_*`) libjpeg-turbo 3.1's decoder can
+/// raise, from its `jerror.h`. Every other message is fatal.
+const LIBJPEG_WARNING_PREFIXES: &[&str] = &[
+    // Bad arithmetic or Huffman code, extraneous bytes before a marker, premature
+    // end of data segment, marker found instead of RSTn, bad ICC marker.
+    "Corrupt JPEG data:",
+    "Premature end of JPEG file",
+    "Unknown Adobe color transform code",
+    "Inconsistent progression sequence",
+    "Warning: unknown JFIF revision number",
+    "Invalid SOS parameters for sequential JPEG",
+    "Application transferred too many scanlines",
+];
+
+/// Whether the last failed TurboJPEG call on `handle`, which reported
+/// `message`, hit only a warning rather than a fatal error.
+///
+/// libjpeg treats some stream defects as warnings: the decoder recovers and
+/// produces a complete image (for example "Corrupt JPEG data: premature end of
+/// data segment" when an entropy-coded segment ends early, which libjpeg fills
+/// in). TurboJPEG still returns -1 for these unless `TJFLAG_STOPONWARNING` is
+/// set, so the caller has to ask which kind it was.
+///
+/// `tjGetErrorCode` alone cannot answer that: its warning flag is sticky within
+/// a call, so a fatal error raised after a warning still reports
+/// `TJERR_WARNING`. The message tells them apart. libjpeg formats only the
+/// first warning of a handle into the error string, but a fatal error always
+/// overwrites it, so a call that failed fatally never leaves a warning's text
+/// behind.
+fn is_warning_only(handle: tjhandle, message: &str) -> bool {
+    let code = unsafe { sys::tjGetErrorCode(handle) };
+    code == TJERR_WARNING as std::os::raw::c_int
+        && LIBJPEG_WARNING_PREFIXES
+            .iter()
+            .any(|prefix| message.starts_with(prefix))
 }
 
 // =============================================================================
@@ -185,6 +222,17 @@ fn skip_to_soi(data: &[u8]) -> Result<&[u8], CodecError> {
     )))
 }
 
+/// The output of a successful JPEG decode.
+#[derive(Debug)]
+pub struct Decompressed {
+    /// Decoded pixels, pixel-interleaved.
+    pub pixels: Vec<u8>,
+    /// The libjpeg warning raised while decoding, if any (e.g. "Corrupt JPEG
+    /// data: premature end of data segment"). The pixels are complete, but the
+    /// region the warning covers may hold filler rather than image data.
+    pub warning: Option<String>,
+}
+
 /// Safe wrapper for TurboJPEG decompressor handle.
 pub struct TjDecompressor {
     handle: tjhandle,
@@ -227,12 +275,18 @@ impl TjDecompressor {
             )
         };
 
+        // After a warning alone the header fields are filled in; decompress()
+        // reports any warning that matters to the caller. The field check is a
+        // second guard: a failed read leaves them at -1.
         if result != 0 {
             let err = get_tj_error(self.handle);
-            return Err(CodecError::Decode(format!(
-                "Failed to read JPEG header: {}",
-                err
-            )));
+            let fields_valid = width > 0 && height > 0 && subsamp >= 0 && colorspace >= 0;
+            if !(fields_valid && is_warning_only(self.handle, &err)) {
+                return Err(CodecError::Decode(format!(
+                    "Failed to read JPEG header: {}",
+                    err
+                )));
+            }
         }
 
         Ok((width as usize, height as usize, subsamp, colorspace))
@@ -245,8 +299,13 @@ impl TjDecompressor {
     /// * `num_bands` - Expected number of output bands (1 for grayscale, 3 for RGB)
     ///
     /// # Returns
-    /// The decompressed pixel data.
-    pub fn decompress(&self, jpeg_data: &[u8], num_bands: usize) -> Result<Vec<u8>, CodecError> {
+    /// The decompressed pixel data, plus the warning libjpeg raised if it had to
+    /// recover from a defect in the stream. A fatal error is returned as `Err`.
+    pub fn decompress(
+        &self,
+        jpeg_data: &[u8],
+        num_bands: usize,
+    ) -> Result<Decompressed, CodecError> {
         // Get image dimensions
         let (width, height, subsamp, _colorspace) = self.get_header(jpeg_data)?;
 
@@ -292,26 +351,35 @@ impl TjDecompressor {
             )
         };
 
-        if result != 0 {
+        // A warning means libjpeg recovered and wrote every row, as `djpeg` and
+        // GDAL do; keep the pixels and hand the message to the caller.
+        let warning = if result != 0 {
             let err = get_tj_error(self.handle);
-            return Err(CodecError::Decode(format!(
-                "JPEG decompression failed: {}",
-                err
-            )));
-        }
+            if !is_warning_only(self.handle, &err) {
+                return Err(CodecError::Decode(format!(
+                    "JPEG decompression failed: {}",
+                    err
+                )));
+            }
+            Some(err)
+        } else {
+            None
+        };
 
         // If we decompressed grayscale but RGB was requested, expand to RGB
-        if actual_bands == 1 && num_bands == 3 {
+        let pixels = if actual_bands == 1 && num_bands == 3 {
             let mut rgb_output = Vec::with_capacity(width * height * 3);
             for &gray in &output {
                 rgb_output.push(gray);
                 rgb_output.push(gray);
                 rgb_output.push(gray);
             }
-            return Ok(rgb_output);
-        }
+            rgb_output
+        } else {
+            output
+        };
 
-        Ok(output)
+        Ok(Decompressed { pixels, warning })
     }
 }
 
@@ -363,9 +431,10 @@ pub fn compress_8bit(
 /// * `num_bands` - Expected number of output bands
 ///
 /// # Returns
-/// The decompressed pixel data at `expected_width × expected_height` dimensions.
-/// If the JPEG stream is smaller than expected (partial edge block), the output
-/// is zero-padded to the expected dimensions.
+/// The decompressed pixel data at `expected_width × expected_height` dimensions,
+/// with any libjpeg warning (see [`Decompressed`]). If the JPEG stream is smaller
+/// than expected (partial edge block), the output is zero-padded to the expected
+/// dimensions.
 ///
 /// # Edge block handling
 ///
@@ -392,7 +461,7 @@ pub fn decompress_8bit(
     expected_width: usize,
     expected_height: usize,
     num_bands: usize,
-) -> Result<Vec<u8>, CodecError> {
+) -> Result<Decompressed, CodecError> {
     // Skip leading 0xFF fill bytes to find the SOI marker (FF D8).
     // NITF files may pad JPEG streams with FF bytes for alignment.
     let jpeg_data = skip_to_soi(jpeg_data)?;
@@ -410,11 +479,17 @@ pub fn decompress_8bit(
         )));
     }
 
-    let decoded = decompressor.decompress(jpeg_data, num_bands)?;
+    let Decompressed {
+        pixels: decoded,
+        warning,
+    } = decompressor.decompress(jpeg_data, num_bands)?;
 
     // Conformant case: JPEG dimensions match the block size exactly.
     if width == expected_width && height == expected_height {
-        return Ok(decoded);
+        return Ok(Decompressed {
+            pixels: decoded,
+            warning,
+        });
     }
 
     // Non-conformant edge block: JPEG stream is smaller than the declared block
@@ -435,7 +510,10 @@ pub fn decompress_8bit(
         }
     }
 
-    Ok(padded)
+    Ok(Decompressed {
+        pixels: padded,
+        warning,
+    })
 }
 
 /// Compress 12-bit image data to JPEG format.
@@ -536,7 +614,9 @@ mod tests {
         assert!(!jpeg_data.is_empty());
 
         // Decompress
-        let decoded = decompress_8bit(&jpeg_data, width, height, 1).unwrap();
+        let decoded = decompress_8bit(&jpeg_data, width, height, 1)
+            .unwrap()
+            .pixels;
         assert_eq!(decoded.len(), src.len());
 
         // JPEG is lossy, so we can't expect exact match, but values should be close
@@ -567,7 +647,9 @@ mod tests {
         assert!(!jpeg_data.is_empty());
 
         // Decompress
-        let decoded = decompress_8bit(&jpeg_data, width, height, 3).unwrap();
+        let decoded = decompress_8bit(&jpeg_data, width, height, 3)
+            .unwrap()
+            .pixels;
         assert_eq!(decoded.len(), src.len());
     }
 
@@ -626,7 +708,9 @@ mod tests {
         let jpeg_data = compress_8bit(&src, jpeg_w, jpeg_h, 1, 95).unwrap();
 
         // Decompress expecting the larger block dimensions — this used to fail
-        let decoded = decompress_8bit(&jpeg_data, block_w, block_h, 1).unwrap();
+        let decoded = decompress_8bit(&jpeg_data, block_w, block_h, 1)
+            .unwrap()
+            .pixels;
         assert_eq!(decoded.len(), block_w * block_h);
 
         // The top-left jpeg_w×jpeg_h region should contain the image data
@@ -675,7 +759,9 @@ mod tests {
         }
 
         let jpeg_data = compress_8bit(&src, jpeg_w, jpeg_h, num_bands, 95).unwrap();
-        let decoded = decompress_8bit(&jpeg_data, block_w, block_h, num_bands).unwrap();
+        let decoded = decompress_8bit(&jpeg_data, block_w, block_h, num_bands)
+            .unwrap()
+            .pixels;
         assert_eq!(decoded.len(), block_w * block_h * num_bands);
     }
 
@@ -732,7 +818,135 @@ mod tests {
         let mut padded = vec![0xFF; 6];
         padded.extend_from_slice(&jpeg_data);
 
-        let decoded = decompress_8bit(&padded, width, height, 1).unwrap();
+        let decoded = decompress_8bit(&padded, width, height, 1).unwrap().pixels;
         assert_eq!(decoded.len(), width * height);
+    }
+    /// Encode a 32x32 grayscale gradient. TurboJPEG writes no restart markers,
+    /// so the scan is a single entropy-coded segment (which is also the last).
+    fn gradient_jpeg() -> Vec<u8> {
+        let (width, height) = (32, 32);
+        let src: Vec<u8> = (0..width * height).map(|i| (i % 251) as u8).collect();
+        let jpeg = compress_8bit(&src, width, height, 1, 90).unwrap();
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+        jpeg
+    }
+
+    /// Start of the entropy-coded data: the byte after the SOS segment.
+    fn entropy_start(jpeg: &[u8]) -> usize {
+        let sos = jpeg
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("SOS marker");
+        let len = u16::from_be_bytes([jpeg[sos + 2], jpeg[sos + 3]]) as usize;
+        sos + 2 + len
+    }
+
+    #[test]
+    fn test_clean_decode_has_no_warning() {
+        let jpeg = gradient_jpeg();
+        let decoded = decompress_8bit(&jpeg, 32, 32, 1).unwrap();
+        assert_eq!(decoded.pixels.len(), 32 * 32);
+        assert_eq!(decoded.warning, None);
+    }
+
+    /// An entropy-coded segment that ends early is a libjpeg *warning*: the
+    /// decoder fills in the missing data and returns the whole image, as
+    /// `djpeg` and GDAL do. It must not fail the decode.
+    #[test]
+    fn test_truncated_entropy_segment_decodes_with_warning() {
+        let jpeg = gradient_jpeg();
+        let start = entropy_start(&jpeg);
+        let eoi = jpeg.len() - 2;
+        assert!(eoi - start > 16, "entropy segment too short to truncate");
+
+        // Keep the first quarter of the last entropy-coded segment, then EOI.
+        let mut truncated = jpeg[..start + (eoi - start) / 4].to_vec();
+        truncated.extend_from_slice(&[0xFF, 0xD9]);
+
+        let decoded = decompress_8bit(&truncated, 32, 32, 1).unwrap();
+        assert_eq!(decoded.pixels.len(), 32 * 32);
+        let warning = decoded.warning.expect("truncation should raise a warning");
+        assert!(
+            warning.contains("premature end of data segment"),
+            "unexpected warning: {warning}"
+        );
+
+        // The first block, decoded before the cut, is image data, not filler.
+        let clean = decompress_8bit(&jpeg, 32, 32, 1).unwrap().pixels;
+        assert_eq!(&decoded.pixels[..8], &clean[..8]);
+    }
+
+    /// The truncated stream from the test above, with `tail` inserted before EOI.
+    fn truncated_then(tail: &[u8]) -> Vec<u8> {
+        let jpeg = gradient_jpeg();
+        let start = entropy_start(&jpeg);
+        let eoi = jpeg.len() - 2;
+        let mut stream = jpeg[..start + (eoi - start) / 4].to_vec();
+        stream.extend_from_slice(tail);
+        stream.extend_from_slice(&[0xFF, 0xD9]);
+        stream
+    }
+
+    /// A fatal error after a warning in the same call still fails: TurboJPEG's
+    /// warning flag stays set, so the error code alone would call it a warning.
+    #[test]
+    fn test_fatal_error_after_warning_still_fails() {
+        // A DHT marker with a length too short to hold its own length field.
+        let bad_length = truncated_then(&[0xFF, 0xC4, 0x00, 0x01]);
+        let result = decompress_8bit(&bad_length, 32, 32, 1);
+        assert!(
+            matches!(&result, Err(CodecError::Decode(msg)) if msg.contains("Bogus marker length")),
+            "expected a fatal decode error, got {result:?}"
+        );
+
+        // A second SOF inside the image.
+        let jpeg = gradient_jpeg();
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        let sof_len = u16::from_be_bytes([jpeg[sof + 2], jpeg[sof + 3]]) as usize;
+        let second_sof = truncated_then(&jpeg[sof..sof + 2 + sof_len]);
+        let result = decompress_8bit(&second_sof, 32, 32, 1);
+        assert!(
+            matches!(result, Err(CodecError::Decode(_))),
+            "expected a fatal decode error, got {result:?}"
+        );
+    }
+
+    /// A header read that warns and then fails fatally is an error, not a
+    /// header of -1 fields.
+    #[test]
+    fn test_header_fatal_error_after_warning_still_fails() {
+        let jpeg = gradient_jpeg();
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        // Junk bytes before SOF (a warning), then SOF with height 0 (fatal).
+        let mut stream = jpeg[..sof].to_vec();
+        stream.extend_from_slice(&[0x00, 0x11, 0x22]);
+        let mut sof_segment = jpeg[sof..].to_vec();
+        sof_segment[5] = 0;
+        sof_segment[6] = 0;
+        stream.extend_from_slice(&sof_segment);
+
+        let decompressor = TjDecompressor::new().unwrap();
+        let result = decompressor.get_header(&stream);
+        assert!(
+            matches!(result, Err(CodecError::Decode(_))),
+            "expected a header error, got {result:?}"
+        );
+        assert!(decompress_8bit(&stream, 32, 32, 1).is_err());
+    }
+
+    /// A fatal libjpeg error still fails the decode.
+    #[test]
+    fn test_fatal_decode_error_still_fails() {
+        let jpeg = gradient_jpeg();
+        // Drop everything after the header: no SOS, so no scan to decode.
+        let sos = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let mut no_scan = jpeg[..sos].to_vec();
+        no_scan.extend_from_slice(&[0xFF, 0xD9]);
+
+        let result = decompress_8bit(&no_scan, 32, 32, 1);
+        assert!(
+            matches!(result, Err(CodecError::Decode(_))),
+            "expected a decode error, got {result:?}"
+        );
     }
 }

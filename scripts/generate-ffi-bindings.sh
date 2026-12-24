@@ -184,7 +184,7 @@ gen_turbojpeg() {
     local functions=(
         tjInitCompress tjInitDecompress tjDestroy
         tjCompress2 tjDecompressHeader3 tjDecompress2
-        tjFree tjGetErrorStr2
+        tjFree tjGetErrorStr2 tjGetErrorCode
         jpeg_std_error
         jpeg_CreateCompress jpeg_destroy_compress
         jpeg_set_defaults jpeg_set_quality jpeg_set_colorspace
@@ -202,7 +202,7 @@ gen_turbojpeg() {
     # The TurboJPEG functions take these enums as plain `int`, so bindgen would
     # not reach them through the functions; name them. (J_COLOR_SPACE and
     # J_DCT_METHOD come in through the libjpeg structs.)
-    local types=(TJPF TJSAMP TJCS)
+    local types=(TJPF TJSAMP TJCS TJERR)
 
     local args=()
     local f v t

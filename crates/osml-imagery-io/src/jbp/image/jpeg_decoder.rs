@@ -201,8 +201,11 @@ impl JpegBlockDecoder {
 
             // Decompress using turbojpeg
             // Note: turbojpeg automatically handles YCbCr to RGB conversion
+            // A libjpeg warning (a recoverable stream defect) still yields the
+            // whole block; the block decoder has no channel to report it on.
             let decoded =
-                ffi::decompress_8bit(jpeg_data, self.block_width, self.block_height, output_bands)?;
+                ffi::decompress_8bit(jpeg_data, self.block_width, self.block_height, output_bands)?
+                    .pixels;
 
             // For RGB/YCbCr, the data comes out as pixel-interleaved (RGBRGBRGB...)
             // We need to convert to band-sequential format (RRR...GGG...BBB...)
@@ -297,7 +300,7 @@ impl JpegBlockDecoder {
 
             // Decode this band's JPEG stream
             let band_data = if self.bits_per_pixel == 8 {
-                ffi::decompress_8bit(band_jpeg, self.block_width, self.block_height, 1)?
+                ffi::decompress_8bit(band_jpeg, self.block_width, self.block_height, 1)?.pixels
             } else {
                 ffi::decompress_12bit(band_jpeg, self.block_width, self.block_height)?
             };
