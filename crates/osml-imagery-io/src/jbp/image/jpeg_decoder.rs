@@ -586,8 +586,8 @@ impl JpegNitfBlockDecoder {
     }
 
     /// Builds the block tensor from a decoded full-size block (`nbands × nppbv ×
-    /// nppbh`, BSQ): edge blocks were encoded at full block dimensions (zero-padded per
-    /// JBP-2021.2-063/064), so this crops back to `actual_rows × actual_cols` and
+    /// nppbh`, BSQ): edge blocks are encoded at full block dimensions, filled per
+    /// JBP-2021.2-063/064, so this crops back to `actual_rows × actual_cols` and
     /// selects `bands` (`None` or empty: all), writing straight into the tensor.
     fn crop_and_select(
         &self,

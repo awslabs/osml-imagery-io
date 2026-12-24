@@ -578,35 +578,17 @@ impl BlockEncoder for JpegNitfBlockEncoder {
             )));
         }
 
-        // For edge blocks that are smaller than the full block size, zero-pad
-        // to full block dimensions. JPEG requires fixed-size input matching the
-        // encoder's configured block dimensions (JBP-2021.2-063, JBP-2021.2-064).
+        // Every block is encoded at full NPPBV x NPPBH (JBP-2021.2-063/064);
+        // edge blocks are filled by replication first.
         let padded_buf;
         let data_to_encode = if actual_rows < self.nppbv || actual_cols < self.nppbh {
-            let full_h = self.nppbv as usize;
-            let full_w = self.nppbh as usize;
-            let act_h = actual_rows as usize;
-            let act_w = actual_cols as usize;
-            let nbands = self.nbands as usize;
-            let bpp = self.bytes_per_pixel;
-
-            let full_band_size = full_h * full_w * bpp;
-            let act_band_size = act_h * act_w * bpp;
-            // Zero-initialized: extra rows/cols are already zero-filled
-            padded_buf = {
-                let mut buf = vec![0u8; nbands * full_band_size];
-                for band in 0..nbands {
-                    let src_offset = band * act_band_size;
-                    let dst_offset = band * full_band_size;
-                    for row in 0..act_h {
-                        let src_start = src_offset + row * act_w * bpp;
-                        let dst_start = dst_offset + row * full_w * bpp;
-                        buf[dst_start..dst_start + act_w * bpp]
-                            .copy_from_slice(&data[src_start..src_start + act_w * bpp]);
-                    }
-                }
-                buf
-            };
+            padded_buf = fill_edge_block(
+                data,
+                self.nbands as usize,
+                [actual_rows as usize, actual_cols as usize],
+                [self.nppbv as usize, self.nppbh as usize],
+                self.bytes_per_pixel,
+            );
             &padded_buf
         } else {
             data
@@ -654,6 +636,57 @@ impl BlockEncoder for JpegNitfBlockEncoder {
     fn block_dimensions(&self) -> (u32, u32) {
         (self.nppbv, self.nppbh)
     }
+}
+
+/// Fills a clipped band-sequential edge block out to the full block size.
+///
+/// JBP-2021.2-063/064 require every block to be NPPBV x NPPBH, with fill rows
+/// at the bottom and fill columns on the right, but leave the fill value open.
+/// Each row is extended by repeating its last sample, then the last row is
+/// repeated downward: the same sample replication MIL-STD-188-198A §5.1.1.1
+/// mandates for partial 8x8 DCT blocks. A flat continuation keeps the boundary
+/// DCT blocks free of the hard edge a constant fill would add, which would ring
+/// into the valid pixels and cost bits. Readers crop the fill away.
+///
+/// `data` holds `nbands` planes of `actual[0] x actual[1]` samples of `bpp`
+/// bytes; the result holds `nbands` planes of `full[0] x full[1]`.
+#[cfg(any(test, feature = "jpeg"))]
+pub(crate) fn fill_edge_block(
+    data: &[u8],
+    nbands: usize,
+    actual: [usize; 2],
+    full: [usize; 2],
+    bpp: usize,
+) -> Vec<u8> {
+    let [act_h, act_w] = actual;
+    let [full_h, full_w] = full;
+    let act_row = act_w * bpp;
+    let full_row = full_w * bpp;
+    let mut buf = vec![0u8; nbands * full_h * full_row];
+    if act_h == 0 || act_w == 0 {
+        return buf;
+    }
+    for (src, dst) in data
+        .chunks_exact(act_h * act_row)
+        .zip(buf.chunks_exact_mut(full_h * full_row))
+    {
+        for (src_row, dst_row) in src
+            .chunks_exact(act_row)
+            .zip(dst.chunks_exact_mut(full_row))
+        {
+            dst_row[..act_row].copy_from_slice(src_row);
+            let last = &src_row[act_row - bpp..];
+            for fill in dst_row[act_row..].chunks_exact_mut(bpp) {
+                fill.copy_from_slice(last);
+            }
+        }
+        let (valid, fill_rows) = dst.split_at_mut(act_h * full_row);
+        let last_row = &valid[(act_h - 1) * full_row..];
+        for fill in fill_rows.chunks_exact_mut(full_row) {
+            fill.copy_from_slice(last_row);
+        }
+    }
+    buf
 }
 
 // Safety: JpegNitfBlockEncoder is thread-safe
@@ -873,6 +906,24 @@ mod tests {
         ];
 
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn fill_edge_block_replicates_last_column_and_row() {
+        // Two bands of 2x2 filled to 3x4: columns repeat the row's last sample,
+        // then the last row repeats downward.
+        let data = [1, 2, 3, 4, 10, 20, 30, 40];
+        let out = fill_edge_block(&data, 2, [2, 2], [3, 4], 1);
+        #[rustfmt::skip]
+        let expected = [
+            1, 2, 2, 2,  3, 4, 4, 4,  3, 4, 4, 4,
+            10, 20, 20, 20,  30, 40, 40, 40,  30, 40, 40, 40,
+        ];
+        assert_eq!(out, expected);
+
+        // Multi-byte samples replicate whole.
+        let out = fill_edge_block(&[0x12, 0x34], 1, [1, 1], [2, 2], 2);
+        assert_eq!(out, [0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34]);
     }
 
     // =========================================================================
