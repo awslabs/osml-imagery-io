@@ -170,6 +170,68 @@ def _cmetaa(map_type: str) -> tuple:
     return _fill(widths, {"CG_MAP_TYPE": map_type, "CG_MODEL": "ECEF "})
 
 
+# ---------------------------------------------------------------------------
+# FACCBB: NUM_ATT attributes, each with NUM_VAL length-prefixed values
+# ---------------------------------------------------------------------------
+
+
+def _faccbb() -> dict:
+    """Two attributes holding one and two values (Table P-15).
+
+    2 + (3+80+4+4+3 + (3+8+80)) + (3+80+4+4+3 + 2*(3+4+80)) = 455.
+    """
+    desc = "Description of the Value or Nominal Code".ljust(80)
+    attributes = [
+        ("AHA", "Absolute Horizontal Accuracy", ["00000000"]),
+        ("AVA", "Absolute Vertical Accuracy", ["0000", "0000"]),
+    ]
+    raw = "02"
+    decoded = []
+    for code, name, values in attributes:
+        entry = {
+            "CODE": code, "NAME": name.ljust(80), "STATUS": "FACC", "UNITS": "UM  ",
+            "NUM_VAL": f"{len(values):03d}", "VALUES": [],
+        }
+        raw += code + entry["NAME"] + "FACC" + "UM  " + entry["NUM_VAL"]
+        for value in values:
+            raw += f"{len(value):03d}" + value + desc
+            entry["VALUES"].append({"LEN": f"{len(value):03d}", "VAL": value, "DESC": desc})
+        decoded.append(entry)
+    return {
+        "cedata": raw.encode("ascii"),
+        "decoded": {"NUM_ATT": "02", "ATTRIBUTES": decoded},
+    }
+
+
+# ---------------------------------------------------------------------------
+# MENSRA (155-byte form), MPDSRA and OFFSET
+# ---------------------------------------------------------------------------
+
+_UNIT = "+0.0000"
+MENSRA = (
+    ("CCRP_LOC", "312930.00N1101430.00W"), ("CCRP_ALT", "+04000"),
+    ("OF_PC_R", "+0000.0"), ("OF_PC_A", "+0000.0"), ("COSGRZ", "0.00000"),
+    ("RGCCRP", "0000000"), ("RLMAP", "L"), ("CCRP_ROW", "00512"),
+    ("CCRP_COL", "00512"), ("ACFT_LOC", "312930.00N1101500.00W"),
+    ("ACFT_ALT", "10000"),
+    *[(f"C_{axis}_{comp}C", _UNIT) for axis in ("R", "AZ", "AL") for comp in "NED"],
+)
+
+MPDSRA = (
+    ("BLK_NUM", "01"), ("IPR", "01"), ("NBLKS_IN_WDG", "01"), ("ROWS_IN_BLK", "01024"),
+    ("COLS_IN_BLK", "01024"), ("ORP_X", "+00000000"), ("ORP_Y", "+00000000"),
+    ("ORP_Z", "+00000000"), ("ORP_ROW", "00512"), ("ORP_COLUMN", "00512"),
+    ("FOC_X", "+0.0000"), ("FOC_Y", "+0.0000"), ("FOC_Z", "+0.0000"),
+    ("ARP_TIME", "32400.000"), ("RESERVED_001", " " * 14),
+    ("ARP_POS_N", "+00000000"), ("ARP_POS_E", "+00000000"), ("ARP_POS_D", "+00000000"),
+    ("ARP_VEL_N", "+00000.00"), ("ARP_VEL_E", "+00000.00"), ("ARP_VEL_D", "+00000.00"),
+    ("ARP_ACC_N", "+000.000"), ("ARP_ACC_E", "+000.000"), ("ARP_ACC_D", "+000.000"),
+    ("RESERVED_002", "000.0000001.0"),
+)
+
+OFFSET = (("LINE", "12345671"), ("SAMPLE", "12345672"))
+
+
 _CMETAA_SOURCE = "STDI-0002 v2.1, Section 17.7"
 
 RECORDS = [
@@ -204,6 +266,34 @@ RECORDS = [
         )
         for map_type in _CMETAA_MAP_GROUPS
     ],
+    Record(
+        id="faccbb",
+        tre="tre_faccbb",
+        source="STDI-0002 Vol 1, App P, Table P-15",
+        **_faccbb(),
+        total_bytes=455,
+    ),
+    Record(
+        id="mensra",
+        tre="tre_mensra",
+        source="STDI-0002 v2.1, Table 8-13",
+        **_flat(MENSRA),
+        total_bytes=155,
+    ),
+    Record(
+        id="mpdsra",
+        tre="tre_mpdsra",
+        source="STDI-0002 v2.1, Table 8-15",
+        **_flat(MPDSRA),
+        total_bytes=188,
+    ),
+    Record(
+        id="offset",
+        tre="tre_offset",
+        source="MIL-STD-2500A, App B, Table B-2",
+        **_flat(OFFSET),
+        total_bytes=16,
+    ),
 ]
 
 
