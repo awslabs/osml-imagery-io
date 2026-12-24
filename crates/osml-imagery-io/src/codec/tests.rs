@@ -120,6 +120,17 @@ fn write_nitf(
         .with_bands(bands)
         .with_block_size(block, block)
         .with_pixel_type(ty);
+    write_nitf_config(config, imode, seed)
+}
+
+/// Writes a synthetic NITF (IC=NC) from `config` and returns its bytes.
+fn write_nitf_config(config: MemoryImageConfig, imode: char, seed: u8) -> Vec<u8> {
+    let (bands, rows, cols, ty) = (
+        config.num_bands,
+        config.num_rows,
+        config.num_columns,
+        config.pixel_type,
+    );
     let meta = BufferedMetadataProvider::new();
     meta.set("IC", serde_json::json!("NC"));
     meta.set("IMODE", serde_json::json!(imode.to_string()));
@@ -437,6 +448,31 @@ fn nitf_nc_every_imode_and_type() {
                     "2x2 blocks per band"
                 );
             }
+        }
+    }
+}
+
+/// Bit-packed NBPP: `decode_tile` decodes the whole stored block, so a right-edge
+/// block whose rows are not NPPBH pixels apart on disk does not match `get_block`.
+#[test]
+fn nitf_nc_sub_byte_edge_blocks() {
+    for (ty, nbpp) in [
+        (PixelType::UInt8, 1),
+        (PixelType::UInt8, 2),
+        (PixelType::UInt8, 4),
+        (PixelType::UInt16, 12),
+    ] {
+        for imode in ['B', 'S'] {
+            let config = MemoryImageConfig::new(11, 13)
+                .with_bands(2)
+                .with_block_size(8, 8)
+                .with_pixel_type(ty)
+                .with_bits_per_pixel(nbpp)
+                .with_actual_bits_per_pixel(nbpp);
+            let file = write_nitf_config(config, imode, 3);
+            let image = nitf_image(&file);
+            assert_eq!(image.num_bits_per_pixel(), nbpp, "IMODE {imode}");
+            assert_chunks_decode_like_get_block(image.as_ref(), &file);
         }
     }
 }
