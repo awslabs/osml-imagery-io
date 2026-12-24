@@ -120,6 +120,9 @@ impl UncompressedBlockEncoder {
     /// Input is `bpp` bytes per pixel (big-endian) as produced by the native-to-BE
     /// swap. For NBPP <= 8: 1 byte per pixel. For NBPP 9-16: 2 bytes per pixel
     /// (big-endian u16). Only the lowest `nbpp` bits of each pixel value are packed.
+    ///
+    /// Values are packed right-justified: the NITF writer always sets PJUST=R, so
+    /// no left-justification shift (JBP §5.13.2.15) applies here.
     fn pack_bitstream(&self, pixels: &[u8]) -> Vec<u8> {
         let nbpp = self.nbpp as usize;
         let bpp = self.bytes_per_pixel();

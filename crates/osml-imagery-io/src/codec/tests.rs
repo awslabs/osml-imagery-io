@@ -500,6 +500,27 @@ fn nitf_nc_whole_block_imode_s() {
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
+/// A bit-packed PJUST=L chunk (NBPP 12, ABPP 11) decodes right-justified: the
+/// stored fields `0xFFE` and `0x002` are the values 2047 and 1.
+#[test]
+fn nitf_nc_bit_packed_left_justified() {
+    let p = JbpRawParams {
+        nbpp: 12,
+        abpp: 11,
+        pvtype: PixelValueType::UnsignedInt,
+        imode: InterleaveMode::B,
+        nbands: 1,
+        pjust: PixelJustification::Left,
+        block_width: 2,
+        block_height: 1,
+        band_separated: false,
+    };
+    let config = CodecConfig::new(Params::JbpRaw(p));
+    let t = decode_tile(&config, &[0xFF, 0xE0, 0x02]).unwrap();
+    assert_eq!(t.shape(), [1, 1, 2]);
+    assert_eq!(t.as_slice::<u16>().unwrap(), &[2047, 1]);
+}
+
 // ── decode_tile == get_block: TIFF ──────────────────────────────────────────────
 
 #[cfg(feature = "tiff")]
