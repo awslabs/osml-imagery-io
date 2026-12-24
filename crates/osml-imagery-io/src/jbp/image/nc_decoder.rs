@@ -192,11 +192,29 @@ impl UncompressedBlockDecoder {
         self.packed_band_size_bytes() * (self.nbands as usize)
     }
 
+    /// Right shift that moves a bit-packed pixel's significant bits to the low end.
+    ///
+    /// With PJUST=L and ABPP < NBPP the ABPP significant bits sit in the high bits
+    /// of the NBPP-bit field and the low `NBPP - ABPP` bits are zero fill
+    /// (JBP §5.13.2.15). PJUST=R needs no shift. An ABPP of 0 or not below NBPP is
+    /// malformed; it is read as if ABPP equalled NBPP rather than shifting
+    /// significant bits away.
+    fn left_justified_shift(&self) -> u32 {
+        match self.pjust {
+            PixelJustification::Left if self.abpp > 0 && self.abpp < self.nbpp => {
+                u32::from(self.nbpp - self.abpp)
+            }
+            _ => 0,
+        }
+    }
+
     /// Unpack a bit-packed band into its decoded container representation.
     ///
     /// Each pixel occupies `nbpp` bits in the packed bitstream. The output uses
     /// `ceil(nbpp/8)` bytes per pixel (big-endian byte order matching NITF convention,
-    /// which will be swapped to native-endian later by the caller).
+    /// which will be swapped to native-endian later by the caller). Left-justified
+    /// values (PJUST=L) are shifted down so the output always holds the ABPP
+    /// significant bits right-justified.
     ///
     /// For NBPP <= 8: output is 1 byte per pixel.
     /// For NBPP 9-16 (e.g., 12): output is 2 bytes per pixel (big-endian u16).
@@ -204,6 +222,7 @@ impl UncompressedBlockDecoder {
         let nbpp = self.nbpp as usize;
         let bpp = self.bytes_per_pixel();
         let mask: u32 = (1u32 << nbpp) - 1;
+        let shift = self.left_justified_shift();
         let mut output = Vec::with_capacity(num_pixels * bpp);
 
         let mut bit_offset = 0usize;
@@ -228,7 +247,7 @@ impl UncompressedBlockDecoder {
                 current_bit += bits_to_take;
             }
 
-            value &= mask;
+            value = (value & mask) >> shift;
 
             match bpp {
                 1 => output.push(value as u8),
@@ -1459,7 +1478,7 @@ mod tests {
         use super::*;
 
         /// Packs `values` MSB-first at `nbpp` bits each, zero-padded to a byte.
-        fn pack(values: &[u32], nbpp: u8) -> Vec<u8> {
+        pub(super) fn pack(values: &[u32], nbpp: u8) -> Vec<u8> {
             let nbpp = nbpp as usize;
             let mut out = vec![0u8; (values.len() * nbpp).div_ceil(8)];
             for (i, &v) in values.iter().enumerate() {
@@ -1473,7 +1492,7 @@ mod tests {
             out
         }
 
-        fn decoded_values(data: &[u8], nbpp: u8) -> Vec<u32> {
+        pub(super) fn decoded_values(data: &[u8], nbpp: u8) -> Vec<u32> {
             if nbpp <= 8 {
                 data.iter().map(|&v| v as u32).collect()
             } else {
@@ -1573,6 +1592,128 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// PJUST=L with ABPP < NBPP on bit-packed data: the significant bits are the
+    /// high bits of each NBPP-bit field (JBP §5.13.2.15) and decode right-justified.
+    mod bit_packed_justification_tests {
+        use super::bit_packed_edge_block_tests::{decoded_values, pack};
+        use super::*;
+
+        #[allow(clippy::too_many_arguments)]
+        fn decoder(
+            nrows: u32,
+            ncols: u32,
+            nppbh: u32,
+            nppbv: u32,
+            nbpp: u8,
+            abpp: u8,
+            pjust: PixelJustification,
+            image_data: Vec<u8>,
+        ) -> UncompressedBlockDecoder {
+            UncompressedBlockDecoder {
+                abpp,
+                pjust,
+                ..create_test_decoder(
+                    nrows,
+                    ncols,
+                    1,
+                    1,
+                    nppbh,
+                    nppbv,
+                    1,
+                    nbpp,
+                    InterleaveMode::B,
+                    image_data,
+                )
+            }
+        }
+
+        fn decode(decoder: &UncompressedBlockDecoder) -> Vec<u32> {
+            let (data, _) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
+            decoded_values(&data, decoder.nbpp)
+        }
+
+        /// The analysis example: NBPP 12, ABPP 11, PJUST=L stores each value
+        /// shifted left by one with a zero fill bit; NBPP 4 / ABPP 3 is the
+        /// one-byte container case.
+        #[test]
+        fn left_justified_values_decode_right_justified() {
+            for (nbpp, abpp) in [(12u8, 11u8), (12, 8), (4, 3), (2, 1), (7, 5)] {
+                let max = (1u32 << abpp) - 1;
+                let values: Vec<u32> = (0..12u32).map(|i| (i * 37 + max) % (max + 1)).collect();
+                let stored: Vec<u32> = values.iter().map(|v| v << (nbpp - abpp)).collect();
+                let d = decoder(
+                    3,
+                    4,
+                    4,
+                    3,
+                    nbpp,
+                    abpp,
+                    PixelJustification::Left,
+                    pack(&stored, nbpp),
+                );
+                assert_eq!(decode(&d), values, "NBPP {nbpp}, ABPP {abpp}");
+            }
+        }
+
+        /// An edge block crops after the per-value shift: a 3 × 1 image in a
+        /// 4 × 1 block, the fill pixel holding a value that would leak if read.
+        #[test]
+        fn left_justified_edge_block() {
+            let stored = [0x7FFu32 << 1, 1 << 1, 0x400 << 1, 0xFFF];
+            let d = decoder(
+                1,
+                3,
+                4,
+                1,
+                12,
+                11,
+                PixelJustification::Left,
+                pack(&stored, 12),
+            );
+            assert_eq!(decode(&d), vec![0x7FF, 1, 0x400]);
+        }
+
+        /// PJUST=R keeps the significant bits in the low end: no shift.
+        #[test]
+        fn right_justified_values_unchanged() {
+            let values = [0x7FFu32, 0, 1, 0x555];
+            let d = decoder(
+                1,
+                4,
+                4,
+                1,
+                12,
+                11,
+                PixelJustification::Right,
+                pack(&values, 12),
+            );
+            assert_eq!(decode(&d), values);
+        }
+
+        /// A malformed ABPP (0, or not below NBPP) decodes the raw NBPP-bit value
+        /// instead of shifting significant bits away or panicking.
+        #[test]
+        fn malformed_abpp_is_not_shifted() {
+            let values = [0xABCu32, 0x123, 0xFFF, 0];
+            for abpp in [0u8, 12, 13, 99] {
+                let d = decoder(
+                    1,
+                    4,
+                    4,
+                    1,
+                    12,
+                    abpp,
+                    PixelJustification::Left,
+                    pack(&values, 12),
+                );
+                assert_eq!(decode(&d), values, "ABPP {abpp}");
             }
         }
     }
