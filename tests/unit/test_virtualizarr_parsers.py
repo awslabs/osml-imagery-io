@@ -186,6 +186,67 @@ class TestBuildManifestArrayBehaviorPreserving:
         )
 
 
+class TestJpegColorSpaceCode:
+    """The JPEG ``color_space`` byte from Rust maps to the matching codec name.
+
+    ``codec_configuration()["color_space"]`` carries 0 = grayscale, 1 = RGB,
+    2 = YCbCr601.  The parser once read 1 and 2 the other way round, so every
+    RGB image was indexed as ``YCbCr601`` and vice versa.  These tests read
+    files through the Rust reader, so both sides of the mapping are exercised.
+    """
+
+    def test_checked_in_rgb_fixture(self):
+        from aws.osml.io.virtualizarr_parsers import _build_codec_instance
+
+        src = Path("data/unit/nitf21-64x64-3band-8bit-jpeg.ntf")
+        if not src.exists():
+            pytest.skip(f"fixture missing: {src}")
+        asset = IO.open([str(src.resolve())], "r").get_asset("image:0")
+        assert asset.codec_configuration()["color_space"] == b"\x01"
+        assert _build_codec_instance(asset).color_space == "RGB"
+
+    @pytest.mark.parametrize(
+        ("irep", "num_bands", "imode", "code", "expected"),
+        [
+            ("MONO", 1, "B", 0, "MONO"),
+            ("RGB", 3, "P", 1, "RGB"),
+            ("YCbCr601", 3, "P", 2, "YCbCr601"),
+        ],
+    )
+    def test_irep_maps_to_codec_color_space(self, tmp_dir, irep, num_bands, imode, code, expected):
+        from aws.osml.io.virtualizarr_parsers import _build_codec_instance
+
+        path = tmp_dir / f"c3-{irep}.ntf"
+        metadata = BufferedMetadataProvider()
+        metadata["IC"] = "C3"
+        metadata["IMODE"] = imode
+        metadata["IREP"] = "MONO" if irep == "MONO" else "RGB"
+        provider = BufferedImageAssetProvider.create(
+            key="image:0",
+            num_columns=64,
+            num_rows=64,
+            num_bands=num_bands,
+            block_width=64,
+            block_height=64,
+            metadata=metadata,
+        )
+        provider.set_full_image(np.zeros((num_bands, 64, 64), dtype=np.uint8))
+        writer = IO.open([str(path)], "w", "nitf")
+        writer.add_asset("image:0", provider, "Image", "test", ["data"])
+        writer.close()
+
+        if irep == "YCbCr601":
+            # The writer encodes 3-band JPEG as RGB, so relabel the 8-byte IREP
+            # field in the image subheader.  The reader decodes both alike.
+            data = path.read_bytes()
+            assert data.count(b"RGB     ") == 1
+            path.write_bytes(data.replace(b"RGB     ", b"YCbCr601"))
+
+        asset = IO.open([str(path)], "r").get_asset("image:0")
+        assert asset.codec_configuration()["color_space"] == bytes([code])
+        assert _build_codec_instance(asset).color_space == expected
+
+
 def _write_tiff(path: Path, num_cols: int, num_rows: int, num_bands: int,
                 planar_config: int, compression: int = 1,
                 tile_size: int = 64) -> None:

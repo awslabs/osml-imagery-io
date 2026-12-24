@@ -244,7 +244,7 @@ def _build_codec_instance(asset, *, single_plane: bool = False):
         imode_raw = raw.get("imode", 66)
         imode = chr(imode_raw) if isinstance(imode_raw, int) else str(imode_raw)
         cs_raw = raw.get("color_space", 0)
-        cs_map = {0: "MONO", 1: "YCbCr601", 2: "RGB"}
+        cs_map = {0: "MONO", 1: "RGB", 2: "YCbCr601"}
         color_space = cs_map.get(cs_raw, "MONO") if isinstance(cs_raw, int) else str(cs_raw)
         return JpegCodec(
             bits_per_pixel=raw.get("bits_per_pixel", asset.num_bits_per_pixel),
