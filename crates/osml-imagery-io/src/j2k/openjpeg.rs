@@ -31,28 +31,116 @@ use osml_openjpeg_sys::{self as sys, opj_cparameters_t, opj_dparameters_t, OPJ_T
 // Helpers
 // =============================================================================
 
-/// Compute the reference grid dimensions from decoded image components.
+/// `ceil(n / 2^r)`, OpenJPEG's coordinate reduction for resolution level `r`.
+fn ceil_div_pow2(n: u32, r: u32) -> u32 {
+    (u64::from(n).div_ceil(1u64 << r.min(63))) as u32
+}
+
+/// The grid a decoded tile is returned on: the finest component sampling
+/// (`min XRsiz`, `min YRsiz`) at the decoded resolution level. Components with
+/// coarser sampling are upsampled to it.
 ///
-/// The reference grid is the largest component dimension (width, height) across
-/// all components. In the common case all components have dx=dy=1 and share the
-/// same (w, h). When components differ (sub-sampled images), the component with
-/// the finest sampling (dx=1, dy=1) defines the reference grid. That component
-/// may not be comp0.
-fn reference_grid_dimensions(
-    image: &super::ffi::OjpImage,
-    num_components: u32,
-    comp0_width: u32,
-    comp0_height: u32,
-) -> (u32, u32) {
-    let mut ref_w = comp0_width;
-    let mut ref_h = comp0_height;
-    for i in 1..num_components {
-        if let Some(ci) = image.component(i) {
-            ref_w = ref_w.max(ci.width);
-            ref_h = ref_h.max(ci.height);
+/// Coordinates follow OpenJPEG (`opj_j2k_update_image_dimensions`): a component
+/// with sub-sampling `dx` covers `ceil(x0 / dx) .. ceil(x1 / dx)` of a reference
+/// rectangle `x0 .. x1`, and resolution level `r` maps a coordinate `c` to
+/// `ceil(c / 2^r)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputGrid {
+    /// Finest sub-sampling.
+    sampling: (u32, u32),
+    /// Absolute top-left output sample, at the decoded resolution.
+    origin: (u32, u32),
+    width: u32,
+    height: u32,
+    level: u32,
+}
+
+impl OutputGrid {
+    /// Output grid of the reference rectangle `[x0, x1) x [y0, y1)` for
+    /// components with the given `(dx, dy)` sub-sampling, at resolution `level`.
+    fn new(
+        (x0, y0): (u32, u32),
+        (x1, y1): (u32, u32),
+        subsampling: impl Iterator<Item = (u32, u32)>,
+        level: u32,
+    ) -> Self {
+        let (gx, gy) = subsampling.fold((u32::MAX, u32::MAX), |(gx, gy), (dx, dy)| {
+            (gx.min(dx.max(1)), gy.min(dy.max(1)))
+        });
+        let reduce = |c: u32, g: u32| ceil_div_pow2(c.div_ceil(g), level);
+        let origin = (reduce(x0, gx), reduce(y0, gy));
+        Self {
+            sampling: (gx, gy),
+            origin,
+            width: reduce(x1, gx).saturating_sub(origin.0),
+            height: reduce(y1, gy).saturating_sub(origin.1),
+            level,
         }
     }
-    (ref_w, ref_h)
+
+    /// Emit one component's samples on this grid, row by row. Each output sample
+    /// takes the component sample at or before its reference-grid position
+    /// (nearest-neighbour replication, as `opj_decompress -upsample` does, except
+    /// that output samples left of or above the first component sample take that
+    /// sample rather than 0).
+    fn resample(
+        &self,
+        info: &super::ffi::ComponentInfo,
+        data: &[i32],
+        mut emit: impl FnMut(i32) -> Result<(), CodecError>,
+    ) -> Result<(), CodecError> {
+        let (w, h) = (info.width as usize, info.height as usize);
+        let pixels = self.width as usize * self.height as usize;
+        if w == 0 || h == 0 {
+            // A sub-sampled component can have no sample inside a small tile.
+            return (0..pixels).try_for_each(|_| emit(0));
+        }
+        if data.len() < w * h {
+            return Err(CodecError::Decode(format!(
+                "Decoded component has {} samples, expected {w}x{h}",
+                data.len()
+            )));
+        }
+        if (info.dx.max(1), info.dy.max(1)) == self.sampling
+            && (w, h) == (self.width as usize, self.height as usize)
+        {
+            return data[..pixels].iter().try_for_each(|&v| emit(v));
+        }
+        // Map output index -> component index along one axis.
+        let axis = |origin: u32, g: u32, d: u32, comp_x0: u32, n: usize, len: u32| {
+            let comp_origin = u64::from(ceil_div_pow2(comp_x0, self.level));
+            (0..len)
+                .map(|i| {
+                    let pos =
+                        (u64::from(origin) + u64::from(i)) * u64::from(g) / u64::from(d.max(1));
+                    (pos.saturating_sub(comp_origin) as usize).min(n - 1)
+                })
+                .collect::<Vec<_>>()
+        };
+        let cols = axis(
+            self.origin.0,
+            self.sampling.0,
+            info.dx,
+            info.x0,
+            w,
+            self.width,
+        );
+        let rows = axis(
+            self.origin.1,
+            self.sampling.1,
+            info.dy,
+            info.y0,
+            h,
+            self.height,
+        );
+        for &r in &rows {
+            let row = &data[r * w..(r + 1) * w];
+            for &c in &cols {
+                emit(row[c])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Serialize a single decoded sample value into the output buffer.
@@ -433,7 +521,7 @@ impl OpenJpegCodec {
         tile_index: u32,
         params: &J2KDecodeParams,
     ) -> Result<J2KDecodeResult, CodecError> {
-        let (tile_width, tile_height, num_tiles_x, num_tiles_y) = tile_grid;
+        let (_, _, num_tiles_x, num_tiles_y) = tile_grid;
         // u64: a hostile SIZ can declare more than u32::MAX tiles.
         let total_tiles = u64::from(num_tiles_x) * u64::from(num_tiles_y);
 
@@ -461,99 +549,58 @@ impl OpenJpegCodec {
         // Read header
         let image = codec.read_header(stream)?;
 
-        // Capture full image dimensions from the header *before* decoding a tile:
-        // `get_decoded_tile` mutates the image's x0/x1/y0/y1 to the decoded tile's
-        // region, so reading them afterward would report the tile size, not the
-        // full image size (this drives edge-tile clamping below).
-        let full_width = image.width();
-        let full_height = image.height();
-
         // Set resolution factor if needed
         if params.resolution_level > 0 {
             codec.set_decoded_resolution_factor(params.resolution_level)?;
         }
 
-        // Decode specific tile
+        // Decode specific tile. `get_decoded_tile` sets the image area to the
+        // tile's reference-grid rectangle, already clipped to the image area, and
+        // each component to its samples within it (OpenJPEG `opj_j2k_get_tile`).
         codec.get_decoded_tile(stream, &image, tile_index)?;
 
-        // Extract decoded data
         let num_components = image.num_components();
-        let comp0 = image
-            .component(0)
-            .ok_or_else(|| CodecError::Decode("No components in decoded image".into()))?;
-
+        let components = (0..num_components)
+            .map(|i| {
+                let info = image.component(i).ok_or_else(|| {
+                    CodecError::Decode(format!("Missing info for component {}", i))
+                })?;
+                let data = image.component_data(i).ok_or_else(|| {
+                    CodecError::Decode(format!("Missing data for component {}", i))
+                })?;
+                Ok((info, data))
+            })
+            .collect::<Result<Vec<_>, CodecError>>()?;
+        let comp0 = &components
+            .first()
+            .ok_or_else(|| CodecError::Decode("No components in decoded image".into()))?
+            .0;
         let precision = comp0.precision;
         let is_signed = comp0.is_signed;
-
-        // Reference grid dimensions: the largest component dimensions across all
-        // components (the component with dx=1, dy=1 may not be comp0).
-        let (max_comp_width, max_comp_height) =
-            reference_grid_dimensions(&image, num_components, comp0.width, comp0.height);
-
-        // Calculate tile dimensions at this resolution level: each level halves,
-        // rounding up. (u64 and a clamped shift: the level is caller-supplied.)
-        let scaled = |n: u32| u64::from(n).div_ceil(1u64 << params.resolution_level.min(63)) as u32;
-
-        // For edge tiles, the actual dimensions may be smaller
-        let tile_row = tile_index / num_tiles_x;
-        let tile_col = tile_index % num_tiles_x;
-
-        // Calculate actual tile dimensions (may be smaller for edge tiles).
-        // Saturating: OpenJPEG has accepted the header, but the tile grid comes
-        // from our own SIZ scan and need not fit the decoded image.
-        let tile_x0 = tile_col.saturating_mul(tile_width);
-        let tile_y0 = tile_row.saturating_mul(tile_height);
-        let actual_tile_width = full_width.saturating_sub(tile_x0).min(tile_width);
-        let actual_tile_height = full_height.saturating_sub(tile_y0).min(tile_height);
-        let scaled_actual_width = scaled(actual_tile_width);
-        let scaled_actual_height = scaled(actual_tile_height);
-
-        let ref_width = max_comp_width.min(scaled_actual_width);
-        let ref_height = max_comp_height.min(scaled_actual_height);
-
-        // Calculate bytes per sample aligned to PixelType buckets
         let bytes_per_sample = bytes_per_sample_for_precision(precision)?;
 
-        // Convert to band-sequential byte format
-        let pixels_per_band = ref_width as usize * ref_height as usize;
-        let mut output =
-            Vec::with_capacity(pixels_per_band * num_components as usize * bytes_per_sample);
+        let (x0, y0) = image.origin();
+        let grid = OutputGrid::new(
+            (x0, y0),
+            (x0 + image.width(), y0 + image.height()),
+            components.iter().map(|(c, _)| (c.dx, c.dy)),
+            params.resolution_level,
+        );
 
-        for comp_idx in 0..num_components {
-            let comp_info = image.component(comp_idx).ok_or_else(|| {
-                CodecError::Decode(format!("Missing info for component {}", comp_idx))
+        // Convert to band-sequential bytes on the output grid.
+        let mut output = Vec::with_capacity(
+            grid.width as usize * grid.height as usize * components.len() * bytes_per_sample,
+        );
+        for (info, data) in &components {
+            grid.resample(info, data, |value| {
+                serialize_sample(value, bytes_per_sample, &mut output)
             })?;
-            let comp_data = image.component_data(comp_idx).ok_or_else(|| {
-                CodecError::Decode(format!("Missing data for component {}", comp_idx))
-            })?;
-
-            let needs_upsample = comp_info.width != ref_width || comp_info.height != ref_height;
-
-            if needs_upsample {
-                let comp_w = comp_info.width as usize;
-                let comp_h = comp_info.height as usize;
-                // Nearest-neighbor upsampling to reference grid
-                for y in 0..ref_height as usize {
-                    let src_y = (y * comp_h) / ref_height as usize;
-                    for x in 0..ref_width as usize {
-                        let src_x = (x * comp_w) / ref_width as usize;
-                        let src_idx = src_y * comp_w + src_x;
-                        let value = comp_data[src_idx];
-                        serialize_sample(value, bytes_per_sample, &mut output)?;
-                    }
-                }
-            } else {
-                let pixels_to_take = pixels_per_band.min(comp_data.len());
-                for &value in &comp_data[..pixels_to_take] {
-                    serialize_sample(value, bytes_per_sample, &mut output)?;
-                }
-            }
         }
 
         Ok(J2KDecodeResult {
             data: output,
-            width: ref_width,
-            height: ref_height,
+            width: grid.width,
+            height: grid.height,
             num_components,
             bits_per_component: precision,
             is_signed,
@@ -1194,5 +1241,156 @@ mod tests {
         serialize_sample(0x000A_BCDE, bps, &mut buf).unwrap();
         assert_eq!(buf.len(), 4);
         assert_eq!(buf, (0x000A_BCDEu32).to_ne_bytes().to_vec());
+    }
+
+    // =========================================================================
+    // Non-zero image / tile origins and sub-sampled components
+    // =========================================================================
+
+    use crate::j2k::ffi::encode_with_geometry;
+    use crate::j2k::markers::{
+        build_minimal_codestream_from_parts, parse_main_header, scan_sot_markers, SizGeometry,
+    };
+
+    /// Test pattern at absolute component coordinates `(i, j)`.
+    fn pattern(c: usize, i: u32, j: u32) -> u8 {
+        ((i * 7 + j * 13 + c as u32 * 61) % 251) as u8
+    }
+
+    /// Decode tile `index` from the full codestream.
+    fn decode_full(cs: &[u8], index: u32, level: u32) -> J2KDecodeResult {
+        let params = J2KDecodeParams {
+            resolution_level: level,
+        };
+        OpenJpegCodec::new()
+            .decode_tile(cs, index, &params)
+            .unwrap()
+    }
+
+    /// Decode tile `index` the way the NITF reader does: a single-tile
+    /// codestream built from the decode header and the tile's parts.
+    fn decode_minimal(cs: &[u8], index: u32, level: u32) -> J2KDecodeResult {
+        let header = parse_main_header(cs).unwrap();
+        let table = scan_sot_markers(cs, header.first_sot_offset).unwrap();
+        let parts: Vec<&[u8]> = table
+            .iter()
+            .filter(|e| u32::from(e.tile_index) == index)
+            .map(|e| &cs[e.offset as usize..(e.offset + e.length) as usize])
+            .collect();
+        assert!(!parts.is_empty(), "no tile-parts for tile {index}");
+        let minimal = build_minimal_codestream_from_parts(&header.decode_header, &parts);
+        let params = J2KDecodeParams {
+            resolution_level: level,
+        };
+        OpenJpegCodec::new()
+            .decode_tile(&minimal, 0, &params)
+            .unwrap()
+    }
+
+    /// Expected full-resolution pixels of tile `index`: on the finest component
+    /// grid, each component sampled at or before the output position and clamped
+    /// to the tile's own component samples.
+    fn expected_tile(geometry: &SizGeometry, index: u32) -> (u32, u32, Vec<u8>) {
+        let (x0, y0, x1, y1) = geometry.tile_rect(index).unwrap();
+        let (gx, gy) = geometry.output_sampling();
+        let (ox0, oy0) = (x0.div_ceil(gx), y0.div_ceil(gy));
+        let (w, h) = (x1.div_ceil(gx) - ox0, y1.div_ceil(gy) - oy0);
+        let mut out = Vec::new();
+        for (c, &(dx, dy)) in geometry.subsampling.iter().enumerate() {
+            for v in oy0..oy0 + h {
+                let j = (v * gy / dy).clamp(y0.div_ceil(dy), y1.div_ceil(dy) - 1);
+                for u in ox0..ox0 + w {
+                    let i = (u * gx / dx).clamp(x0.div_ceil(dx), x1.div_ceil(dx) - 1);
+                    out.push(pattern(c, i, j));
+                }
+            }
+        }
+        (w, h, out)
+    }
+
+    /// Encode with the given geometry, then check every tile through both decode
+    /// paths: exact pixels at full resolution, and the two paths agreeing at a
+    /// reduced resolution.
+    fn check_every_tile(
+        origin: (u32, u32),
+        end: (u32, u32),
+        tile_origin: (u32, u32),
+        tile_size: (u32, u32),
+        subsampling: &[(u32, u32)],
+    ) -> SizGeometry {
+        let cs = encode_with_geometry(origin, end, tile_origin, tile_size, subsampling, 2, pattern);
+        let geometry = SizGeometry::parse(&cs).unwrap();
+        assert_eq!(
+            (
+                geometry.xosiz,
+                geometry.yosiz,
+                geometry.xtosiz,
+                geometry.ytosiz
+            ),
+            (origin.0, origin.1, tile_origin.0, tile_origin.1)
+        );
+        let (tiles_x, tiles_y) = geometry.num_tiles().unwrap();
+        for index in 0..tiles_x * tiles_y {
+            let (w, h, expected) = expected_tile(&geometry, index);
+            for decoded in [decode_full(&cs, index, 0), decode_minimal(&cs, index, 0)] {
+                assert_eq!((decoded.width, decoded.height), (w, h), "tile {index} size");
+                assert_eq!(decoded.num_components as usize, subsampling.len());
+                assert!(decoded.data == expected, "tile {index} pixels");
+            }
+            let full = decode_full(&cs, index, 1);
+            let minimal = decode_minimal(&cs, index, 1);
+            // Level 1 halves absolute coordinates, rounding up.
+            let (x0, y0, x1, y1) = geometry.tile_rect(index).unwrap();
+            let (gx, gy) = geometry.output_sampling();
+            let half =
+                |a: u32, b: u32, g: u32| b.div_ceil(g).div_ceil(2) - a.div_ceil(g).div_ceil(2);
+            assert_eq!(
+                (full.width, full.height),
+                (half(x0, x1, gx), half(y0, y1, gy))
+            );
+            assert_eq!(
+                (full.width, full.height, &full.data),
+                (minimal.width, minimal.height, &minimal.data),
+                "tile {index} at level 1"
+            );
+        }
+        geometry
+    }
+
+    #[test]
+    fn test_decode_tiles_with_image_origin_at_tile_origin() {
+        // Non-zero XOsiz/YOsiz with the tile grid starting there: tiles are blocks.
+        let geometry = check_every_tile((5, 3), (45, 40), (5, 3), (16, 16), &[(1, 1); 3]);
+        assert_eq!(geometry.num_tiles(), Some((3, 3)));
+        assert!(geometry.tiles_form_block_grid());
+        assert_eq!(geometry.output_size(), (40, 37));
+    }
+
+    #[test]
+    fn test_decode_tiles_with_tile_origin_before_image_origin() {
+        // XTOsiz < XOsiz, odd tile sizes: the first row and column of tiles are
+        // clipped, and every tile still decodes to its own rectangle.
+        let geometry = check_every_tile((17, 12), (60, 50), (8, 2), (13, 11), &[(1, 1)]);
+        assert_eq!(geometry.tile_rect(0), Some((17, 12, 21, 13)));
+        assert!(!geometry.tiles_form_block_grid());
+    }
+
+    #[test]
+    fn test_decode_tiles_with_subsampled_components_and_origin() {
+        // Every component sub-sampled: the output grid is the 2x2 component grid.
+        let geometry = check_every_tile((6, 4), (50, 41), (6, 4), (16, 16), &[(2, 2)]);
+        assert_eq!(geometry.output_sampling(), (2, 2));
+        assert_eq!(geometry.output_size(), (22, 19));
+        assert_eq!(geometry.output_tile_size(), (8, 8));
+        assert!(geometry.tiles_form_block_grid());
+
+        // Mixed sampling: coarser components are replicated onto the 1x1 grid.
+        check_every_tile((4, 0), (28, 20), (4, 0), (8, 8), &[(4, 1), (1, 1), (2, 2)]);
+
+        // One tile with a tile origin before the image origin and an odd tile
+        // size, with a single XRsiz=2 component.
+        let geometry = check_every_tile((5, 28), (27, 47), (1, 1), (27, 47), &[(2, 1)]);
+        assert_eq!(geometry.output_size(), (11, 19));
+        assert!(geometry.tiles_form_block_grid());
     }
 }

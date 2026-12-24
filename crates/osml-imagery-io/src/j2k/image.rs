@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use crate::codec::{CodecConfig, J2kParams, Params, TileIndex};
 use crate::error::CodecError;
 use crate::j2k::codec::{J2KCodec, J2KDecodeParams};
-use crate::j2k::markers::{scan_sot_markers, TilePartOffsetTable};
+use crate::j2k::markers::{scan_sot_markers, SizGeometry, TilePartOffsetTable};
 use crate::j2k::metadata::J2KMetadataProvider;
 use crate::owned_buffer::OwnedBuffer;
 use crate::tensor::{select_bands, DlTensor};
@@ -241,6 +241,16 @@ impl ImageAssetProvider for J2KImageAssetProvider {
                 block_col,
                 resolution_level,
             ))?;
+
+        // Block (r, c) is tile (r, c) only when the tile grid starts at the image
+        // origin (or has a single tile along an axis); otherwise the first tile
+        // is narrower than the block size and every later block would shift.
+        // (An unparseable SIZ is left for the codec to reject.)
+        if let Ok(geometry) = SizGeometry::parse(&self.decode_header) {
+            if !geometry.tiles_form_block_grid() {
+                return Err(geometry.block_grid_unsupported().into());
+            }
+        }
 
         // Decode the tile from the shared buffer (zero-copy slice)
         let params = J2KDecodeParams { resolution_level };

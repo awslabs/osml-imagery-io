@@ -897,11 +897,62 @@ impl OjpImage {
         Ok(Self { ptr })
     }
 
+    /// Create an 8-bit unsigned image covering the reference-grid area
+    /// `[x0, x1) x [y0, y1)` with one component per `(dx, dy)` sub-sampling
+    /// entry, for tests that need non-zero origins or sub-sampled components.
+    #[cfg(test)]
+    pub fn new_with_geometry(
+        (x0, y0): (u32, u32),
+        (x1, y1): (u32, u32),
+        subsampling: &[(u32, u32)],
+    ) -> Result<Self, CodecError> {
+        let mut cmptparms: Vec<opj_image_cmptparm_t> = subsampling
+            .iter()
+            .map(|&(dx, dy)| opj_image_cmptparm_t {
+                dx,
+                dy,
+                w: x1.div_ceil(dx) - x0.div_ceil(dx),
+                h: y1.div_ceil(dy) - y0.div_ceil(dy),
+                x0: x0.div_ceil(dx),
+                y0: y0.div_ceil(dy),
+                prec: 8,
+                bpp: 8,
+                sgnd: 0,
+            })
+            .collect();
+        let raw_ptr = unsafe {
+            sys::opj_image_create(
+                cmptparms.len() as u32,
+                cmptparms.as_mut_ptr(),
+                OPJ_CLRSPC_UNSPECIFIED,
+            )
+        };
+        let ptr = NonNull::new(raw_ptr)
+            .ok_or_else(|| CodecError::Encode("Failed to create image".into()))?;
+        unsafe {
+            let p = ptr.as_ptr();
+            (*p).x0 = x0;
+            (*p).y0 = y0;
+            (*p).x1 = x1;
+            (*p).y1 = y1;
+        }
+        Ok(Self { ptr })
+    }
+
     /// Get image width.
     pub fn width(&self) -> u32 {
         unsafe {
             let p = self.ptr.as_ptr();
             (*p).x1 - (*p).x0
+        }
+    }
+
+    /// Reference-grid origin `(x0, y0)` of the image area (after a tile decode,
+    /// of the decoded tile).
+    pub fn origin(&self) -> (u32, u32) {
+        unsafe {
+            let p = self.ptr.as_ptr();
+            ((*p).x0, (*p).y0)
         }
     }
 
@@ -932,6 +983,8 @@ impl OjpImage {
                 is_signed: comp.sgnd != 0,
                 dx: comp.dx,
                 dy: comp.dy,
+                x0: comp.x0,
+                y0: comp.y0,
             })
         }
     }
@@ -1010,14 +1063,61 @@ pub struct ComponentInfo {
     /// Whether the component is signed
     pub is_signed: bool,
     /// Horizontal sub-sampling factor (XRsiz)
-    ///
-    /// Populated from the codestream for completeness; not yet consumed by the
-    /// decode path (which assumes 1:1 sampling).
-    #[allow(dead_code)]
     pub dx: u32,
     /// Vertical sub-sampling factor (YRsiz)
-    #[allow(dead_code)]
     pub dy: u32,
+    /// Full-resolution component x origin, `ceil(image x0 / dx)`
+    pub x0: u32,
+    /// Full-resolution component y origin, `ceil(image y0 / dy)`
+    pub y0: u32,
+}
+
+/// Losslessly encode an 8-bit image with arbitrary SIZ geometry, for tests: the
+/// image area `[origin, end)`, a tile grid from `tile_origin` with `tile_size`
+/// tiles, one component per `subsampling` entry, and `num_resolutions` levels.
+/// `sample(component, i, j)` gives the value at absolute component coordinates.
+#[cfg(test)]
+pub(crate) fn encode_with_geometry(
+    origin: (u32, u32),
+    end: (u32, u32),
+    tile_origin: (u32, u32),
+    tile_size: (u32, u32),
+    subsampling: &[(u32, u32)],
+    num_resolutions: u32,
+    sample: impl Fn(usize, u32, u32) -> u8,
+) -> Vec<u8> {
+    let mut image = OjpImage::new_with_geometry(origin, end, subsampling).unwrap();
+    for (c, &(dx, dy)) in subsampling.iter().enumerate() {
+        let data: Vec<i32> = (origin.1.div_ceil(dy)..end.1.div_ceil(dy))
+            .flat_map(|j| {
+                let sample = &sample;
+                (origin.0.div_ceil(dx)..end.0.div_ceil(dx)).map(move |i| i32::from(sample(c, i, j)))
+            })
+            .collect();
+        image.set_component_data(c as u32, &data).unwrap();
+    }
+
+    let mut params: osml_openjpeg_sys::opj_cparameters_t = unsafe { std::mem::zeroed() };
+    unsafe { osml_openjpeg_sys::opj_set_default_encoder_parameters(&mut params) };
+    params.tile_size_on = OPJ_TRUE;
+    params.cp_tx0 = tile_origin.0 as c_int;
+    params.cp_ty0 = tile_origin.1 as c_int;
+    params.cp_tdx = tile_size.0 as c_int;
+    params.cp_tdy = tile_size.1 as c_int;
+    params.numresolution = num_resolutions as c_int;
+    params.tcp_numlayers = 1;
+    params.tcp_rates[0] = 0.0; // lossless
+    params.cp_disto_alloc = 1;
+    params.irreversible = 0;
+    params.tcp_mct = 0;
+
+    let codec = OjpCodec::new_compress().unwrap();
+    codec.setup_encoder(&mut params, &image).unwrap();
+    let stream = OjpStream::new_memory_write().unwrap();
+    codec.start_compress(&image, &stream).unwrap();
+    codec.encode(&stream).unwrap();
+    codec.end_compress(&stream).unwrap();
+    stream.finalize_write().unwrap()
 }
 
 #[cfg(test)]
