@@ -476,6 +476,25 @@ des_meta["DECLAS"] = "U"
 des_meta["DESCLSY"] = "US"
 ```
 
+Segment identifiers come from metadata when set — `TEXTID` for text and
+`SID` and `SNAME` for graphics — and fall back to the asset key (`TEXTID`,
+`SID`) or title (`SNAME`) only when the field is absent.
+
+#### Display Levels, Attachment Levels and Locations
+
+Composite display layout is metadata-driven: `IDLVL`, `IALVL` and `ILOC` for
+images, `SDLVL`, `SALVL` and `SLOC` for graphics, and `TXTALVL` for text.
+Levels may be given as 3-digit strings (`"005"`, as the reader returns them)
+or integers. Attachment levels default to `000` (unattached) and locations to
+`0000000000`.
+
+Every image and graphic in a file needs a distinct display level (001–999).
+Levels you set are kept; segments without one are given the lowest unused
+levels in file order (images first, then graphics). Two segments that set the
+same display level, or a level outside its range (display 001–999, attachment
+000–998), make `close()` raise `ValueError`. Copying a file asset by asset
+therefore keeps its overlay layout.
+
 #### Security Classification Fields
 
 Every NITF subheader contains the same 13-field security classification block.
