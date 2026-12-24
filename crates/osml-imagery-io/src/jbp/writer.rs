@@ -2257,8 +2257,8 @@ impl JBPDatasetWriter {
         // SFMT (1) - Graphic Type
         let sfmt = get_metadata_field(&metadata_dict, "SFMT", "C", 1)?;
         subheader.extend_from_slice(&sfmt);
-        // SSTRUCT (13) - Reserved
-        subheader.extend_from_slice(&[0u8; 13]);
+        // SSTRUCT (13) - Reserved for future use; BCS-N zeros (0x30) per JBP §5.15.2.7
+        subheader.extend_from_slice(b"0000000000000");
         // SDLVL (3) - Graphic Display Level, resolved across all segments
         subheader.extend_from_slice(format!("{display_level:03}").as_bytes());
         // SALVL (3) - Graphic Attachment Level
@@ -6966,6 +6966,17 @@ mod metadata_writing_tests {
 
         // SFMT offset: 32(before security) + 167(security) + 1(ENCRYP) = 200
         assert_eq!(extract_str(&subheader, 200, 1), "C", "SFMT should be 'C'");
+    }
+
+    #[test]
+    fn graphic_subheader_sstruct_is_ascii_zeros() {
+        let asset = make_asset("gfx1", AssetType::Graphics, MetaProvider::new());
+        let writer = make_writer();
+
+        let subheader = writer.create_graphic_subheader(&asset, 1).unwrap();
+
+        // SSTRUCT offset: 200 + 1(SFMT) = 201; JBP §5.15.2.7 requires BCS-N zeros
+        assert_eq!(&subheader[201..214], b"0000000000000");
     }
 
     #[test]
