@@ -1810,21 +1810,21 @@ impl JBPDatasetWriter {
                             let tile_data = tile.as_bytes()?;
                             let shape = tile.block_shape();
 
-                            // Create a single-block JPEG encoder for this block
-                            let block_height = shape[1];
-                            let block_width = shape[2];
-
+                            // Every block is a full NPPBV x NPPBH JPEG
+                            // (JBP-2021.2-063/064). A one-block encoder whose image
+                            // is this tile and whose block is the nominal size fills
+                            // a clipped edge tile out to the full block.
                             #[cfg(feature = "jpeg")]
                             let mut block_encoder = create_block_encoder(
                                 &encoding_ic,
-                                block_height, // Single block = block dimensions
-                                block_width,
+                                shape[1],
+                                shape[2],
                                 props.nbands,
                                 props.nbpp as u8,
                                 is_signed,
                                 imode,
-                                block_width, // Tile size = full block (single tile)
-                                block_height,
+                                hints.nppbh,
+                                hints.nppbv,
                                 None, // No J2K hints for JPEG
                                 hints.comrat.as_deref(),
                             )?;
@@ -7814,5 +7814,218 @@ mod metadata_writing_tests {
         let subheader = writer.create_graphic_subheader(&gfx, 1).unwrap();
         assert_eq!(extract_str(&subheader, 2, 10), "gfx:0     ");
         assert_eq!(extract_str(&subheader, 12, 20), " ".repeat(20));
+    }
+}
+
+/// Edge blocks of JPEG-compressed images (C3, M3) are full NPPBV x NPPBH
+/// streams (JBP-2021.2-063/064), not clipped to the image.
+#[cfg(all(test, feature = "jpeg"))]
+mod jpeg_edge_block_tests {
+    use super::*;
+    use crate::buffered::{
+        BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
+    };
+    use crate::jbp::image::ImageDataMask;
+    use crate::jbp::JBPDatasetReader;
+    use crate::owned_buffer::OwnedBuffer;
+    use crate::traits::DatasetReaderImpl;
+    use tempfile::tempdir;
+
+    // 20 x 13 in 8 x 8 blocks: a 2 x 3 grid whose last column holds 4
+    // valid columns and whose last row holds 5 valid rows.
+    const ROWS: u32 = 13;
+    const COLS: u32 = 20;
+    const BLOCK: u32 = 8;
+    const GRID: (u32, u32) = (2, 3);
+
+    fn sample(band: u32, row: u32, col: u32) -> u8 {
+        // A smooth ramp that stays below 255, so the lossy codec stays close.
+        (row * 3 + col * 2 + band * 50) as u8
+    }
+
+    /// The image's pixels for one block, clipped to the image, BSQ.
+    fn block_pixels(bands: u32, block_row: u32, block_col: u32) -> Vec<u8> {
+        let rows = (block_row * BLOCK)..((block_row + 1) * BLOCK).min(ROWS);
+        let cols = (block_col * BLOCK)..((block_col + 1) * BLOCK).min(COLS);
+        let mut out = Vec::new();
+        for band in 0..bands {
+            for row in rows.clone() {
+                out.extend(cols.clone().map(|col| sample(band, row, col)));
+            }
+        }
+        out
+    }
+
+    /// A `bands`-band image; `skip` lists blocks left out (masked IC only).
+    fn image(bands: u32, ic: &str, imode: &str, skip: &[(u32, u32)]) -> BufferedImageAssetProvider {
+        let config = MemoryImageConfig::new(COLS, ROWS)
+            .with_bands(bands)
+            .with_block_size(BLOCK, BLOCK);
+        let meta = BufferedMetadataProvider::new();
+        meta.set("IC", serde_json::json!(ic));
+        meta.set("IMODE", serde_json::json!(imode));
+        let provider =
+            BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(meta));
+        for block_row in 0..GRID.0 {
+            for block_col in 0..GRID.1 {
+                if !skip.contains(&(block_row, block_col)) {
+                    provider
+                        .set_block_bytes(
+                            block_row,
+                            block_col,
+                            &block_pixels(bands, block_row, block_col),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        provider
+    }
+
+    fn encode(provider: &BufferedImageAssetProvider, ic: &str, imode: &str) -> Vec<u8> {
+        let hints = EncodingHints {
+            imode: imode.to_string(),
+            ic: ic.to_string(),
+            nppbh: BLOCK,
+            nppbv: BLOCK,
+            ..EncodingHints::default()
+        };
+        let props = ImageProperties {
+            nrows: ROWS,
+            ncols: COLS,
+            nbands: provider.num_bands(),
+            nppbh: BLOCK,
+            nppbv: BLOCK,
+            ..ImageProperties::default()
+        };
+        JBPDatasetWriter::encode_image_with_block_encoder(provider, &hints, &props).unwrap()
+    }
+
+    /// Walks one JPEG stream from SOI; returns its SOF (height, width) and
+    /// the length of the stream through EOI.
+    fn jpeg_stream(data: &[u8]) -> ((u16, u16), usize) {
+        assert_eq!(&data[..2], [0xFF, 0xD8], "stream must start with SOI");
+        let mut pos = 2;
+        let mut sof = None;
+        loop {
+            assert_eq!(data[pos], 0xFF, "expected a marker at {pos}");
+            let marker = data[pos + 1];
+            let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+            if (0xC0..=0xC3).contains(&marker) {
+                let height = u16::from_be_bytes([data[pos + 5], data[pos + 6]]);
+                let width = u16::from_be_bytes([data[pos + 7], data[pos + 8]]);
+                sof = Some((height, width));
+            }
+            pos += 2 + len;
+            if marker == 0xDA {
+                break;
+            }
+        }
+        // Entropy-coded data: 0xFF is followed by a stuffed 0x00 or RSTn.
+        while !(data[pos] == 0xFF && data[pos + 1] == 0xD9) {
+            pos += 1;
+        }
+        (sof.expect("stream has an SOF marker"), pos + 2)
+    }
+
+    #[test]
+    fn masked_jpeg_edge_blocks_are_full_size() {
+        // A missing interior-row block plus every edge block present.
+        let skip = [(0, 0)];
+        for (bands, imode) in [(1, "B"), (3, "P")] {
+            let provider = image(bands, "M3", imode, &skip);
+            let encoded = encode(&provider, "M3", imode);
+            let imode_enum = InterleaveMode::from_char(imode.chars().next().unwrap()).unwrap();
+            let (mask, _) =
+                ImageDataMask::parse(&encoded, GRID.0 * GRID.1, bands, imode_enum).unwrap();
+            let data = &encoded[mask.image_data_offset as usize..];
+            let mut seen = 0;
+            for block_row in 0..GRID.0 {
+                for block_col in 0..GRID.1 {
+                    let offset =
+                        mask.get_block_offset(block_row, block_col, GRID.1, GRID.0, 0, imode_enum);
+                    if skip.contains(&(block_row, block_col)) {
+                        assert_eq!(offset, None);
+                        continue;
+                    }
+                    let offset = offset.expect("present block has an offset") as usize;
+                    let (sof, _) = jpeg_stream(&data[offset..]);
+                    assert_eq!(
+                        sof,
+                        (BLOCK as u16, BLOCK as u16),
+                        "{bands}-band block ({block_row}, {block_col})"
+                    );
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, 5);
+        }
+    }
+
+    #[test]
+    fn jpeg_edge_blocks_are_full_size() {
+        for (bands, imode) in [(1, "B"), (3, "P")] {
+            let provider = image(bands, "C3", imode, &[]);
+            let encoded = encode(&provider, "C3", imode);
+            let mut pos = 0;
+            let mut blocks = 0;
+            while pos < encoded.len() {
+                let (sof, len) = jpeg_stream(&encoded[pos..]);
+                assert_eq!(
+                    sof,
+                    (BLOCK as u16, BLOCK as u16),
+                    "{bands}-band block {blocks}"
+                );
+                pos += len;
+                blocks += 1;
+            }
+            assert_eq!(blocks, GRID.0 * GRID.1);
+        }
+    }
+
+    #[test]
+    fn jpeg_edge_blocks_round_trip() {
+        let dir = tempdir().unwrap();
+        for (ic, skip) in [("C3", &[][..]), ("M3", &[(0, 1)][..])] {
+            for (bands, imode) in [(1, "B"), (3, "P")] {
+                let path = dir.path().join(format!("{ic}_{bands}.ntf"));
+                let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+                let provider = Arc::new(image(bands, ic, imode, skip));
+                writer
+                    .add_asset("image:0", AssetProvider::Image(provider), "Image", "", &[])
+                    .unwrap();
+                writer.close().unwrap();
+
+                let buffer = OwnedBuffer::from_vec(std::fs::read(&path).unwrap());
+                let reader = JBPDatasetReader::from_buffer(buffer).unwrap();
+                let key = reader
+                    .get_asset_keys(None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                let image = reader.get_asset(&key).unwrap().as_image().unwrap().clone();
+                for block_row in 0..GRID.0 {
+                    for block_col in 0..GRID.1 {
+                        if skip.contains(&(block_row, block_col)) {
+                            continue;
+                        }
+                        let block = image.get_block(block_row, block_col, 0, None).unwrap();
+                        let got = block.as_bytes().unwrap();
+                        let want = block_pixels(bands, block_row, block_col);
+                        assert_eq!(got.len(), want.len());
+                        let worst = got
+                            .iter()
+                            .zip(&want)
+                            .map(|(a, b)| a.abs_diff(*b))
+                            .max()
+                            .unwrap();
+                        assert!(
+                            worst <= 8,
+                            "{ic} {bands}-band block ({block_row}, {block_col}): error {worst}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
