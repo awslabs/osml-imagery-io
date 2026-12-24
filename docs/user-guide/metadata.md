@@ -402,14 +402,22 @@ file_meta["FSCLSY"] = "US"
 file_meta["FSCODE"] = "SECRET"
 file_meta["FSREL"] = "USA GBR"
 
-# FBKGC is a 3-byte binary field (RGB background color)
-# Set it as a list of integers
-file_meta["FBKGC"] = [255, 255, 255]
+# FBKGC is a 3-byte binary field (RGB background color).
+# Set it as a list of integers, or as the hex string the reader returns
+file_meta["FBKGC"] = [255, 255, 255]   # same as "ffffff"
 
 writer = IO.open(["output.ntf"], "w", "nitf")
 writer.metadata = file_meta
 # ... add assets and close
 ```
+
+Binary fields use the same representation in both directions: the reader
+returns FBKGC as a lowercase hex string (`"007f00"`), and the writer decodes a
+hex string of exactly 6 digits (either case) back to those 3 bytes, so metadata
+copied from an open dataset keeps its background color. A list of up to 3
+integers from 0 to 255 is also accepted and is zero-padded. Any other value —
+a string that is not 6 hex digits, a number out of range — is rejected with an
+error naming the field. FBKGC defaults to black (`000000`).
 
 Fields you don't set keep their defaults — `FSCLAS` defaults to `"U"`,
 `OSTAID` defaults to `"OSML_IO"`, `CLEVEL` defaults to `"03"`, and text

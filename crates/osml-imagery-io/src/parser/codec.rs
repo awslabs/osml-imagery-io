@@ -74,7 +74,7 @@ pub fn encode_fields(
 /// Returns `None` if the string has an odd length or contains a non-hex
 /// character. This is the inverse of the hex encoding `value_to_json` applies to
 /// `bytes`-typed fields.
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
