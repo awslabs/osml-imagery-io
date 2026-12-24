@@ -1515,6 +1515,42 @@ mod tests {
         }
     }
 
+    /// Interior tiles whose origin is not a multiple of 2^(decomposition levels)
+    /// have a different subband and precinct layout from tile 0, so each block's
+    /// single-tile codestream must keep its own tile rectangle. Small odd-sized
+    /// tiles (here 3x3 and 5x5) make every interior tile hit this case.
+    #[test]
+    fn test_decode_block_small_tiles_not_aligned_to_resolution_grid() {
+        use crate::j2k::ffi::encode_with_geometry;
+        for (size, tile, num_resolutions) in [(12, 3, 2), (20, 5, 3)] {
+            let cs = encode_with_geometry(
+                (0, 0),
+                (size, size),
+                (0, 0),
+                (tile, tile),
+                &[(1, 1)],
+                num_resolutions,
+                origin_pattern,
+            );
+            let decoder = real_decoder(cs, size, size, (tile, tile));
+            let grid = size / tile;
+            for row in 0..grid {
+                for col in 0..grid {
+                    let block = decoder.decode_block(row, col, 0, None);
+                    let (data, shape) = block
+                        .unwrap_or_else(|e| panic!("{tile}x{tile} block ({row}, {col}): {e}"))
+                        .into_test_parts();
+                    assert_eq!(shape, [1, tile, tile]);
+                    let (bx, by) = (col * tile, row * tile);
+                    let expected: Vec<u8> = (by..by + tile)
+                        .flat_map(|y| (bx..bx + tile).map(move |x| origin_pattern(0, x, y)))
+                        .collect();
+                    assert_eq!(data, expected, "{tile}x{tile} block ({row}, {col})");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_decode_block_tile_grid_offset_from_image_origin_is_unsupported() {
         use crate::j2k::ffi::encode_with_geometry;
