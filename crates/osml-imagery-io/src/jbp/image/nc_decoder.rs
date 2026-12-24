@@ -730,6 +730,49 @@ impl BlockDecoder for UncompressedBlockDecoder {
         self.decode_raw_block(raw_data, actual_rows, actual_cols, bands)
     }
 
+    fn decode_band_at_offset(
+        &self,
+        offset: u64,
+        block_row: u32,
+        block_col: u32,
+        resolution_level: u32,
+    ) -> Result<DlTensor, CodecError> {
+        if resolution_level != 0 {
+            return Err(CodecError::InvalidBlockCoordinates(
+                block_row,
+                block_col,
+                resolution_level,
+            ));
+        }
+        if block_row >= self.nbpc || block_col >= self.nbpr {
+            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
+        }
+
+        // One band of the block, sized like `decode_block_at_offset`'s planes.
+        let (actual_rows, actual_cols) = self.actual_block_dimensions(block_row, block_col);
+        let bpp = self.bytes_per_pixel();
+        let band_size = (actual_rows as usize) * (actual_cols as usize) * bpp;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = start.saturating_add(band_size);
+        if end > self.image_data.len() {
+            return Err(CodecError::Decode(format!(
+                "Band offset {} + size {} exceeds image data length {}",
+                offset,
+                band_size,
+                self.image_data.len()
+            )));
+        }
+
+        let raw = self.image_data.try_slice(start..end)?;
+        let mut tensor = DlTensor::for_block([1, actual_rows, actual_cols], self.pixel_type())?;
+        swap_be_to_ne_into(
+            raw.as_bytes(),
+            tensor.as_mut_bytes()?,
+            swap_width(self.pvtype, bpp),
+        );
+        Ok(tensor)
+    }
+
     fn tile_index(&self) -> Option<TileIndex> {
         // IMODE=S stores every block of band 0, then every block of band 1, …
         // (MIL-STD-2500C Table A-3, IMODE), so each band of a block is its own

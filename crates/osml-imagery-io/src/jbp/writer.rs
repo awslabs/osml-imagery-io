@@ -1706,13 +1706,25 @@ impl JBPDatasetWriter {
                         let block_index = (block_row * grid_cols + block_col) as usize;
 
                         if provided_blocks.contains(&(block_row, block_col)) {
-                            // Record the offset where this block starts
-                            mask.block_offsets[block_index] = encoded_data.len() as u32;
-
                             // Get the tile data
                             let tile = assembler.get_output_tile(block_row, block_col)?;
                             let tile_data = tile.as_bytes()?;
                             let shape = tile.block_shape();
+
+                            // Record the offset where this block starts. Under IMODE=S
+                            // every band has its own record, band-major (JBP §5.13.4.6);
+                            // the block's bands are written as consecutive planes.
+                            let block_start = encoded_data.len() as u32;
+                            if imode == InterleaveMode::S {
+                                let blocks_per_band = (grid_rows * grid_cols) as usize;
+                                let plane = (shape[1] * shape[2]) as usize * bpp;
+                                for band in 0..shape[0] as usize {
+                                    mask.block_offsets[band * blocks_per_band + block_index] =
+                                        block_start + (band * plane) as u32;
+                                }
+                            } else {
+                                mask.block_offsets[block_index] = block_start;
+                            }
 
                             // NITF mandates big-endian for uncompressed multi-byte pixel data
                             // (JBP Section 4.6.2, requirement JBP-2021.2-013). Convert from
@@ -5207,6 +5219,62 @@ mod tests {
         let result = JBPDatasetWriter::validate_blocks_for_ic(&provider, "NM");
         assert!(result.is_ok());
         assert_eq!(result.unwrap().len(), 2);
+    }
+
+    /// A masked IMODE=S uncompressed image gets one block-mask record per band per
+    /// block, band-major (JBP §5.13.4.6), each pointing at that band's plane.
+    #[test]
+    fn masked_nc_imode_s_writes_per_band_block_records() {
+        use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
+        use crate::jbp::image::mask::{ImageDataMask, EMPTY_BLOCK_OFFSET};
+
+        // 8x8, 3 bands, 4x4 blocks (2x2 grid); only blocks (0,0) and (1,1) provided.
+        let config = MemoryImageConfig::new(8, 8)
+            .with_bands(3)
+            .with_block_size(4, 4);
+        let provider = BufferedImageAssetProvider::new("test", config);
+        let block = |seed: u8| -> Vec<u8> { (0..48).map(|i| seed.wrapping_add(i)).collect() };
+        provider.set_block_bytes(0, 0, &block(0)).unwrap();
+        provider.set_block_bytes(1, 1, &block(100)).unwrap();
+
+        let hints = EncodingHints {
+            imode: "S".to_string(),
+            ic: "NM".to_string(),
+            nppbh: 4,
+            nppbv: 4,
+            ..Default::default()
+        };
+        let props = ImageProperties {
+            nrows: 8,
+            ncols: 8,
+            nbands: 3,
+            irep: "MULTI".to_string(),
+            nppbh: 4,
+            nppbv: 4,
+            ..Default::default()
+        };
+        let data =
+            JBPDatasetWriter::encode_image_with_block_encoder(&provider, &hints, &props).unwrap();
+
+        let (mask, _) = ImageDataMask::parse(&data, 4, 3, InterleaveMode::S).unwrap();
+        assert_eq!(mask.block_offsets.len(), 12);
+        let pixels = &data[mask.image_data_offset as usize..];
+        for (block_index, seed) in [(0usize, Some(0u8)), (1, None), (2, None), (3, Some(100))] {
+            for band in 0..3usize {
+                let record = mask.block_offsets[band * 4 + block_index];
+                match seed {
+                    None => assert_eq!(record, EMPTY_BLOCK_OFFSET, "block {block_index}"),
+                    Some(seed) => {
+                        let start = record as usize;
+                        assert_eq!(
+                            &pixels[start..start + 16],
+                            &block(seed)[band * 16..band * 16 + 16],
+                            "block {block_index} band {band}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Test validate_blocks_for_ic works with various masked IC values

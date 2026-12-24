@@ -30,6 +30,7 @@ use crate::jbp::image::decoder::{create_block_decoder, BlockDecoder};
 use crate::jbp::image::facade::ImageSubheaderFacade;
 use crate::jbp::image::is_masked_ic;
 use crate::jbp::image::mask::ImageDataMask;
+use crate::jbp::image::types::InterleaveMode;
 use crate::jbp::metadata::JBPSegmentMetadataProvider;
 use crate::jbp::text::decode_and_normalize;
 use crate::jbp::types::{NitfFormat, SegmentLocation, SegmentType};
@@ -292,6 +293,122 @@ impl JBPImageAssetProvider {
         let subheader_bytes = self.subheader_bytes()?;
         ImageSubheaderFacade::from_bytes(subheader_bytes, &self.registry, self.format)
     }
+
+    /// Actual (edge-clipped) `(rows, cols)` of a block.
+    fn actual_block_dimensions(
+        subheader: &ImageSubheaderFacade<'_>,
+        block_row: u32,
+        block_col: u32,
+    ) -> Result<(u32, u32), CodecError> {
+        let nrows = subheader.nrows()?;
+        let ncols = subheader.ncols()?;
+        let nppbv = subheader.effective_nppbv()?;
+        let nppbh = subheader.effective_nppbh()?;
+        let rows = nppbv.min(nrows.saturating_sub(block_row * nppbv));
+        let cols = nppbh.min(ncols.saturating_sub(block_col * nppbh));
+        Ok((rows, cols))
+    }
+
+    /// The fill pixel for masked (absent) data: the mask's pad pixel value for
+    /// single-byte pixels, otherwise zero.
+    fn masked_fill_pixel(&self, mask: &ImageDataMask) -> Vec<u8> {
+        let mut fill_pixel = vec![0u8; self.pixel_value_type().bytes_per_pixel()];
+        if let Some(v) = mask.pad_pixel_value() {
+            if fill_pixel.len() == 1 {
+                fill_pixel[0] = v as u8;
+            }
+        }
+        fill_pixel
+    }
+
+    /// Synthesize a `band_count`-band block of fill for a masked (absent) block.
+    fn masked_fill_block(
+        &self,
+        mask: &ImageDataMask,
+        subheader: &ImageSubheaderFacade<'_>,
+        block_row: u32,
+        block_col: u32,
+        band_count: u32,
+    ) -> crate::Result<DlTensor> {
+        let (rows, cols) = Self::actual_block_dimensions(subheader, block_row, block_col)?;
+        DlTensor::filled_block(
+            [band_count, rows, cols],
+            self.pixel_value_type(),
+            &self.masked_fill_pixel(mask),
+        )
+    }
+
+    /// Read a block of a masked IMODE=S uncompressed image with a block table.
+    ///
+    /// Each band of each block has its own mask record (JBP §5.13.4.6): the band's
+    /// plane is read at IMDATOFF plus that record, or filled when the record marks
+    /// it absent (0xFFFFFFFF).
+    fn get_band_separated_masked_block(
+        &self,
+        mask: &ImageDataMask,
+        subheader: &ImageSubheaderFacade<'_>,
+        block_row: u32,
+        block_col: u32,
+        resolution_level: u32,
+        bands: Option<&[u32]>,
+    ) -> crate::Result<DlTensor> {
+        let nbpr = subheader.nbpr()?;
+        let nbpc = subheader.nbpc()?;
+        let num_bands = subheader.band_count()? as u32;
+        let selected = resolve_bands(bands.filter(|b| !b.is_empty()), num_bands)?;
+        let offsets: Vec<Option<u64>> = selected
+            .iter()
+            .map(|&band| {
+                mask.get_block_offset(block_row, block_col, nbpr, nbpc, band, InterleaveMode::S)
+            })
+            .collect();
+
+        if offsets.iter().all(Option::is_none) {
+            return self.masked_fill_block(
+                mask,
+                subheader,
+                block_row,
+                block_col,
+                selected.len() as u32,
+            );
+        }
+
+        let decoder = self.decoder()?;
+        if resolution_level >= decoder.num_resolution_levels() {
+            return Err(CodecError::InvalidBlockCoordinates(
+                block_row,
+                block_col,
+                resolution_level,
+            )
+            .into());
+        }
+
+        let (rows, cols) = Self::actual_block_dimensions(subheader, block_row, block_col)?;
+        let fill_pixel = self.masked_fill_pixel(mask);
+        let mut tensor =
+            DlTensor::for_block([selected.len() as u32, rows, cols], self.pixel_value_type())?;
+        let plane_len = rows as usize * cols as usize * fill_pixel.len();
+        let dst = tensor.as_mut_bytes()?;
+        for (plane, offset) in dst.chunks_exact_mut(plane_len).zip(offsets) {
+            match offset {
+                Some(offset) => {
+                    let band = decoder.decode_band_at_offset(
+                        mask.image_data_offset as u64 + offset,
+                        block_row,
+                        block_col,
+                        resolution_level,
+                    )?;
+                    plane.copy_from_slice(band.as_bytes()?);
+                }
+                None => {
+                    for pixel in plane.chunks_exact_mut(fill_pixel.len()) {
+                        pixel.copy_from_slice(&fill_pixel);
+                    }
+                }
+            }
+        }
+        Ok(tensor)
+    }
 }
 
 impl AssetMetadata for JBPImageAssetProvider {
@@ -355,10 +472,18 @@ impl ImageAssetProvider for JBPImageAssetProvider {
         if let Some(ref mask) = self.mask {
             let subheader = self.subheader()?;
             let nbpr = subheader.nbpr()?;
+            let nbpc = subheader.nbpc()?;
             let imode = subheader.imode()?;
 
-            // For masked images, check the mask (band 0 for non-IMODE=S)
-            return Ok(mask.has_block(block_row, block_col, nbpr, 0, imode));
+            // Under IMODE=S each band has its own record: the block has data if any
+            // band does. Other IMODEs have one record per block (band 0).
+            let num_bands = if imode == InterleaveMode::S {
+                subheader.band_count()? as u32
+            } else {
+                1
+            };
+            return Ok((0..num_bands)
+                .any(|band| mask.has_block(block_row, block_col, nbpr, nbpc, band, imode)));
         }
 
         // For non-masked images, delegate to decoder
@@ -390,44 +515,27 @@ impl ImageAssetProvider for JBPImageAssetProvider {
         if let Some(ref mask) = self.mask {
             let imode = subheader.imode()?;
 
-            if !mask.has_block(block_row, block_col, nbpr, 0, imode) {
-                // Synthesize fill data for masked (absent) block
-                let nrows = subheader.nrows()?;
-                let ncols = subheader.ncols()?;
-                let nppbv = subheader.effective_nppbv()?;
-                let nppbh = subheader.effective_nppbh()?;
+            // Masked IMODE=S uncompressed data with a block table: every band of a
+            // block has its own offset (BMRnBNDm, JBP §5.13.4.6), so read band by band.
+            if imode == InterleaveMode::S
+                && mask.block_mask_record_length != 0
+                && subheader.ic()? == "NM"
+            {
+                return self.get_band_separated_masked_block(
+                    mask,
+                    &subheader,
+                    block_row,
+                    block_col,
+                    resolution_level,
+                    bands,
+                );
+            }
+
+            if !mask.has_block(block_row, block_col, nbpr, nbpc, 0, imode) {
                 let num_bands = subheader.band_count()? as u32;
-                let pixel_type = self.pixel_value_type();
-
-                // Compute actual block dimensions (edge blocks may be smaller)
-                let start_row = block_row * nppbv;
-                let start_col = block_col * nppbh;
-                let actual_rows = if start_row + nppbv > nrows {
-                    nrows - start_row
-                } else {
-                    nppbv
-                };
-                let actual_cols = if start_col + nppbh > ncols {
-                    ncols - start_col
-                } else {
-                    nppbh
-                };
-
                 let band_count =
                     resolve_bands(bands.filter(|b| !b.is_empty()), num_bands)?.len() as u32;
-
-                // Fill with pad pixel value from mask table (single-byte pixels), or zero
-                let mut fill_pixel = vec![0u8; pixel_type.bytes_per_pixel()];
-                if let Some(v) = mask.pad_pixel_value() {
-                    if fill_pixel.len() == 1 {
-                        fill_pixel[0] = v as u8;
-                    }
-                }
-                return DlTensor::filled_block(
-                    [band_count, actual_rows, actual_cols],
-                    pixel_type,
-                    &fill_pixel,
-                );
+                return self.masked_fill_block(mask, &subheader, block_row, block_col, band_count);
             }
 
             // Block is present in mask — decode it
@@ -441,7 +549,8 @@ impl ImageAssetProvider for JBPImageAssetProvider {
                 .into());
             }
 
-            if let Some(block_offset) = mask.get_block_offset(block_row, block_col, nbpr, 0, imode)
+            if let Some(block_offset) =
+                mask.get_block_offset(block_row, block_col, nbpr, nbpc, 0, imode)
             {
                 let actual_offset = (mask.image_data_offset as u64) + block_offset;
                 return decoder
@@ -1674,6 +1783,130 @@ mod tests {
     fn pad_only_mask_imdatoff_beyond_data_is_an_error() {
         let provider = pad_only_mask_provider(b'B', Some(1_000_000));
         assert!(provider.get_block(0, 0, 0, None).is_err());
+    }
+
+    // Masked NC (IC=NM), IMODE=S, with a block table: one record per band per
+    // block, band-major (JBP §5.13.4.6), so a block's band planes need not be
+    // contiguous and each band can be masked on its own.
+
+    /// Pad pixel code of [`imode_s_block_mask_provider`].
+    const IMODE_S_PAD: u8 = 0xEE;
+    /// (band, block index) left out of [`imode_s_block_mask_provider`]'s data.
+    const IMODE_S_MASKED: (u32, u32) = (1, 1);
+
+    /// 8x8, 3 bands, 4x4 blocks (2x2 grid), every pixel distinct
+    /// ([`pad_only_mask_pixel`]). Band planes are stored in reverse (band, block)
+    /// order, and band 1 of block (0, 1) is not stored at all.
+    fn imode_s_block_mask_provider() -> JBPImageAssetProvider {
+        let spec = ImageSegmentSpec {
+            nbands: 3,
+            ..pad_only_mask_spec(b'S')
+        };
+        let blocks = spec.nbpr * spec.nbpc;
+        let records = blocks * spec.nbands;
+        // IMDATOFF(4) + BMRLNTH(2) + TMRLNTH(2) + TPXCDLNTH(2) + TPXCD(1) + BMR records
+        let header_len = 11 + 4 * records;
+
+        let mut planes = Vec::new();
+        let mut offsets = vec![0xFFFF_FFFFu32; records as usize];
+        for band in (0..spec.nbands).rev() {
+            for block in (0..blocks).rev() {
+                if (band, block) == IMODE_S_MASKED {
+                    continue;
+                }
+                offsets[(band * blocks + block) as usize] = planes.len() as u32;
+                let (br, bc) = (block / spec.nbpr, block % spec.nbpr);
+                for r in 0..spec.nppbv {
+                    planes.extend((0..spec.nppbh).map(|c| {
+                        pad_only_mask_pixel(band, br * spec.nppbv + r, bc * spec.nppbh + c)
+                    }));
+                }
+            }
+        }
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&header_len.to_be_bytes()); // IMDATOFF
+        data.extend_from_slice(&4u16.to_be_bytes()); // BMRLNTH
+        data.extend_from_slice(&0u16.to_be_bytes()); // TMRLNTH: no pad pixel mask
+        data.extend_from_slice(&8u16.to_be_bytes()); // TPXCDLNTH
+        data.push(IMODE_S_PAD); // TPXCD
+        for offset in offsets {
+            data.extend_from_slice(&offset.to_be_bytes());
+        }
+        assert_eq!(data.len() as u32, header_len);
+        data.extend_from_slice(&planes);
+
+        let (file_data, subheader_len, image_data_len) = build_image_segment(&spec, data);
+        let metadata = create_test_metadata(create_test_definition());
+        let location = SegmentLocation::new(0, subheader_len, subheader_len, image_data_len);
+        JBPImageAssetProvider::new(
+            "image:0".to_string(),
+            "Test Image".to_string(),
+            "A test image segment".to_string(),
+            vec![crate::Role::DATA],
+            location,
+            file_data,
+            metadata,
+            create_test_registry(),
+            test_format(),
+        )
+        .unwrap()
+    }
+
+    /// Expected 4x4 plane of `band` in block (`br`, `bc`) of the IMODE=S fixture.
+    fn imode_s_expected_plane(band: u32, br: u32, bc: u32) -> Vec<u8> {
+        if (band, br * 2 + bc) == IMODE_S_MASKED {
+            return vec![IMODE_S_PAD; 16];
+        }
+        (0..4)
+            .flat_map(|r| (0..4).map(move |c| pad_only_mask_pixel(band, br * 4 + r, bc * 4 + c)))
+            .collect()
+    }
+
+    #[test]
+    fn masked_imode_s_reads_each_band_at_its_own_offset() {
+        let provider = imode_s_block_mask_provider();
+        for br in 0..2 {
+            for bc in 0..2 {
+                assert!(provider.has_block(br, bc, 0).unwrap());
+                let (bytes, shape) = provider
+                    .get_block(br, bc, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                assert_eq!(shape, [3, 4, 4]);
+                let expected: Vec<u8> = (0..3)
+                    .flat_map(|b| imode_s_expected_plane(b, br, bc))
+                    .collect();
+                assert_eq!(bytes, expected, "block ({br}, {bc})");
+            }
+        }
+    }
+
+    #[test]
+    fn masked_imode_s_band_subset_returns_the_selected_planes() {
+        let provider = imode_s_block_mask_provider();
+        for bands in [vec![2u32], vec![1], vec![2, 0], vec![1, 2]] {
+            for br in 0..2 {
+                for bc in 0..2 {
+                    let (bytes, shape) = provider
+                        .get_block(br, bc, 0, Some(&bands))
+                        .unwrap()
+                        .into_test_parts();
+                    assert_eq!(shape, [bands.len() as u32, 4, 4]);
+                    let expected: Vec<u8> = bands
+                        .iter()
+                        .flat_map(|&b| imode_s_expected_plane(b, br, bc))
+                        .collect();
+                    assert_eq!(bytes, expected, "bands {bands:?} block ({br}, {bc})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_imode_s_band_out_of_range_is_an_error() {
+        let provider = imode_s_block_mask_provider();
+        assert!(provider.get_block(0, 0, 0, Some(&[3])).is_err());
     }
 
     // Remote-backing tests: the slice-first conversion must work over a `Remote`
