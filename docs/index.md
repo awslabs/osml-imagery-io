@@ -21,7 +21,7 @@ integration with the latest ML frameworks and data science environments.
 
 | Format | Read | Write | Details |
 |--------|------|-------|---------|
-| NITF 2.1 / NSIF 1.0 | Yes | Yes | NC, NM, C8, M8, CD, MD, C3, M3, I1 compression; all IMODE variants |
+| NITF 2.1 / NSIF 1.0 and 01.01 | Yes | Yes | NC, NM, C8, M8, CD, MD, C3, M3, I1 compression; all IMODE variants |
 | TIFF / GeoTIFF / COG | Yes | Yes | Uncompressed, Deflate, LZW; configurable tiling; OGC GeoTIFF 1.1 |
 | DTED | Yes | Yes | Levels 0–5; `.dt0`–`.dt5`, `.avg`, `.min`, `.max` extensions |
 | JPEG 2000 | Yes | Yes | Standalone JP2 files |

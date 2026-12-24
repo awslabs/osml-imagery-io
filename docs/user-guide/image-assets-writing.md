@@ -33,7 +33,7 @@ detail.
 
 ## Choosing the Output Format
 
-This library supports writing imagery in multiple formats. NITF 2.1, NSIF 1.0,
+This library supports writing imagery in multiple formats. NITF 2.1, NSIF,
 GeoTIFF, PNG, JPEG 2000, and JPEG are supported. You can either specify the format
 explicitly or let `IO.open` auto-detect it from the file extension:
 
@@ -64,12 +64,21 @@ Accepted format strings and auto-detected extensions:
 | Format string | Output | Auto-detected extensions |
 |---------------|--------|--------------------------|
 | `"nitf"`, `"nitf21"`, `"nitf2.1"` | NITF 2.1 | `.ntf`, `.nitf` |
-| `"nsif"`, `"nsif10"`, `"nsif1.0"` | NSIF 1.0 | `.nsf`, `.nsif` |
+| `"nsif"` | NSIF 01.01, or the version in `FVER` (see below) | `.nsf`, `.nsif` |
+| `"nsif10"`, `"nsif1.0"` | NSIF 1.0 (`NSIF01.00`) | — |
+| `"nsif11"`, `"nsif1.1"` | NSIF 01.01 (`NSIF01.01`) | — |
 | `"tiff"`, `"tif"`, `"geotiff"`, `"gtiff"` | GeoTIFF | `.tif`, `.tiff`, `.gtif`, `.gtiff` |
 | `"png"` | PNG | `.png` |
 | `"j2k"`, `"jp2"` | JPEG 2000 | `.j2k`, `.jp2` |
 | `"jpeg"`, `"jpg"` | JPEG | `.jpg`, `.jpeg` |
 | `"dted"`, `"dt0"`–`"dt5"` | DTED | `.dt0`–`.dt5`, `.avg`, `.min`, `.max` |
+
+`"nsif"` (and the `.nsf`/`.nsif` extensions) writes the NSIF version JBP-2024.1
+profiles, `NSIF01.01`, unless the dataset metadata's `FVER` is `"01.00"` or `"01.01"`.
+Copying an NSIF file (setting `writer.metadata` to the source's metadata) therefore
+keeps the source's version. The version-named strings always write the version they
+name, ignoring any `FVER` in the metadata: use `"nsif10"` to write NSIF 1.0 and
+`"nsif11"` to write NSIF 01.01 regardless of the source.
 
 For reading, `IO.open` auto-detects the format from the file extension or from magic
 bytes in the file header. You can also override detection with the `format` parameter.

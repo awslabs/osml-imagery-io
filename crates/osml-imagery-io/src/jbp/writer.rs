@@ -607,7 +607,7 @@ pub struct JBPDatasetWriter {
     /// runtime contention because the `DatasetWriter` methods only ever take
     /// `&mut self`.
     output: Mutex<Option<Box<dyn Write + Send>>>,
-    /// Output format (NITF 2.1 or NSIF 1.0)
+    /// Output format (NITF 2.1, or the NSIF version written when the file metadata names none)
     format: NitfFormat,
     /// Queued assets in order of addition
     assets: Vec<QueuedAsset>,
@@ -622,6 +622,9 @@ pub struct JBPDatasetWriter {
     /// When true, enforce strict spec-compliant encoding validation for TRE fields.
     /// When false (default), numeric fields accept any printable ASCII.
     strict_encoding: bool,
+    /// When true, always write `format`'s FHDR/FVER; when false (default), an
+    /// NSIF writer follows the file metadata's FVER (see `written_format`).
+    pinned_version: bool,
 }
 
 impl JBPDatasetWriter {
@@ -650,7 +653,7 @@ impl JBPDatasetWriter {
     ///
     /// # Arguments
     /// * `path` - Output file path
-    /// * `format` - NITF format variant (NITF 2.1 or NSIF 1.0)
+    /// * `format` - NITF format variant (NITF 2.1 or an NSIF version; see `written_format`)
     ///
     /// # Returns
     /// A new `JBPDatasetWriter` ready to accept assets.
@@ -672,7 +675,7 @@ impl JBPDatasetWriter {
     ///
     /// # Arguments
     /// * `output` - Output writer to receive the assembled NITF bytes
-    /// * `format` - NITF format variant (NITF 2.1 or NSIF 1.0)
+    /// * `format` - NITF format variant (NITF 2.1 or an NSIF version; see `written_format`)
     #[cfg(test)]
     pub fn new_with_output(
         output: Box<dyn Write + Send>,
@@ -687,6 +690,7 @@ impl JBPDatasetWriter {
             closed: false,
             registry: None,
             strict_encoding: false,
+            pinned_version: false,
         })
     }
 
@@ -701,7 +705,7 @@ impl JBPDatasetWriter {
     ///
     /// # Arguments
     /// * `path` - Output file path
-    /// * `format` - NITF format variant (NITF 2.1 or NSIF 1.0)
+    /// * `format` - NITF format variant (NITF 2.1 or an NSIF version; see `written_format`)
     /// * `registry` - Structure registry containing TRE definitions
     ///
     /// # Returns
@@ -725,7 +729,7 @@ impl JBPDatasetWriter {
     ///
     /// # Arguments
     /// * `output` - Output writer to receive the assembled NITF bytes
-    /// * `format` - NITF format variant (NITF 2.1 or NSIF 1.0)
+    /// * `format` - NITF format variant (NITF 2.1 or an NSIF version; see `written_format`)
     /// * `registry` - Structure registry containing TRE definitions
     pub fn new_with_output_and_registry(
         output: Box<dyn Write + Send>,
@@ -741,6 +745,7 @@ impl JBPDatasetWriter {
             closed: false,
             registry: Some(registry),
             strict_encoding: false,
+            pinned_version: false,
         })
     }
 
@@ -853,6 +858,30 @@ impl JBPDatasetWriter {
         (fits, overflow)
     }
 
+    /// Always write this writer's own FHDR/FVER, ignoring the file metadata's
+    /// `FVER`. Used when the caller named the NSIF version explicitly.
+    pub fn pin_version(mut self) -> Self {
+        self.pinned_version = true;
+        self
+    }
+
+    /// The format whose FHDR/FVER the file header carries.
+    ///
+    /// An NSIF writer writes the NSIF version the file metadata's `FVER` names
+    /// (`01.00` or `01.01`), so copying an NSIF file keeps its version; with no
+    /// such `FVER`, or when the version is pinned, it writes its own version. A
+    /// NITF writer always writes `NITF02.10`.
+    fn written_format(&self) -> NitfFormat {
+        if self.pinned_version || !self.format.is_nsif() {
+            return self.format;
+        }
+        self.file_metadata
+            .as_ref()
+            .and_then(|m| m.get_value("FVER"))
+            .and_then(|v| v.as_str().and_then(NitfFormat::nsif_from_fver))
+            .unwrap_or(self.format)
+    }
+
     /// Registry name of the definition for a container kind.
     ///
     /// Used to answer "is this metadata key a declared header field?" when
@@ -860,9 +889,10 @@ impl JBPDatasetWriter {
     /// so only the file header has a format-specific name.
     fn container_definition_name(&self, kind: ContainerKind) -> &'static str {
         match kind {
-            ContainerKind::FileHeader => match self.format {
+            ContainerKind::FileHeader => match self.written_format() {
                 NitfFormat::Nsif10 => "nsif_01.00_file_header",
-                NitfFormat::Nitf21 => "nitf_02.10_file_header",
+                // JBP Table 5.11-1 is the file header of both NITF 02.10 and NSIF 01.01.
+                NitfFormat::Nitf21 | NitfFormat::Nsif11 => "nitf_02.10_file_header",
             },
             ContainerKind::ImageSubheader => "nitf_02.10_image_subheader",
         }
@@ -2526,9 +2556,9 @@ impl JBPDatasetWriter {
             .map(|m| m.entries(None))
             .unwrap_or_else(|| empty_map.clone());
 
-        // Magic number
+        // Magic number (FHDR + FVER)
         writer
-            .write_all(self.format.magic().as_bytes())
+            .write_all(self.written_format().magic().as_bytes())
             .map_err(|e| JBPError::IoError { source: e })?;
 
         // CLEVEL (2)
@@ -4795,6 +4825,65 @@ mod tests {
     #[test]
     fn file_header_tres_round_trip_nsif10() {
         round_trip_file_header_tres(NitfFormat::Nsif10, "round_trip.nsif");
+    }
+
+    #[test]
+    fn file_header_tres_round_trip_nsif11() {
+        round_trip_file_header_tres(NitfFormat::Nsif11, "round_trip.nsif");
+    }
+
+    /// The FHDR + FVER a writer for `format` emits when the file metadata
+    /// carries `fver` (or no FVER at all).
+    fn written_magic(format: NitfFormat, fver: Option<&str>) -> Vec<u8> {
+        use crate::buffered::BufferedMetadataProvider;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("magic.nsif");
+        let file_metadata = fver.map(|fver| {
+            let metadata = BufferedMetadataProvider::new();
+            metadata.set("FVER", serde_json::json!(fver));
+            Arc::new(metadata) as Arc<dyn MetadataProvider>
+        });
+        let bytes = write_with_format_and_file_metadata(&path, format, file_metadata);
+        bytes[..9].to_vec()
+    }
+
+    #[test]
+    fn nsif_writer_defaults_to_its_own_version() {
+        assert_eq!(written_magic(NitfFormat::Nsif11, None), b"NSIF01.01");
+        assert_eq!(written_magic(NitfFormat::Nsif10, None), b"NSIF01.00");
+    }
+
+    /// A copy of an NSIF file carries the source FVER in its file metadata, and
+    /// the writer keeps that version.
+    #[test]
+    fn nsif_writer_keeps_the_metadata_nsif_version() {
+        assert_eq!(
+            written_magic(NitfFormat::Nsif11, Some("01.00")),
+            b"NSIF01.00"
+        );
+        assert_eq!(
+            written_magic(NitfFormat::Nsif10, Some("01.01")),
+            b"NSIF01.01"
+        );
+    }
+
+    /// An FVER that names no NSIF version (a NITF source, or garbage) leaves the
+    /// writer's own version, and a NITF writer ignores FVER entirely.
+    #[test]
+    fn writer_ignores_an_fver_of_another_format() {
+        assert_eq!(
+            written_magic(NitfFormat::Nsif11, Some("02.10")),
+            b"NSIF01.01"
+        );
+        assert_eq!(
+            written_magic(NitfFormat::Nsif11, Some("99.99")),
+            b"NSIF01.01"
+        );
+        assert_eq!(
+            written_magic(NitfFormat::Nitf21, Some("01.00")),
+            b"NITF02.10"
+        );
     }
 
     /// ECS-A header fields hold one character per byte (JBP §4.6.3.1). A file

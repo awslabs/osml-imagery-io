@@ -96,7 +96,7 @@ and integrate with the broader cloud-native geospatial ecosystem.
 
 | Format | Read | Write | Notes |
 |--------|------|-------|-------|
-| NITF 2.1 / NSIF 1.0 (JBP) | ✅ | ✅ | Primary implementation |
+| NITF 2.1 / NSIF 1.0 and 01.01 (JBP) | ✅ | ✅ | Primary implementation |
 | NITF 2.0 | 🚧 | ❌ | In progress; legacy format |
 | TIFF | ✅ | ✅ | Tiled and stripped layouts; includes BigTIFF, GeoTIFF metadata, and COG support |
 | PNG | ✅ | ✅ | Lossless; Deflate compression |
@@ -160,7 +160,7 @@ The library is built against the following specifications:
 
 Maintained by the [NSG Standards Registry (NGA)](https://nsgreg.nga.mil/):
 
-- **Joint BIIF Profile (JBP) v2024.1** — NITF 2.0 / 2.1 / NSIF 1.0 file format
+- **Joint BIIF Profile (JBP) v2024.1** — NITF 2.0 / 2.1 / NSIF 1.0 / NSIF 01.01 file format
 - **STDI-0002 v2024.1** — Tagged Record Extension (TRE) and Data Extension Segment (DES) definitions
 - **NGA SICD v1.3.0** — Sensor Independent Complex Data (SAR complex imagery)
 - **NGA SIDD v3.0** — Sensor Independent Derived Data (SAR derived products)
