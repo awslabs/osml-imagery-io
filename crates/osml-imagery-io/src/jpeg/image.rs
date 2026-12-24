@@ -174,8 +174,11 @@ impl ImageAssetProvider for JPEGImageAssetProvider {
         // fetches the codestream instead of tripping the slice-before-view guard.
         let decompressor = TjDecompressor::new()?;
         let codestream = self.source_data.try_slice(0..self.source_data.len())?;
-        let interleaved =
-            decompressor.decompress(codestream.as_bytes(), self.num_bands as usize)?;
+        // A libjpeg warning (a recoverable stream defect) still yields the whole
+        // image; the block reader has no channel to report it on.
+        let interleaved = decompressor
+            .decompress(codestream.as_bytes(), self.num_bands as usize)?
+            .pixels;
 
         // Convert pixel-interleaved to BSQ, selecting bands, straight into the tensor.
         let requested_bands = resolve_bands(bands, self.num_bands)?;

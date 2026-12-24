@@ -1206,6 +1206,9 @@ pub const TJCS_GRAY: TJCS = 2;
 pub const TJCS_CMYK: TJCS = 3;
 pub const TJCS_YCCK: TJCS = 4;
 pub type TJCS = ::core::ffi::c_uint;
+pub const TJERR_WARNING: TJERR = 0;
+pub const TJERR_FATAL: TJERR = 1;
+pub type TJERR = ::core::ffi::c_uint;
 pub type tjhandle = *mut ::core::ffi::c_void;
 extern "C" {
     pub fn tjDestroy(handle: tjhandle) -> ::core::ffi::c_int;
@@ -1257,6 +1260,9 @@ extern "C" {
         jpegSubsamp: *mut ::core::ffi::c_int,
         jpegColorspace: *mut ::core::ffi::c_int,
     ) -> ::core::ffi::c_int;
+}
+extern "C" {
+    pub fn tjGetErrorCode(handle: tjhandle) -> ::core::ffi::c_int;
 }
 extern "C" {
     pub fn tjGetErrorStr2(handle: tjhandle) -> *mut ::core::ffi::c_char;

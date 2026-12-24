@@ -910,7 +910,9 @@ mod tests {
             assert!(!jpeg_data.is_empty());
 
             // Decompress and verify
-            let decoded = decompress_8bit(&jpeg_data, width, height, 1).unwrap();
+            let decoded = decompress_8bit(&jpeg_data, width, height, 1)
+                .unwrap()
+                .pixels;
             assert_eq!(decoded.len(), src.len());
 
             // JPEG is lossy, values should be close but not exact
@@ -955,7 +957,9 @@ mod tests {
             assert!(!jpeg_data.is_empty());
 
             // Decompress (returns pixel-interleaved)
-            let decoded = decompress_8bit(&jpeg_data, width, height, 3).unwrap();
+            let decoded = decompress_8bit(&jpeg_data, width, height, 3)
+                .unwrap()
+                .pixels;
             assert_eq!(decoded.len(), num_pixels * 3);
         }
 
@@ -990,7 +994,9 @@ mod tests {
             assert!(!jpeg_data.is_empty());
 
             // Decompress (turbojpeg handles YCbCr to RGB conversion)
-            let decoded = decompress_8bit(&jpeg_data, width, height, 3).unwrap();
+            let decoded = decompress_8bit(&jpeg_data, width, height, 3)
+                .unwrap()
+                .pixels;
             assert_eq!(decoded.len(), num_pixels * 3);
         }
 
