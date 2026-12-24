@@ -451,7 +451,16 @@ image_meta["ISREL"] = "USA"
 # Image category and coordinate representation
 image_meta["ICAT"] = "SAR"
 image_meta["ICORDS"] = "G"
+
+# Image comments: a list of up to 9 strings, one 80-character ICOM each
+image_meta["ICOM"] = ["Collected at dawn", "Cloud cover 10%"]
 ```
+
+Image comments use the shape the reader returns: `ICOM` is a list of
+strings, and `NICOM` is written as the length of that list (any `NICOM` value
+in the metadata is ignored). Each comment is an ECS-A text field, padded or
+truncated to 80 bytes. More than 9 comments, or an `ICOM` value that is not a
+list of strings, raises `ValueError`.
 
 Fields derived from the image data itself — `NROWS`, `NCOLS`, `PVTYPE`,
 `IREP`, `NBPP`, `ABPP`, `NBANDS`, and blocking parameters — are always
