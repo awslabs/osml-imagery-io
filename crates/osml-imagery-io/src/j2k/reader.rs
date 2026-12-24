@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::error::CodecError;
 use crate::j2k::codec::J2KCodec;
 use crate::j2k::image::J2KImageAssetProvider;
-use crate::j2k::markers::{main_header_extent, parse_main_header, MainHeaderExtent};
+use crate::j2k::markers::{main_header_extent, parse_main_header, MainHeaderExtent, SizGeometry};
 use crate::j2k::metadata::J2KMetadataProvider;
 use crate::j2k::{J2K_SOC, JP2_SIGNATURE};
 use crate::owned_buffer::OwnedBuffer;
@@ -160,6 +160,15 @@ impl J2KDatasetReader {
         // Get tile info and resolution levels from codec (header-only parses)
         let (tile_width, tile_height, num_tiles_x, num_tiles_y) =
             codec.get_tile_info(codestream)?;
+
+        // Decoded tiles come back on the finest component grid, which differs
+        // from the reference grid when every component is sub-sampled (for
+        // example a single XRsiz=2 component). Report the image and block size
+        // on that grid so they agree with the blocks.
+        let ((width, height), (tile_width, tile_height)) = match SizGeometry::parse(codestream) {
+            Ok(geometry) => (geometry.output_size(), geometry.output_tile_size()),
+            Err(_) => ((siz.width, siz.height), (tile_width, tile_height)),
+        };
         let num_resolution_levels = codec.get_resolution_levels(codestream)?;
 
         // Determine pixel type from SIZ marker info
@@ -167,8 +176,8 @@ impl J2KDatasetReader {
 
         // Build metadata entries
         let mut entries = HashMap::new();
-        entries.insert("width".to_string(), json!(siz.width));
-        entries.insert("height".to_string(), json!(siz.height));
+        entries.insert("width".to_string(), json!(width));
+        entries.insert("height".to_string(), json!(height));
         entries.insert("num_components".to_string(), json!(siz.num_components));
         entries.insert(
             "bits_per_component".to_string(),
@@ -198,8 +207,8 @@ impl J2KDatasetReader {
 
         let image_asset = J2KImageAssetProvider::new(
             "image:0".to_string(),
-            siz.width,
-            siz.height,
+            width,
+            height,
             siz.num_components,
             pixel_type,
             siz.bits_per_component,
@@ -1142,5 +1151,92 @@ mod tests {
         let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(data, pixels);
+    }
+
+    /// Test pattern at absolute component coordinates `(i, j)`.
+    fn origin_pattern(c: usize, i: u32, j: u32) -> u8 {
+        ((i * 7 + j * 13 + c as u32 * 61) % 251) as u8
+    }
+
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn test_nonzero_origin_tiles_read_as_blocks() {
+        use crate::j2k::ffi::encode_with_geometry;
+        // Image area [5, 45) x [3, 40) with 16x16 tiles from the image origin.
+        let cs = encode_with_geometry(
+            (5, 3),
+            (45, 40),
+            (5, 3),
+            (16, 16),
+            &[(1, 1)],
+            2,
+            origin_pattern,
+        );
+        let reader = J2KDatasetReader::from_buffer(OwnedBuffer::from_vec(cs)).unwrap();
+        let asset = reader.get_asset("image:0").unwrap();
+        let image = asset.as_image().unwrap();
+        assert_eq!((image.num_columns(), image.num_rows()), (40, 37));
+        for (row, col) in [(0, 0), (1, 2), (2, 2)] {
+            let (data, shape) = image
+                .get_block(row, col, 0, None)
+                .unwrap()
+                .into_test_parts();
+            let (bx, by) = (col * 16, row * 16);
+            let (w, h) = ((40 - bx).min(16), (37 - by).min(16));
+            assert_eq!(shape, [1, h, w]);
+            let expected: Vec<u8> = (by..by + h)
+                .flat_map(|y| (bx..bx + w).map(move |x| origin_pattern(0, x + 5, y + 3)))
+                .collect();
+            assert_eq!(data, expected, "block ({row}, {col})");
+        }
+    }
+
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn test_tile_grid_offset_from_image_origin_is_unsupported() {
+        use crate::j2k::ffi::encode_with_geometry;
+        // Tile grid from (8, 2), image from (17, 12): the first tiles are clipped,
+        // so tile (r, c) is not block (r, c).
+        let cs = encode_with_geometry(
+            (17, 12),
+            (60, 50),
+            (8, 2),
+            (13, 11),
+            &[(1, 1)],
+            2,
+            origin_pattern,
+        );
+        let reader = J2KDatasetReader::from_buffer(OwnedBuffer::from_vec(cs)).unwrap();
+        let asset = reader.get_asset("image:0").unwrap();
+        let image = asset.as_image().unwrap();
+        let err = CodecError::from(image.get_block(0, 0, 0, None).unwrap_err());
+        assert!(matches!(err, CodecError::Unsupported(_)), "{err:?}");
+    }
+
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn test_subsampled_only_component_sets_image_size() {
+        use crate::j2k::ffi::encode_with_geometry;
+        // One XRsiz=2 component over [5, 27): the image is ceil(27/2) - ceil(5/2)
+        // = 11 samples wide, not the 22-column reference area.
+        let cs = encode_with_geometry(
+            (5, 28),
+            (27, 47),
+            (1, 1),
+            (27, 47),
+            &[(2, 1)],
+            2,
+            origin_pattern,
+        );
+        let reader = J2KDatasetReader::from_buffer(OwnedBuffer::from_vec(cs)).unwrap();
+        let asset = reader.get_asset("image:0").unwrap();
+        let image = asset.as_image().unwrap();
+        assert_eq!((image.num_columns(), image.num_rows()), (11, 19));
+        let (data, shape) = image.get_block(0, 0, 0, None).unwrap().into_test_parts();
+        assert_eq!(shape, [1, 19, 11]);
+        let expected: Vec<u8> = (28..47)
+            .flat_map(|j| (3..14).map(move |i| origin_pattern(0, i, j)))
+            .collect();
+        assert_eq!(data, expected);
     }
 }

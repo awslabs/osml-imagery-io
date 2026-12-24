@@ -217,9 +217,25 @@ The [VirtualiZarr parsers](zarr-codecs.md) build on `tile_index()` and
 
 When a JPEG 2000 codestream contains components with non-uniform sub-sampling factors
 (XRsiz/YRsiz > 1, as in YCbCr 4:2:0 or 4:2:2 imagery), the library automatically
-upsamples all components to the reference grid using nearest-neighbor interpolation.
+upsamples all components to the grid of the finest-sampled component using
+nearest-neighbor interpolation: each output sample takes the component sample at or
+before its position on the reference grid. When every component is sub-sampled (for
+example a single component with XRsiz=2), the image size and block size are reported
+on that component's grid, not the reference grid.
 The returned block always has uniform dimensions across all bands. This means sub-sampled
 components are spatially replicated — not interpolated with a reconstruction filter — which
 introduces blocky artifacts and does not preserve the native resolution of individual
 components. For scientific workflows that require access to components at their native
 sampling rate, this behavior is lossy and may not be acceptable.
+
+### JPEG 2000 Tile Grids Offset From the Image Origin
+
+JPEG 2000 tiles are read as blocks, so tile `(row, col)` must be block `(row, col)` of a
+uniform grid that starts at the image's first pixel. A non-zero image origin
+(XOsiz/YOsiz) is supported when the tile grid starts at the same point
+(XTOsiz = XOsiz, YTOsiz = YOsiz) or when a single tile spans that axis; when every
+component is sub-sampled, multiple tiles must also have a size that is a multiple of
+that sub-sampling. A tile grid that
+starts before the image origin and has more than one tile along that axis makes the
+first tiles narrower than the rest; `get_block` raises an `Unsupported` error for such
+images rather than returning shifted pixels.

@@ -23,7 +23,7 @@ use crate::tensor::{select_bands, DlTensor};
 
 use crate::j2k::markers::{
     build_minimal_codestream_from_parts, main_header_extent, parse_main_header, scan_sot_markers,
-    MainHeaderExtent, TilePartOffsetTable,
+    MainHeaderExtent, SizGeometry, TilePartOffsetTable,
 };
 use crate::j2k::{J2KCodec, J2KDecodeParams};
 
@@ -439,6 +439,15 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
 
         // Decode the specific tile
         let result = if let Some(decode_header) = &self.decode_header {
+            // Block (r, c) is tile (r, c) only when the tile grid starts at the
+            // image origin (or has a single tile along an axis); otherwise the
+            // first tile is narrower than NPPBH/NPPBV and the blocks shift.
+            // (An unparseable SIZ is left for the codec to reject.)
+            if let Ok(geometry) = SizGeometry::parse(decode_header) {
+                if !geometry.tiles_form_block_grid() {
+                    return Err(geometry.block_grid_unsupported());
+                }
+            }
             // Non-masked path: construct a minimal single-tile codestream from just
             // this tile's byte ranges. `ensure_tile_part_table` gives the per-tile
             // (offset, length) ranges from TLM (no scan) or a one-time SOT scan;
@@ -1445,5 +1454,81 @@ mod tests {
         let (data, shape) = result.unwrap().into_test_parts();
         assert_eq!(shape, [1, 64, 64]);
         assert_eq!(data.len(), (64 * 64));
+    }
+
+    /// A non-masked decoder over a real codestream, as `new` builds it.
+    fn real_decoder(cs: Vec<u8>, nrows: u32, ncols: u32, nppb: (u32, u32)) -> Jpeg2000BlockDecoder {
+        let header = parse_main_header(&cs).unwrap();
+        Jpeg2000BlockDecoder {
+            codestream: OwnedBuffer::from_vec(cs),
+            nrows,
+            ncols,
+            nppbh: nppb.0,
+            nppbv: nppb.1,
+            nbands: 1,
+            nbpp: 8,
+            pvtype: PixelValueType::UnsignedInt,
+            is_masked: false,
+            comrat: None,
+            codec: crate::j2k::get_j2k_codec(),
+            num_resolution_levels: OnceLock::new(),
+            tile_info: OnceLock::new(),
+            decode_header: Some(header.decode_header),
+            first_sot_offset: Some(header.first_sot_offset),
+            tile_part_table: OnceLock::new(),
+        }
+    }
+
+    fn origin_pattern(_c: usize, i: u32, j: u32) -> u8 {
+        ((i * 7 + j * 13) % 251) as u8
+    }
+
+    #[test]
+    fn test_decode_block_with_nonzero_image_origin() {
+        use crate::j2k::ffi::encode_with_geometry;
+        // Image area [5, 45) x [3, 40), 16x16 tiles from the image origin: every
+        // block is its tile, including the clipped right and bottom edges.
+        let cs = encode_with_geometry(
+            (5, 3),
+            (45, 40),
+            (5, 3),
+            (16, 16),
+            &[(1, 1)],
+            2,
+            origin_pattern,
+        );
+        let decoder = real_decoder(cs, 37, 40, (16, 16));
+        for row in 0..3 {
+            for col in 0..3 {
+                let (data, shape) = decoder
+                    .decode_block(row, col, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                let (bx, by) = (col * 16, row * 16);
+                let (w, h) = ((40 - bx).min(16), (37 - by).min(16));
+                assert_eq!(shape, [1, h, w]);
+                let expected: Vec<u8> = (by..by + h)
+                    .flat_map(|y| (bx..bx + w).map(move |x| origin_pattern(0, x + 5, y + 3)))
+                    .collect();
+                assert_eq!(data, expected, "block ({row}, {col})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_block_tile_grid_offset_from_image_origin_is_unsupported() {
+        use crate::j2k::ffi::encode_with_geometry;
+        let cs = encode_with_geometry(
+            (17, 12),
+            (60, 50),
+            (8, 2),
+            (13, 11),
+            &[(1, 1)],
+            2,
+            origin_pattern,
+        );
+        let decoder = real_decoder(cs, 38, 43, (13, 11));
+        let err = decoder.decode_block(0, 0, 0, None).unwrap_err();
+        assert!(matches!(err, CodecError::Unsupported(_)), "{err:?}");
     }
 }

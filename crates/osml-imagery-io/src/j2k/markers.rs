@@ -471,47 +471,176 @@ fn extract_isot(tile_part: &[u8]) -> Option<u16> {
     }
 }
 
-/// Width and height of tile `isot`, or `None` if the SIZ values describe no such
-/// tile. Tiles are numbered in raster order; tile `(p, q)` spans
-/// `max(XOsiz, p·XTsiz) .. min(Xsiz, (p+1)·XTsiz)` with the tile grid origin at
-/// the image origin, as [`rewrite_siz_for_tile`] assumes.
-fn tile_extent(
-    isot: u16,
-    xsiz: u32,
-    ysiz: u32,
-    xosiz: u32,
-    yosiz: u32,
-    xtsiz: u32,
-    ytsiz: u32,
-) -> Option<(u32, u32)> {
-    if xtsiz == 0 || ytsiz == 0 {
-        return None;
+/// Image and tile geometry from a SIZ marker segment.
+///
+/// Field names follow the SIZ marker (ISO/IEC 15444-1 Table A.9; that standard is
+/// not in `reference-materials/`, so the layout here mirrors OpenJPEG 2.5.3's SIZ
+/// reader). All coordinates are on the reference grid: the image area is
+/// `[xosiz, xsiz) x [yosiz, ysiz)` and the tile grid starts at `(xtosiz, ytosiz)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizGeometry {
+    /// Xsiz: right edge of the image area.
+    pub xsiz: u32,
+    /// Ysiz: bottom edge of the image area.
+    pub ysiz: u32,
+    /// XOsiz: image area x origin.
+    pub xosiz: u32,
+    /// YOsiz: image area y origin.
+    pub yosiz: u32,
+    /// XTsiz: nominal tile width.
+    pub xtsiz: u32,
+    /// YTsiz: nominal tile height.
+    pub ytsiz: u32,
+    /// XTOsiz: tile grid x origin.
+    pub xtosiz: u32,
+    /// YTOsiz: tile grid y origin.
+    pub ytosiz: u32,
+    /// Per-component (XRsiz, YRsiz) sub-sampling factors.
+    pub subsampling: Vec<(u32, u32)>,
+}
+
+/// Offset of the SIZ marker code in a codestream (SIZ immediately follows SOC).
+const SIZ_POS: usize = 2;
+/// SIZ marker code through YTOsiz: marker(2) + Lsiz(2) + Rsiz(2) + 8 × u32.
+const SIZ_FIXED_LEN: usize = 38;
+
+impl SizGeometry {
+    /// Parse the SIZ marker segment that must directly follow SOC.
+    pub fn parse(codestream: &[u8]) -> Result<Self, CodecError> {
+        let invalid = |what: &str| CodecError::InvalidFormat(format!("JPEG 2000 SIZ: {what}"));
+        if codestream.len() < SIZ_POS + SIZ_FIXED_LEN + 2
+            || read_u16(codestream, 0) != marker_codes::SOC
+            || read_u16(codestream, SIZ_POS) != marker_codes::SIZ
+        {
+            return Err(invalid("missing or truncated SIZ marker after SOC"));
+        }
+        let field = |i: usize| read_u32(codestream, SIZ_POS + 6 + 4 * i);
+        let csiz = read_u16(codestream, SIZ_POS + SIZ_FIXED_LEN) as usize;
+        let comps_start = SIZ_POS + SIZ_FIXED_LEN + 2;
+        let comps_end = comps_start + 3 * csiz;
+        if csiz == 0 || codestream.len() < comps_end {
+            return Err(invalid("missing or truncated component entries"));
+        }
+        let subsampling = codestream[comps_start..comps_end]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[_, dx, dy]| (u32::from(dx), u32::from(dy)))
+            .collect::<Vec<_>>();
+        if subsampling.iter().any(|&(dx, dy)| dx == 0 || dy == 0) {
+            return Err(invalid("component sub-sampling factor of 0"));
+        }
+        let geometry = Self {
+            xsiz: field(0),
+            ysiz: field(1),
+            xosiz: field(2),
+            yosiz: field(3),
+            xtsiz: field(4),
+            ytsiz: field(5),
+            xtosiz: field(6),
+            ytosiz: field(7),
+            subsampling,
+        };
+        if geometry.num_tiles().is_none() {
+            return Err(invalid(&format!("{geometry:?} describes no tiles")));
+        }
+        Ok(geometry)
     }
-    let num_tiles_x = xsiz.checked_sub(xosiz)?.div_ceil(xtsiz);
-    if num_tiles_x == 0 {
-        return None;
+
+    /// Tile grid size `(tiles_x, tiles_y)`, or `None` if the SIZ describes no tile:
+    /// a zero tile size, an empty image area, or a first tile that does not
+    /// contain the image origin (`XTOsiz <= XOsiz < XTOsiz + XTsiz`, which
+    /// OpenJPEG's SIZ reader also enforces as "illegal tile offset").
+    pub fn num_tiles(&self) -> Option<(u32, u32)> {
+        let axis = |siz: u32, osiz: u32, tosiz: u32, tsiz: u32| {
+            (tsiz > 0 && tosiz <= osiz && osiz < siz && osiz - tosiz < tsiz)
+                .then(|| (siz - tosiz).div_ceil(tsiz))
+        };
+        Some((
+            axis(self.xsiz, self.xosiz, self.xtosiz, self.xtsiz)?,
+            axis(self.ysiz, self.yosiz, self.ytosiz, self.ytsiz)?,
+        ))
     }
-    let tile_col = u32::from(isot) % num_tiles_x;
-    let tile_row = u32::from(isot) / num_tiles_x;
-    let tile_x0 = tile_col.checked_mul(xtsiz)?.checked_add(xosiz)?;
-    let tile_y0 = tile_row.checked_mul(ytsiz)?.checked_add(yosiz)?;
-    let width = tile_x0
-        .saturating_add(xtsiz)
-        .min(xsiz)
-        .checked_sub(tile_x0)?;
-    let height = tile_y0
-        .saturating_add(ytsiz)
-        .min(ysiz)
-        .checked_sub(tile_y0)?;
-    (width > 0 && height > 0).then_some((width, height))
+
+    /// Reference-grid rectangle `(x0, y0, x1, y1)` of tile `index` (raster order),
+    /// clipped to the image area, or `None` if there is no such tile.
+    pub fn tile_rect(&self, index: u32) -> Option<(u32, u32, u32, u32)> {
+        let (tiles_x, tiles_y) = self.num_tiles()?;
+        let (col, row) = (index % tiles_x, index / tiles_x);
+        if row >= tiles_y {
+            return None;
+        }
+        // Each product fits: col < tiles_x, so tosiz + col * tsiz < siz.
+        let x0 = (self.xtosiz + col * self.xtsiz).max(self.xosiz);
+        let y0 = (self.ytosiz + row * self.ytsiz).max(self.yosiz);
+        let x1 = (self.xtosiz as u64 + (col as u64 + 1) * self.xtsiz as u64).min(self.xsiz as u64)
+            as u32;
+        let y1 = (self.ytosiz as u64 + (row as u64 + 1) * self.ytsiz as u64).min(self.ysiz as u64)
+            as u32;
+        Some((x0, y0, x1, y1))
+    }
+
+    /// The finest component sub-sampling `(min XRsiz, min YRsiz)`. Decoded tiles
+    /// are returned on this grid; coarser components are upsampled to it.
+    pub fn output_sampling(&self) -> (u32, u32) {
+        let dx = self.subsampling.iter().map(|s| s.0).min().unwrap_or(1);
+        let dy = self.subsampling.iter().map(|s| s.1).min().unwrap_or(1);
+        (dx, dy)
+    }
+
+    /// Image size `(width, height)` on the output grid (see [`Self::output_sampling`]).
+    pub fn output_size(&self) -> (u32, u32) {
+        let (gx, gy) = self.output_sampling();
+        (
+            self.xsiz.div_ceil(gx) - self.xosiz.div_ceil(gx),
+            self.ysiz.div_ceil(gy) - self.yosiz.div_ceil(gy),
+        )
+    }
+
+    /// Nominal tile size `(width, height)` on the output grid.
+    pub fn output_tile_size(&self) -> (u32, u32) {
+        let (gx, gy) = self.output_sampling();
+        (self.xtsiz.div_ceil(gx), self.ytsiz.div_ceil(gy))
+    }
+
+    /// Whether tile `(row, col)` is block `(row, col)` of a uniform grid of
+    /// [`Self::output_tile_size`] blocks anchored at the image origin — what the
+    /// NITF and standalone readers assume. Holds per axis when there is a single
+    /// tile, or when the tile grid starts at the image origin and the tile size is
+    /// a multiple of the output sub-sampling. Otherwise the first tile is narrower
+    /// than the rest and a block would straddle two tiles.
+    pub fn tiles_form_block_grid(&self) -> bool {
+        let Some((tiles_x, tiles_y)) = self.num_tiles() else {
+            return false;
+        };
+        let (gx, gy) = self.output_sampling();
+        let axis = |tiles: u32, osiz: u32, tosiz: u32, tsiz: u32, g: u32| {
+            tiles == 1 || (tosiz == osiz && tsiz.is_multiple_of(g))
+        };
+        axis(tiles_x, self.xosiz, self.xtosiz, self.xtsiz, gx)
+            && axis(tiles_y, self.yosiz, self.ytosiz, self.ytsiz, gy)
+    }
+
+    /// Error for a tile grid that is not a block grid (see
+    /// [`Self::tiles_form_block_grid`]).
+    pub fn block_grid_unsupported(&self) -> CodecError {
+        CodecError::Unsupported(format!(
+            "JPEG 2000 tile grid origin ({}, {}) with {}x{} tiles does not line up with the \
+             image origin ({}, {}), so tiles cannot be read as blocks",
+            self.xtosiz, self.ytosiz, self.xtsiz, self.ytsiz, self.xosiz, self.yosiz
+        ))
+    }
 }
 
 /// Rewrite the SIZ marker in a decode header so it describes a single-tile image
-/// matching the actual dimensions of the tile identified by `isot`.
+/// covering exactly the tile identified by `isot`.
 ///
-/// For interior tiles the rewritten values match the originals, so this is a no-op.
-/// For edge tiles the SIZ now describes a single-tile image of the correct dimensions,
-/// which makes OpenJPEG decode the wavelet coefficients against the right grid position.
+/// The tile keeps its absolute reference-grid rectangle: image origin, tile grid
+/// origin and the tile's top-left corner coincide (`XOsiz = XTOsiz = x0`,
+/// `Xsiz = x1`, `XTsiz = x1 - x0`, likewise for y). Moving the tile to another
+/// position would change the decode, because component coordinates
+/// (`ceil(x / XRsiz)`), the wavelet decomposition and the precinct and code-block
+/// partitions are all anchored to absolute coordinates.
 ///
 /// # SIZ marker layout (offsets from marker code)
 ///
@@ -529,63 +658,20 @@ fn tile_extent(
 /// | 30     | 4    | XTOsiz | tile grid x origin    |
 /// | 34     | 4    | YTOsiz | tile grid y origin    |
 pub fn rewrite_siz_for_tile(decode_header: &[u8], isot: u16) -> Vec<u8> {
-    // The decode header starts with SOC (2 bytes), then SIZ marker.
-    // SIZ marker code is at offset 2, SIZ fields start at offset 6.
-    // Minimum SIZ: marker(2) + Lsiz(2) + Rsiz(2) + 8 fields × 4 bytes = 38 bytes
-    // So we need at least 2 (SOC) + 38 = 40 bytes.
-    const SOC_LEN: usize = 2;
-    const SIZ_FIXED_HEADER: usize = 38; // marker(2) + Lsiz(2) + Rsiz(2) + 8×u32
-    if decode_header.len() < SOC_LEN + SIZ_FIXED_HEADER {
-        return decode_header.to_vec();
-    }
-
-    // Verify SIZ marker follows SOC
-    if read_u16(decode_header, SOC_LEN) != marker_codes::SIZ {
-        return decode_header.to_vec();
-    }
-
-    // Parse SIZ fields (offsets relative to start of decode_header)
-    let siz_base = SOC_LEN; // offset of SIZ marker code
-    let xsiz = read_u32(decode_header, siz_base + 6);
-    let ysiz = read_u32(decode_header, siz_base + 10);
-    let xosiz = read_u32(decode_header, siz_base + 14);
-    let yosiz = read_u32(decode_header, siz_base + 18);
-    let xtsiz = read_u32(decode_header, siz_base + 22);
-    let ytsiz = read_u32(decode_header, siz_base + 26);
-
-    // Compute the tile's extent (ISO/IEC 15444-1 Annex B). A SIZ whose origin lies
-    // outside the reference grid, with a zero tile size, or an Isot past the tile
-    // grid describes no tile; it is passed through for the decoder to reject.
-    let Some((actual_width, actual_height)) =
-        tile_extent(isot, xsiz, ysiz, xosiz, yosiz, xtsiz, ytsiz)
+    // A header without a usable SIZ, or an Isot past the tile grid, describes no
+    // tile; it is passed through for the decoder to reject.
+    let Some((x0, y0, x1, y1)) = SizGeometry::parse(decode_header)
+        .ok()
+        .and_then(|g| g.tile_rect(u32::from(isot)))
     else {
         return decode_header.to_vec();
     };
-
-    // If this is a full-size tile, no rewrite needed
-    if actual_width == xtsiz && actual_height == ytsiz {
-        return decode_header.to_vec();
-    }
-
-    // Build a patched copy with SIZ describing a single-tile image
     let mut patched = decode_header.to_vec();
-    // Xsiz = actual_width
-    patched[siz_base + 6..siz_base + 10].copy_from_slice(&actual_width.to_be_bytes());
-    // Ysiz = actual_height
-    patched[siz_base + 10..siz_base + 14].copy_from_slice(&actual_height.to_be_bytes());
-    // XOsiz = 0
-    patched[siz_base + 14..siz_base + 18].copy_from_slice(&0u32.to_be_bytes());
-    // YOsiz = 0
-    patched[siz_base + 18..siz_base + 22].copy_from_slice(&0u32.to_be_bytes());
-    // XTsiz = actual_width
-    patched[siz_base + 22..siz_base + 26].copy_from_slice(&actual_width.to_be_bytes());
-    // YTsiz = actual_height
-    patched[siz_base + 26..siz_base + 30].copy_from_slice(&actual_height.to_be_bytes());
-    // XTOsiz = 0
-    patched[siz_base + 30..siz_base + 34].copy_from_slice(&0u32.to_be_bytes());
-    // YTOsiz = 0
-    patched[siz_base + 34..siz_base + 38].copy_from_slice(&0u32.to_be_bytes());
-
+    let fields = [x1, y1, x0, y0, x1 - x0, y1 - y0, x0, y0];
+    for (i, value) in fields.iter().enumerate() {
+        let at = SIZ_POS + 6 + 4 * i;
+        patched[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
     patched
 }
 
@@ -689,8 +775,8 @@ pub fn build_minimal_codestream_from_parts(decode_header: &[u8], tile_parts: &[&
     // This is needed to compute actual edge tile dimensions for SIZ rewrite.
     let isot = tile_parts.first().and_then(|part| extract_isot(part));
 
-    // Rewrite SIZ to describe a single-tile image with the actual tile dimensions.
-    // For interior tiles this is a no-op; for edge tiles it fixes the decode.
+    // Rewrite SIZ to a single-tile image covering exactly this tile's
+    // reference-grid rectangle.
     let header = match isot {
         Some(tile_index) => rewrite_siz_for_tile(decode_header, tile_index),
         None => decode_header.to_vec(),
@@ -1504,37 +1590,34 @@ mod tests {
         hdr
     }
 
+    /// The eight SIZ geometry fields (Xsiz .. YTOsiz) of a decode header.
+    fn siz_fields(header: &[u8]) -> [u32; 8] {
+        std::array::from_fn(|i| read_u32(header, 2 + 6 + 4 * i))
+    }
+
     #[test]
-    fn test_rewrite_siz_interior_tile_is_noop() {
-        // 512x512 image with 256x256 tiles → 2x2 grid, all tiles are full-size
+    fn test_rewrite_siz_interior_tile_keeps_its_position() {
+        // 512x512 image with 256x256 tiles: tile 3 spans [256, 512) x [256, 512)
+        // and keeps those absolute coordinates as a single-tile image.
         let header = build_siz_header(512, 512, 0, 0, 256, 256, 0, 0, 3);
-        let result = rewrite_siz_for_tile(&header, 0); // tile 0 = interior
-        assert_eq!(result, header);
-        let result = rewrite_siz_for_tile(&header, 1);
-        assert_eq!(result, header);
-        let result = rewrite_siz_for_tile(&header, 2);
-        assert_eq!(result, header);
-        let result = rewrite_siz_for_tile(&header, 3);
-        assert_eq!(result, header);
+        assert_eq!(
+            siz_fields(&rewrite_siz_for_tile(&header, 0)),
+            [256, 256, 0, 0, 256, 256, 0, 0]
+        );
+        assert_eq!(
+            siz_fields(&rewrite_siz_for_tile(&header, 3)),
+            [512, 512, 256, 256, 256, 256, 256, 256]
+        );
     }
 
     #[test]
     fn test_rewrite_siz_right_edge_tile() {
         // 2000x2000 image with 256x256 tiles → 8x8 grid
-        // Tile (0,7) = Isot 7: right edge, 208 cols × 256 rows
+        // Tile (0,7) = Isot 7: right edge, 208 cols × 256 rows at x = 1792
         let header = build_siz_header(2000, 2000, 0, 0, 256, 256, 0, 0, 3);
         let result = rewrite_siz_for_tile(&header, 7);
-
-        // Verify rewritten SIZ fields
-        let siz_base = 2usize; // after SOC
-        assert_eq!(read_u32(&result, siz_base + 6), 208); // Xsiz = 208
-        assert_eq!(read_u32(&result, siz_base + 10), 256); // Ysiz = 256
-        assert_eq!(read_u32(&result, siz_base + 14), 0); // XOsiz = 0
-        assert_eq!(read_u32(&result, siz_base + 18), 0); // YOsiz = 0
-        assert_eq!(read_u32(&result, siz_base + 22), 208); // XTsiz = 208
-        assert_eq!(read_u32(&result, siz_base + 26), 256); // YTsiz = 256
-        assert_eq!(read_u32(&result, siz_base + 30), 0); // XTOsiz = 0
-        assert_eq!(read_u32(&result, siz_base + 34), 0); // YTOsiz = 0
+        // Xsiz, Ysiz, XOsiz, YOsiz, XTsiz, YTsiz, XTOsiz, YTOsiz
+        assert_eq!(siz_fields(&result), [2000, 256, 1792, 0, 208, 256, 1792, 0]);
     }
 
     #[test]
@@ -1542,12 +1625,107 @@ mod tests {
         // 2000x2000 image, tile (7,0) = Isot 56: bottom edge, 256 cols × 208 rows
         let header = build_siz_header(2000, 2000, 0, 0, 256, 256, 0, 0, 3);
         let result = rewrite_siz_for_tile(&header, 56);
+        assert_eq!(siz_fields(&result), [256, 2000, 0, 1792, 256, 208, 0, 1792]);
+    }
 
-        let siz_base = 2usize;
-        assert_eq!(read_u32(&result, siz_base + 6), 256); // Xsiz = 256
-        assert_eq!(read_u32(&result, siz_base + 10), 208); // Ysiz = 208
-        assert_eq!(read_u32(&result, siz_base + 22), 256); // XTsiz = 256
-        assert_eq!(read_u32(&result, siz_base + 26), 208); // YTsiz = 208
+    #[test]
+    fn test_rewrite_siz_with_nonzero_image_and_tile_origin() {
+        // Image area [17, 529) x [12, 524), 37x37 tiles from (8, 2): the first
+        // tile is clipped to [17, 45) x [12, 39); tile (1, 1) = Isot 16 is whole.
+        let header = build_siz_header(529, 524, 17, 12, 37, 37, 8, 2, 3);
+        assert_eq!(
+            siz_fields(&rewrite_siz_for_tile(&header, 0)),
+            [45, 39, 17, 12, 28, 27, 17, 12]
+        );
+        assert_eq!(
+            siz_fields(&rewrite_siz_for_tile(&header, 16)),
+            [82, 76, 45, 39, 37, 37, 45, 39]
+        );
+        // Last tile (14, 14) = Isot 224: [526, 529) x [520, 524).
+        assert_eq!(
+            siz_fields(&rewrite_siz_for_tile(&header, 224)),
+            [529, 524, 526, 520, 3, 4, 526, 520]
+        );
+    }
+
+    #[test]
+    fn test_siz_geometry_block_grid() {
+        let parse = |h: Vec<u8>| SizGeometry::parse(&h).unwrap();
+        // Zero origin, and a non-zero origin shared by image and tile grid.
+        assert!(parse(build_siz_header(512, 512, 0, 0, 256, 256, 0, 0, 1)).tiles_form_block_grid());
+        assert!(parse(build_siz_header(45, 40, 5, 3, 16, 16, 5, 3, 1)).tiles_form_block_grid());
+        // A tile grid starting before the image origin: blocks only when one tile
+        // spans the axis.
+        assert!(!parse(build_siz_header(529, 524, 17, 12, 37, 37, 8, 2, 1)).tiles_form_block_grid());
+        assert!(
+            parse(build_siz_header(127, 227, 5, 128, 127, 126, 1, 101, 1)).tiles_form_block_grid()
+        );
+        let one_column = parse(build_siz_header(40, 100, 17, 0, 37, 37, 8, 0, 1));
+        assert_eq!(one_column.num_tiles(), Some((1, 3)));
+        assert!(one_column.tiles_form_block_grid());
+        // Out-of-range tile index.
+        assert_eq!(one_column.tile_rect(3), None);
+    }
+
+    #[test]
+    fn test_siz_geometry_output_grid_follows_finest_component() {
+        let mut header = build_siz_header(127, 227, 5, 128, 127, 126, 1, 101, 1);
+        let last = header.len() - 2;
+        header[last] = 2; // XRsiz = 2
+        let geometry = SizGeometry::parse(&header).unwrap();
+        assert_eq!(geometry.subsampling, vec![(2, 1)]);
+        assert_eq!(geometry.output_sampling(), (2, 1));
+        // ceil(127 / 2) - ceil(5 / 2) = 61 columns, 99 rows.
+        assert_eq!(geometry.output_size(), (61, 99));
+        assert_eq!(geometry.output_tile_size(), (64, 126));
+        // Multiple tiles of an odd width on a 2x grid do not form blocks.
+        let mut header = build_siz_header(100, 64, 0, 0, 37, 64, 0, 0, 1);
+        let last = header.len() - 2;
+        header[last] = 2;
+        assert!(!SizGeometry::parse(&header).unwrap().tiles_form_block_grid());
+    }
+
+    #[test]
+    fn test_siz_geometry_rejects_invalid_siz() {
+        for header in [
+            build_siz_header(100, 100, 200, 0, 64, 64, 0, 0, 1), // XOsiz > Xsiz
+            build_siz_header(100, 100, 0, 0, 0, 64, 0, 0, 1),    // XTsiz = 0
+            build_siz_header(100, 100, 10, 0, 64, 64, 20, 0, 1), // XTOsiz > XOsiz
+            build_siz_header(100, 100, 80, 0, 64, 64, 10, 0, 1), // first tile misses image
+            build_siz_header(100, 100, 0, 0, 64, 64, 0, 0, 0),   // no components
+        ] {
+            assert!(SizGeometry::parse(&header).is_err(), "{header:?}");
+        }
+        let mut header = build_siz_header(100, 100, 0, 0, 64, 64, 0, 0, 1);
+        let last = header.len() - 1;
+        header[last] = 0; // YRsiz = 0
+        assert!(SizGeometry::parse(&header).is_err());
+        assert!(SizGeometry::parse(&header[..41]).is_err()); // truncated
+    }
+
+    proptest! {
+        /// The rewritten single-tile SIZ describes exactly the original tile.
+        #[test]
+        fn prop_rewrite_siz_keeps_tile_rectangle(
+            xtsiz in 1u32..64, ytsiz in 1u32..64,
+            xtosiz in 0u32..100, ytosiz in 0u32..100,
+            dx in 0u32..64, dy in 0u32..64,
+            w in 1u32..300, h in 1u32..300,
+            isot in 0u16..400,
+        ) {
+            let (xosiz, yosiz) = (xtosiz + dx % xtsiz, ytosiz + dy % ytsiz);
+            let header = build_siz_header(xosiz + w, yosiz + h, xosiz, yosiz, xtsiz, ytsiz, xtosiz, ytosiz, 1);
+            let geometry = SizGeometry::parse(&header).unwrap();
+            let rewritten = rewrite_siz_for_tile(&header, isot);
+            match geometry.tile_rect(u32::from(isot)) {
+                Some(rect) => {
+                    let single = SizGeometry::parse(&rewritten).unwrap();
+                    prop_assert_eq!(single.num_tiles(), Some((1, 1)));
+                    prop_assert_eq!(single.tile_rect(0), Some(rect));
+                }
+                None => prop_assert_eq!(rewritten, header),
+            }
+        }
     }
 
     #[test]
@@ -1572,12 +1750,10 @@ mod tests {
         // 2000x2000 image, tile (7,7) = Isot 63: corner, 208×208
         let header = build_siz_header(2000, 2000, 0, 0, 256, 256, 0, 0, 3);
         let result = rewrite_siz_for_tile(&header, 63);
-
-        let siz_base = 2usize;
-        assert_eq!(read_u32(&result, siz_base + 6), 208); // Xsiz = 208
-        assert_eq!(read_u32(&result, siz_base + 10), 208); // Ysiz = 208
-        assert_eq!(read_u32(&result, siz_base + 22), 208); // XTsiz = 208
-        assert_eq!(read_u32(&result, siz_base + 26), 208); // YTsiz = 208
+        assert_eq!(
+            siz_fields(&result),
+            [2000, 2000, 1792, 1792, 208, 208, 1792, 1792]
+        );
     }
 
     #[test]
@@ -1641,11 +1817,7 @@ mod tests {
         let result = build_minimal_codestream(&decode_header, &tile_parts, &codestream);
 
         // The SIZ in the output should be rewritten for edge tile
-        let siz_base = 2usize;
-        assert_eq!(read_u32(&result, siz_base + 6), 208); // Xsiz = 208
-        assert_eq!(read_u32(&result, siz_base + 10), 256); // Ysiz = 256 (full height)
-        assert_eq!(read_u32(&result, siz_base + 22), 208); // XTsiz = 208
-        assert_eq!(read_u32(&result, siz_base + 26), 256); // YTsiz = 256
+        assert_eq!(siz_fields(&result), [2000, 256, 1792, 0, 208, 256, 1792, 0]);
 
         // Isot should be patched to 0
         let _sot_start = decode_header.len(); // SIZ was rewritten but same length
