@@ -57,7 +57,8 @@ pub struct ImageDataMask {
     /// Block mask records: offsets for each block.
     ///
     /// Indexed as `[block_index]` where `block_index = row * num_blocks_per_row + col`.
-    /// For IMODE=S, indexed as `[block_index * num_bands + band]`.
+    /// For IMODE=S, indexed as `[band * num_blocks + block_index]`: the block index
+    /// increments before the band (JBP §5.13.4.6, BMRnBNDm).
     /// Value of 0xFFFFFFFF indicates an empty (masked) block.
     pub block_offsets: Vec<u32>,
 
@@ -271,6 +272,7 @@ impl ImageDataMask {
     /// * `block_row` - Block row index
     /// * `block_col` - Block column index
     /// * `num_blocks_per_row` - Number of blocks per row (NBPR)
+    /// * `num_blocks_per_col` - Number of blocks per column (NBPC)
     /// * `band` - Band index (only used for IMODE=S)
     /// * `imode` - Interleave mode
     ///
@@ -281,6 +283,7 @@ impl ImageDataMask {
         block_row: u32,
         block_col: u32,
         num_blocks_per_row: u32,
+        num_blocks_per_col: u32,
         band: u32,
         imode: InterleaveMode,
     ) -> bool {
@@ -289,8 +292,14 @@ impl ImageDataMask {
             return true;
         }
 
-        let index =
-            self.calculate_block_index(block_row, block_col, num_blocks_per_row, band, imode);
+        let index = self.calculate_block_index(
+            block_row,
+            block_col,
+            num_blocks_per_row,
+            num_blocks_per_col,
+            band,
+            imode,
+        );
         if index >= self.block_offsets.len() {
             return false;
         }
@@ -304,6 +313,7 @@ impl ImageDataMask {
     /// * `block_row` - Block row index
     /// * `block_col` - Block column index
     /// * `num_blocks_per_row` - Number of blocks per row (NBPR)
+    /// * `num_blocks_per_col` - Number of blocks per column (NBPC)
     /// * `band` - Band index (only used for IMODE=S)
     /// * `imode` - Interleave mode
     ///
@@ -314,6 +324,7 @@ impl ImageDataMask {
         block_row: u32,
         block_col: u32,
         num_blocks_per_row: u32,
+        num_blocks_per_col: u32,
         band: u32,
         imode: InterleaveMode,
     ) -> Option<u64> {
@@ -322,8 +333,14 @@ impl ImageDataMask {
             return None;
         }
 
-        let index =
-            self.calculate_block_index(block_row, block_col, num_blocks_per_row, band, imode);
+        let index = self.calculate_block_index(
+            block_row,
+            block_col,
+            num_blocks_per_row,
+            num_blocks_per_col,
+            band,
+            imode,
+        );
         if index >= self.block_offsets.len() {
             return None;
         }
@@ -346,35 +363,26 @@ impl ImageDataMask {
 
     /// Calculate the index into the block_offsets array.
     ///
-    /// For IMODE B, P, R (band-interleaved modes):
-    /// - Index = block_row * num_blocks_per_row + block_col
+    /// For IMODE B, P, R there is one record per block:
+    /// `index = block_row * num_blocks_per_row + block_col`.
     ///
-    /// For IMODE S (band-sequential mode):
-    /// - Index = block_index * num_bands + band
-    /// - Where block_index = block_row * num_blocks_per_row + block_col
-    ///
-    /// Note: For IMODE=S, the band parameter is used. For other modes, band is ignored.
+    /// For IMODE S there is one record per block per band, and the block index
+    /// increments before the band (JBP §5.13.4.6, BMRnBNDm "Increment n prior to m";
+    /// MIL-STD-2500C Table A-3(A)): every block of band 0, then every block of band 1, …
+    /// So `index = band * num_blocks_per_row * num_blocks_per_col + block_index`.
     fn calculate_block_index(
         &self,
         block_row: u32,
         block_col: u32,
         num_blocks_per_row: u32,
+        num_blocks_per_col: u32,
         band: u32,
         imode: InterleaveMode,
     ) -> usize {
-        let block_index = (block_row * num_blocks_per_row + block_col) as usize;
+        let block_index = block_row as usize * num_blocks_per_row as usize + block_col as usize;
         if imode == InterleaveMode::S {
-            // For IMODE=S, the mask records are ordered as:
-            // BMR0BND0, BMR0BND1, ..., BMR1BND0, BMR1BND1, ...
-            // So the index is: block_index * num_bands + band
-            // We need num_bands, which we can infer from the total records and num_blocks
-            // For now, we assume the caller provides the correct band index
-            // and the array is properly sized.
-            // The actual num_bands can be computed as: block_offsets.len() / num_blocks
-            // But we don't have num_blocks here. The caller must ensure band is valid.
-            // For simplicity, we'll just use block_index for now since most masked
-            // images use IMODE B, P, or R. IMODE=S with masking is rare.
-            block_index + band as usize
+            let blocks_per_band = num_blocks_per_row as usize * num_blocks_per_col as usize;
+            band as usize * blocks_per_band + block_index
         } else {
             block_index
         }
@@ -419,10 +427,10 @@ impl ImageDataMask {
         for &(row, col) in provided_blocks {
             if row < num_blocks_per_col && col < num_blocks_per_row {
                 if imode == InterleaveMode::S {
-                    // For IMODE=S, set all bands for this block
+                    // For IMODE=S, set all bands for this block (band-major records)
                     let block_index = (row * num_blocks_per_row + col) as usize;
                     for band in 0..num_bands as usize {
-                        let index = block_index * num_bands as usize + band;
+                        let index = band * num_blocks as usize + block_index;
                         if index < block_offsets.len() {
                             block_offsets[index] = 0; // Placeholder, updated during encoding
                         }
@@ -562,8 +570,8 @@ mod tests {
         };
 
         // All blocks should be present when there's no block mask
-        assert!(mask.has_block(0, 0, 2, 0, InterleaveMode::B));
-        assert!(mask.has_block(1, 1, 2, 0, InterleaveMode::B));
+        assert!(mask.has_block(0, 0, 2, 2, 0, InterleaveMode::B));
+        assert!(mask.has_block(1, 1, 2, 2, 0, InterleaveMode::B));
     }
 
     #[test]
@@ -579,10 +587,10 @@ mod tests {
         };
 
         // 2x2 grid: blocks at (0,0), (0,1), (1,0), (1,1)
-        assert!(mask.has_block(0, 0, 2, 0, InterleaveMode::B)); // offset 100
-        assert!(mask.has_block(0, 1, 2, 0, InterleaveMode::B)); // offset 200
-        assert!(!mask.has_block(1, 0, 2, 0, InterleaveMode::B)); // masked
-        assert!(mask.has_block(1, 1, 2, 0, InterleaveMode::B)); // offset 400
+        assert!(mask.has_block(0, 0, 2, 2, 0, InterleaveMode::B)); // offset 100
+        assert!(mask.has_block(0, 1, 2, 2, 0, InterleaveMode::B)); // offset 200
+        assert!(!mask.has_block(1, 0, 2, 2, 0, InterleaveMode::B)); // masked
+        assert!(mask.has_block(1, 1, 2, 2, 0, InterleaveMode::B)); // offset 400
     }
 
     #[test]
@@ -598,18 +606,46 @@ mod tests {
         };
 
         assert_eq!(
-            mask.get_block_offset(0, 0, 2, 0, InterleaveMode::B),
+            mask.get_block_offset(0, 0, 2, 2, 0, InterleaveMode::B),
             Some(100)
         );
         assert_eq!(
-            mask.get_block_offset(0, 1, 2, 0, InterleaveMode::B),
+            mask.get_block_offset(0, 1, 2, 2, 0, InterleaveMode::B),
             Some(200)
         );
-        assert_eq!(mask.get_block_offset(1, 0, 2, 0, InterleaveMode::B), None); // masked
         assert_eq!(
-            mask.get_block_offset(1, 1, 2, 0, InterleaveMode::B),
+            mask.get_block_offset(1, 0, 2, 2, 0, InterleaveMode::B),
+            None
+        ); // masked
+        assert_eq!(
+            mask.get_block_offset(1, 1, 2, 2, 0, InterleaveMode::B),
             Some(400)
         );
+    }
+
+    #[test]
+    fn test_get_block_offset_imode_s_is_band_major() {
+        // 2x1 grid (NBPR=2, NBPC=1), 3 bands: records are every block of band 0,
+        // then band 1, then band 2 (JBP §5.13.4.6, "Increment n prior to m").
+        let mask = ImageDataMask {
+            image_data_offset: 34,
+            block_mask_record_length: 4,
+            pad_pixel_mask_record_length: 0,
+            pad_pixel_code_length: 0,
+            pad_pixel_code: None,
+            block_offsets: vec![0, 10, 20, EMPTY_BLOCK_OFFSET, 40, 50],
+            pad_pixel_offsets: Vec::new(),
+        };
+        let s = InterleaveMode::S;
+        assert_eq!(mask.get_block_offset(0, 0, 2, 1, 0, s), Some(0));
+        assert_eq!(mask.get_block_offset(0, 1, 2, 1, 0, s), Some(10));
+        assert_eq!(mask.get_block_offset(0, 0, 2, 1, 1, s), Some(20));
+        assert_eq!(mask.get_block_offset(0, 1, 2, 1, 1, s), None);
+        assert!(!mask.has_block(0, 1, 2, 1, 1, s));
+        assert_eq!(mask.get_block_offset(0, 0, 2, 1, 2, s), Some(40));
+        assert_eq!(mask.get_block_offset(0, 1, 2, 1, 2, s), Some(50));
+        // A band past the table is absent, not a panic.
+        assert_eq!(mask.get_block_offset(0, 0, 2, 1, 3, s), None);
     }
 
     #[test]
@@ -767,14 +803,13 @@ mod tests {
         // Should have 4 blocks * 3 bands = 12 records
         assert_eq!(mask.block_offsets.len(), 12);
 
-        // Block (0, 0) should have all 3 bands present (indices 0, 1, 2)
-        assert_eq!(mask.block_offsets[0], 0);
-        assert_eq!(mask.block_offsets[1], 0);
-        assert_eq!(mask.block_offsets[2], 0);
-
-        // Other blocks should be masked
-        for &offset in &mask.block_offsets[3..12] {
-            assert_eq!(offset, EMPTY_BLOCK_OFFSET);
+        // Records are band-major: block (0, 0) of bands 0, 1, 2 is at 0, 4, 8
+        for (index, &offset) in mask.block_offsets.iter().enumerate() {
+            if index % 4 == 0 {
+                assert_eq!(offset, 0, "record {index}");
+            } else {
+                assert_eq!(offset, EMPTY_BLOCK_OFFSET, "record {index}");
+            }
         }
     }
 }

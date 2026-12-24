@@ -217,6 +217,31 @@ pub trait BlockDecoder: Send + Sync {
         bands: Option<&[u32]>,
     ) -> Result<DlTensor, CodecError>;
 
+    /// Decode one band of a block at a specific byte offset.
+    ///
+    /// Masked IMODE=S images give each band of each block its own offset in the
+    /// Image Data Mask (BMRnBNDm, JBP §5.13.4.6), so a block's band planes are read
+    /// separately. The offset is relative to the start of the image data.
+    ///
+    /// # Returns
+    /// The band as a native-endian `[1, rows, cols]` tensor.
+    ///
+    /// # Errors
+    /// `CodecError::Unsupported` unless the decoder stores bands as separate planes
+    /// (uncompressed only); `CodecError::Decode` if the offset is out of range.
+    fn decode_band_at_offset(
+        &self,
+        offset: u64,
+        block_row: u32,
+        block_col: u32,
+        resolution_level: u32,
+    ) -> Result<DlTensor, CodecError> {
+        let _ = (offset, block_row, block_col, resolution_level);
+        Err(CodecError::Unsupported(
+            "Per-band block offsets are supported only for uncompressed images".into(),
+        ))
+    }
+
     /// Where each block's bytes are, relative to the start of the image data.
     ///
     /// Returns `None` if the decoder cannot report fixed per-block ranges. The caller
