@@ -80,6 +80,130 @@ fn get_metadata_field(
     text_field(value, size, key)
 }
 
+/// Read a display or attachment level (IDLVL, IALVL, SDLVL, SALVL, TXTALVL)
+/// from segment metadata and check it lies in `range`.
+///
+/// Accepts the 3-digit string the reader exposes (`"005"`) or an integer.
+/// Returns `None` when the key is absent or blank. A value that is not a
+/// number, or falls outside `range`, is an error naming the field.
+fn get_metadata_level(
+    metadata_dict: &std::collections::HashMap<String, serde_json::Value>,
+    key: &str,
+    range: std::ops::RangeInclusive<u16>,
+) -> Result<Option<u16>, JBPError> {
+    let invalid = |shown: &dyn std::fmt::Display| JBPError::ValidationError {
+        message: format!(
+            "{key}: {shown} is not a valid level (expected {:03} to {:03})",
+            range.start(),
+            range.end()
+        ),
+    };
+    let level = match metadata_dict.get(key) {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<u16>()
+                .map_err(|_| invalid(&format!("{s:?}")))?
+        }
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| invalid(n))?,
+        Some(other) => return Err(invalid(other)),
+    };
+    if range.contains(&level) {
+        Ok(Some(level))
+    } else {
+        Err(invalid(&level))
+    }
+}
+
+/// Read an attachment level (IALVL, SALVL, TXTALVL) from segment metadata as
+/// its 3-digit field value, `000` (unattached) when absent.
+///
+/// Attachment levels are 000 to 998 (MIL-STD-2500C Tables A-3, A-5, A-6).
+fn attachment_level_field(
+    metadata_dict: &std::collections::HashMap<String, serde_json::Value>,
+    key: &str,
+) -> Result<Vec<u8>, JBPError> {
+    let level = get_metadata_level(metadata_dict, key, 0..=998)?.unwrap_or(0);
+    Ok(format!("{level:03}").into_bytes())
+}
+
+/// Assign a display level to every displayable segment (images, then
+/// graphics, in file order).
+///
+/// A level supplied in the segment's metadata (`IDLVL` for images, `SDLVL`
+/// for graphics) is kept as is; the remaining segments take the lowest levels
+/// no supplied level uses, in file order. Display levels are 001 to 999 and
+/// must be unique across all displayable segments (JBP §5.13.2.38), so two
+/// segments supplying the same level is an error, as is running out of levels.
+///
+/// Returns the levels for `images` and `graphics`, index-aligned with them.
+fn resolve_display_levels(
+    images: &[&QueuedAsset],
+    graphics: &[&QueuedAsset],
+) -> Result<(Vec<u16>, Vec<u16>), JBPError> {
+    let segments = images
+        .iter()
+        .map(|a| (*a, "IDLVL"))
+        .chain(graphics.iter().map(|a| (*a, "SDLVL")));
+
+    let mut explicit = Vec::new();
+    let mut owner: std::collections::HashMap<u16, &str> = std::collections::HashMap::new();
+    for (asset, key) in segments {
+        let level = get_metadata_level(&asset.provider.metadata().entries(None), key, 1..=999)
+            .map_err(|e| match e {
+                JBPError::ValidationError { message } => JBPError::ValidationError {
+                    message: format!("asset '{}': {message}", asset.key),
+                },
+                other => other,
+            })?;
+        if let Some(level) = level {
+            if let Some(first) = owner.insert(level, &asset.key) {
+                return Err(JBPError::ValidationError {
+                    message: format!(
+                        "display level {level:03} is supplied by both asset '{first}' and \
+                         asset '{}'; each displayable segment needs a unique display level",
+                        asset.key
+                    ),
+                });
+            }
+        }
+        explicit.push(level);
+    }
+
+    let mut next = 1u16;
+    let mut levels = Vec::with_capacity(explicit.len());
+    for level in explicit {
+        let level = match level {
+            Some(level) => level,
+            None => {
+                while owner.contains_key(&next) {
+                    next += 1;
+                }
+                if next > 999 {
+                    return Err(JBPError::ValidationError {
+                        message: "more than 999 displayable segments: no display level \
+                                  left to assign"
+                            .to_string(),
+                    });
+                }
+                next += 1;
+                next - 1
+            }
+        };
+        levels.push(level);
+    }
+
+    let graphic_levels = levels.split_off(images.len());
+    Ok((levels, graphic_levels))
+}
+
 /// Look up a binary metadata field by name, returning exactly `size` bytes.
 /// Falls back to `default` when the key is absent. Supports JSON arrays of
 /// integers (e.g. `[255, 0, 128]`) and base64-encoded strings.
@@ -802,6 +926,7 @@ impl JBPDatasetWriter {
     /// # Arguments
     /// * `asset` - The queued asset
     /// * `segment_index` - The 0-based index of this image segment
+    /// * `display_level` - The IDLVL assigned by [`resolve_display_levels`]
     ///
     /// # Returns
     /// A tuple of (subheader_bytes, overflow_data, encoding_hints) where:
@@ -812,6 +937,7 @@ impl JBPDatasetWriter {
         &self,
         asset: &QueuedAsset,
         segment_index: u16,
+        display_level: u16,
     ) -> Result<(Vec<u8>, Option<OverflowTreData>, EncodingHints), CodecError> {
         // Extract image properties and encoding hints
         let props = Self::extract_image_properties(asset);
@@ -832,7 +958,13 @@ impl JBPDatasetWriter {
         if envelopes.is_empty() {
             // No TREs, create subheader without TRE data
             return Ok((
-                self.create_image_subheader_with_tres(asset, &[], None, &validated_hints)?,
+                self.create_image_subheader_with_tres(
+                    asset,
+                    &[],
+                    None,
+                    &validated_hints,
+                    display_level,
+                )?,
                 None,
                 validated_hints,
             ));
@@ -862,35 +994,10 @@ impl JBPDatasetWriter {
             &tre_bytes,
             overflow_data.as_ref(),
             &validated_hints,
+            display_level,
         )?;
 
         Ok((subheader, overflow_data, validated_hints))
-    }
-
-    /// Create a minimal image subheader.
-    fn create_image_subheader(
-        &self,
-        asset: &QueuedAsset,
-    ) -> Result<(Vec<u8>, EncodingHints), CodecError> {
-        // Extract image properties and encoding hints
-        let props = Self::extract_image_properties(asset);
-
-        // Detect and resolve conflicts between provider properties and metadata
-        // Provider structural properties always override metadata
-        let warnings = Self::detect_and_resolve_conflicts(asset, &props);
-        for warning in warnings {
-            eprintln!("Warning: {}", warning);
-        }
-
-        let hints = Self::extract_encoding_hints(asset, &props);
-        let validated_hints = Self::validate_encoding_hints(&hints, &props)?;
-
-        // Extract TRE bytes from asset metadata if registry is available
-        let tre_bytes = self.extract_tre_bytes_from_asset(asset)?;
-        Ok((
-            self.create_image_subheader_with_tres(asset, &tre_bytes, None, &validated_hints)?,
-            validated_hints,
-        ))
     }
 
     /// Extract image properties from an asset provider.
@@ -1853,6 +1960,7 @@ impl JBPDatasetWriter {
         tre_bytes: &[u8],
         overflow: Option<&OverflowTreData>,
         hints: &EncodingHints,
+        display_level: u16,
     ) -> Result<Vec<u8>, CodecError> {
         // Extract image properties from the asset provider
         let props = Self::extract_image_properties(asset);
@@ -2001,12 +2109,13 @@ impl JBPDatasetWriter {
         subheader.extend_from_slice(format!("{:04}", serial_nppbv).as_bytes());
         // NBPP (2) - Number of Bits Per Pixel
         subheader.extend_from_slice(format!("{:02}", props.nbpp).as_bytes());
-        // IDLVL (3) - Image Display Level
-        subheader.extend_from_slice(b"001");
+        // IDLVL (3) - Image Display Level, resolved across all segments
+        subheader.extend_from_slice(format!("{display_level:03}").as_bytes());
         // IALVL (3) - Image Attachment Level
-        subheader.extend_from_slice(b"000");
-        // ILOC (10) - Image Location
-        subheader.extend_from_slice(b"0000000000");
+        subheader.extend_from_slice(&attachment_level_field(&metadata_dict, "IALVL")?);
+        // ILOC (10) - Image Location (RRRRRCCCCC, relative to the attached segment)
+        let iloc = get_field("ILOC", "0000000000", 10)?;
+        subheader.extend_from_slice(&iloc);
         // IMAG (4) - Image Magnification
         subheader.extend_from_slice(b"1.0 ");
 
@@ -2035,46 +2144,6 @@ impl JBPDatasetWriter {
         subheader.extend_from_slice(b"00000");
 
         Ok(subheader)
-    }
-
-    /// Extract TRE bytes from an asset's metadata.
-    ///
-    /// Parses TRE field values from the asset's metadata (fields with CETAG prefix)
-    /// and serializes them to TRE envelope bytes.
-    ///
-    /// # Arguments
-    /// * `asset` - The queued asset
-    ///
-    /// # Returns
-    /// Serialized TRE envelope bytes, or empty vec if no TREs or no registry.
-    fn extract_tre_bytes_from_asset(&self, asset: &QueuedAsset) -> Result<Vec<u8>, CodecError> {
-        // Need a registry to serialize TREs
-        let registry = match &self.registry {
-            Some(r) => r,
-            None => return Ok(Vec::new()),
-        };
-
-        // Take TRE groups straight from the provider, so repeated CETAGs survive
-        // and the order matches the source container.
-        let metadata = asset.provider.metadata();
-        let header_fields = self.header_field_ids(registry, ContainerKind::ImageSubheader);
-        let tre_groups =
-            extract_tre_fields_from_provider(metadata.as_ref(), registry, &header_fields);
-        if tre_groups.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Serialize TRE groups to envelopes
-        let envelopes =
-            serialize_tre_groups_to_envelopes(registry, &tre_groups, self.strict_encoding)
-                .map_err(|e| CodecError::Encode(e.to_string()))?;
-
-        if envelopes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Serialize envelopes to bytes
-        Ok(write_tre_envelopes(&envelopes))
     }
 
     /// Patch the overflow index placeholder in a subheader.
@@ -2108,11 +2177,11 @@ impl JBPDatasetWriter {
 
         // TE (2) - File Part Type
         subheader.extend_from_slice(b"TE");
-        // TEXTID (7) - Text Identifier
-        let textid = text_field(&asset.key, 7, "TEXTID")?;
+        // TEXTID (7) - Text Identifier (use metadata if provided, else asset.key)
+        let textid = get_metadata_field(&metadata_dict, "TEXTID", &asset.key, 7)?;
         subheader.extend_from_slice(&textid);
         // TXTALVL (3) - Text Attachment Level
-        subheader.extend_from_slice(b"000");
+        subheader.extend_from_slice(&attachment_level_field(&metadata_dict, "TXTALVL")?);
         // TXTDT (14) - Text Date and Time
         let txtdt = get_metadata_field(&metadata_dict, "TXTDT", "", 14)?;
         subheader.extend_from_slice(&txtdt);
@@ -2131,7 +2200,13 @@ impl JBPDatasetWriter {
     }
 
     /// Create a minimal graphic subheader.
-    fn create_graphic_subheader(&self, asset: &QueuedAsset) -> Result<Vec<u8>, CodecError> {
+    ///
+    /// `display_level` is the SDLVL assigned by [`resolve_display_levels`].
+    fn create_graphic_subheader(
+        &self,
+        asset: &QueuedAsset,
+        display_level: u16,
+    ) -> Result<Vec<u8>, CodecError> {
         let mut subheader = Vec::new();
 
         // Get metadata for user-settable fields
@@ -2140,11 +2215,11 @@ impl JBPDatasetWriter {
 
         // SY (2) - File Part Type
         subheader.extend_from_slice(b"SY");
-        // SID (10) - Graphic Identifier
-        let sid = text_field(&asset.key, 10, "SID")?;
+        // SID (10) - Graphic Identifier (use metadata if provided, else asset.key)
+        let sid = get_metadata_field(&metadata_dict, "SID", &asset.key, 10)?;
         subheader.extend_from_slice(&sid);
-        // SNAME (20) - Graphic Name
-        let sname = text_field(&asset.title, 20, "SNAME")?;
+        // SNAME (20) - Graphic Name (use metadata if provided, even blank, else asset.title)
+        let sname = get_metadata_field(&metadata_dict, "SNAME", &asset.title, 20)?;
         subheader.extend_from_slice(&sname);
         // Security fields (SSCLAS through SSCTLN)
         write_security_fields(&mut subheader, &metadata_dict, "SS")?;
@@ -2155,12 +2230,10 @@ impl JBPDatasetWriter {
         subheader.extend_from_slice(&sfmt);
         // SSTRUCT (13) - Reserved
         subheader.extend_from_slice(&[0u8; 13]);
-        // SDLVL (3) - Graphic Display Level
-        let sdlvl = get_metadata_field(&metadata_dict, "SDLVL", "001", 3)?;
-        subheader.extend_from_slice(&sdlvl);
+        // SDLVL (3) - Graphic Display Level, resolved across all segments
+        subheader.extend_from_slice(format!("{display_level:03}").as_bytes());
         // SALVL (3) - Graphic Attachment Level
-        let salvl = get_metadata_field(&metadata_dict, "SALVL", "000", 3)?;
-        subheader.extend_from_slice(&salvl);
+        subheader.extend_from_slice(&attachment_level_field(&metadata_dict, "SALVL")?);
         // SLOC (10) - Graphic Location
         let sloc = get_metadata_field(&metadata_dict, "SLOC", "0000000000", 10)?;
         subheader.extend_from_slice(&sloc);
@@ -2272,30 +2345,6 @@ impl JBPDatasetWriter {
         subheader.extend_from_slice(b"0000");
 
         Ok(subheader)
-    }
-
-    /// Create a subheader for the given asset.
-    ///
-    /// Note: For image segments, use `create_image_subheader_with_overflow` instead
-    /// to properly handle TRE overflow and encoding hints.
-    fn create_subheader(&self, asset: &QueuedAsset) -> Result<Vec<u8>, CodecError> {
-        match asset.segment_type {
-            SegmentType::Image => {
-                // For images, we need to handle encoding hints properly.
-                // This path should not normally be reached as images use
-                // create_image_subheader_with_overflow in the close() method.
-                // Return a basic subheader with default hints for fallback.
-                Ok(self
-                    .create_image_subheader(asset)
-                    .map(|(subheader, _)| subheader)
-                    .unwrap_or_default())
-            }
-            SegmentType::Text => self.create_text_subheader(asset),
-            SegmentType::Graphic => self.create_graphic_subheader(asset),
-            SegmentType::DataExtension | SegmentType::ReservedExtension => {
-                self.create_des_subheader(asset)
-            }
-        }
     }
 
     /// Calculate the file header length based on segment counts and the
@@ -2639,15 +2688,19 @@ impl DatasetWriterImpl for JBPDatasetWriter {
         // Get assets grouped by type
         let (images, graphics, text, des) = self.get_assets_by_type();
 
+        // Display levels are unique across images and graphics, so they are
+        // resolved for the whole file before any subheader is built.
+        let (image_levels, graphic_levels) = resolve_display_levels(&images, &graphics)?;
+
         // Prepare image segments with overflow handling
         let mut image_info = Vec::new();
         let mut image_subheaders = Vec::new();
         let mut image_data = Vec::new();
         let mut overflow_tres: Vec<OverflowTreData> = Vec::new();
 
-        for (idx, asset) in images.iter().enumerate() {
+        for (idx, (asset, &level)) in images.iter().zip(&image_levels).enumerate() {
             let (subheader, overflow, hints) =
-                self.create_image_subheader_with_overflow(asset, idx as u16)?;
+                self.create_image_subheader_with_overflow(asset, idx as u16, level)?;
 
             // Encode image data using BlockEncoder for ImageAssetProvider,
             // or fall back to raw data for other providers.
@@ -2672,8 +2725,8 @@ impl DatasetWriterImpl for JBPDatasetWriter {
         let mut graphic_info = Vec::new();
         let mut graphic_subheaders = Vec::new();
         let mut graphic_data = Vec::new();
-        for asset in &graphics {
-            let subheader = self.create_subheader(asset)?;
+        for (asset, &level) in graphics.iter().zip(&graphic_levels) {
+            let subheader = self.create_graphic_subheader(asset, level)?;
             let data = asset.provider.raw_asset()?;
             graphic_info.push((subheader.len(), data.len()));
             graphic_subheaders.push(subheader);
@@ -2684,7 +2737,7 @@ impl DatasetWriterImpl for JBPDatasetWriter {
         let mut text_subheaders = Vec::new();
         let mut text_data = Vec::new();
         for asset in &text {
-            let subheader = self.create_subheader(asset)?;
+            let subheader = self.create_text_subheader(asset)?;
             let data = asset.provider.raw_asset()?;
             text_info.push((subheader.len(), data.len()));
             text_subheaders.push(subheader);
@@ -2696,7 +2749,7 @@ impl DatasetWriterImpl for JBPDatasetWriter {
         let mut des_subheaders = Vec::new();
         let mut des_data = Vec::new();
         for asset in &des {
-            let subheader = self.create_subheader(asset)?;
+            let subheader = self.create_des_subheader(asset)?;
             let data = asset.provider.raw_asset()?;
             des_info.push((subheader.len(), data.len()));
             des_subheaders.push(subheader);
@@ -6757,7 +6810,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset).unwrap();
+        let subheader = writer.create_graphic_subheader(&asset, 1).unwrap();
 
         // SY(2) + SID(10) + SNAME(20) = 32
         // SSCLAS at offset 32
@@ -6776,7 +6829,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset).unwrap();
+        let subheader = writer.create_graphic_subheader(&asset, 1).unwrap();
 
         // SFMT offset: 32(before security) + 167(security) + 1(ENCRYP) = 200
         assert_eq!(extract_str(&subheader, 200, 1), "C", "SFMT should be 'C'");
@@ -6788,7 +6841,8 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset).unwrap();
+        let (_, levels) = resolve_display_levels(&[], &[&asset]).unwrap();
+        let subheader = writer.create_graphic_subheader(&asset, levels[0]).unwrap();
 
         // SDLVL offset: 200 + 1(SFMT) + 13(SSTRUCT) = 214
         assert_eq!(
@@ -6804,7 +6858,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset).unwrap();
+        let subheader = writer.create_graphic_subheader(&asset, 1).unwrap();
 
         // SLOC offset: 214 + 3(SDLVL) + 3(SALVL) = 220
         assert_eq!(
@@ -6820,7 +6874,7 @@ mod metadata_writing_tests {
         let asset = make_asset("gfx1", AssetType::Graphics, meta);
         let writer = make_writer();
 
-        let subheader = writer.create_graphic_subheader(&asset).unwrap();
+        let subheader = writer.create_graphic_subheader(&asset, 1).unwrap();
 
         // SSCLAS defaults to "U"
         assert_eq!(extract_str(&subheader, 32, 1), "U");
@@ -7007,7 +7061,7 @@ mod metadata_writing_tests {
         };
 
         let subheader = writer
-            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
             .unwrap();
 
         // IM(2) + IID1(10) + IDATIM(14) + TGTID(17) + IID2(80) = 123
@@ -7038,7 +7092,7 @@ mod metadata_writing_tests {
         };
 
         let subheader = writer
-            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
             .unwrap();
 
         // After security block (123 + 167 = 290), ENCRYP(1), ISORCE(42),
@@ -7064,7 +7118,7 @@ mod metadata_writing_tests {
         };
 
         let subheader = writer
-            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
             .unwrap();
 
         // ICORDS at offset: 360 + 8(ICAT) + 2(ABPP) + 1(PJUST) = 371
@@ -7084,7 +7138,7 @@ mod metadata_writing_tests {
         };
 
         let subheader = writer
-            .create_image_subheader_with_tres(&asset, &[], None, &hints)
+            .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
             .unwrap();
 
         // ISCLAS defaults to "U"
@@ -7265,5 +7319,202 @@ mod metadata_writing_tests {
 
         // Clean up
         std::fs::remove_file(&path).ok();
+    }
+
+    // =========================================================================
+    // Display levels, attachment levels, locations and segment identifiers
+    // =========================================================================
+
+    /// Queue `assets` (key, type, metadata) in order, write the file, and
+    /// return its bytes, or the error `close()` reported.
+    fn write_segments(assets: Vec<(&str, AssetType, MetaProvider)>) -> Result<Vec<u8>, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("levels.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        for (key, asset_type, meta) in assets {
+            let queued = make_asset(key, asset_type, meta);
+            writer
+                .add_asset(key, queued.provider, &queued.title, "", &[])
+                .unwrap();
+        }
+        writer.close().map_err(|e| e.to_string())?;
+        Ok(std::fs::read(&path).unwrap())
+    }
+
+    /// Read `bytes` back and return each segment's metadata, keyed by the
+    /// reader's asset key, for segments of `asset_type`.
+    fn read_segment_metadata(
+        bytes: Vec<u8>,
+        asset_type: AssetType,
+    ) -> Vec<HashMap<String, serde_json::Value>> {
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        reader
+            .get_asset_keys(Some(asset_type), None)
+            .iter()
+            .map(|key| reader.get_asset(key).unwrap().metadata().entries(None))
+            .collect()
+    }
+
+    fn field<'a>(meta: &'a HashMap<String, serde_json::Value>, key: &str) -> &'a str {
+        meta.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("{key} missing from {:?}", meta.keys()))
+    }
+
+    #[test]
+    fn display_levels_locations_and_ids_round_trip() {
+        let bytes = write_segments(vec![
+            (
+                "img:0",
+                AssetType::Image,
+                MetaProvider::new()
+                    .set("IDLVL", "002")
+                    .set("IALVL", "000")
+                    .set("ILOC", "0000000000"),
+            ),
+            (
+                "img:1",
+                AssetType::Image,
+                MetaProvider::new()
+                    .set("IDLVL", "005")
+                    .set("IALVL", "002")
+                    .set("ILOC", "0001000020"),
+            ),
+            (
+                "gfx:0",
+                AssetType::Graphics,
+                MetaProvider::new()
+                    .set("SID", "ARROW01")
+                    .set("SNAME", "North arrow")
+                    .set("SDLVL", "003")
+                    .set("SALVL", "005")
+                    .set("SLOC", "0000300004"),
+            ),
+            (
+                "text:0",
+                AssetType::Text,
+                MetaProvider::new()
+                    .set("TEXTID", "NOTE-01")
+                    .set("TXTALVL", "002"),
+            ),
+        ])
+        .unwrap();
+
+        let images = read_segment_metadata(bytes.clone(), AssetType::Image);
+        assert_eq!(images.len(), 2);
+        assert_eq!(field(&images[0], "IDLVL"), "002");
+        assert_eq!(field(&images[0], "IALVL"), "000");
+        assert_eq!(field(&images[0], "ILOC"), "0000000000");
+        assert_eq!(field(&images[1], "IDLVL"), "005");
+        assert_eq!(field(&images[1], "IALVL"), "002");
+        assert_eq!(field(&images[1], "ILOC"), "0001000020");
+
+        let graphics = read_segment_metadata(bytes.clone(), AssetType::Graphics);
+        assert_eq!(graphics.len(), 1);
+        assert_eq!(field(&graphics[0], "SID").trim_end(), "ARROW01");
+        assert_eq!(field(&graphics[0], "SNAME").trim_end(), "North arrow");
+        assert_eq!(field(&graphics[0], "SDLVL"), "003");
+        assert_eq!(field(&graphics[0], "SALVL"), "005");
+        assert_eq!(field(&graphics[0], "SLOC"), "0000300004");
+
+        let texts = read_segment_metadata(bytes, AssetType::Text);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(field(&texts[0], "TEXTID").trim_end(), "NOTE-01");
+        assert_eq!(field(&texts[0], "TXTALVL"), "002");
+    }
+
+    #[test]
+    fn default_display_levels_are_unique_and_skip_supplied_ones() {
+        let bytes = write_segments(vec![
+            ("img:0", AssetType::Image, MetaProvider::new()),
+            (
+                "img:1",
+                AssetType::Image,
+                MetaProvider::new().set("IDLVL", "1"),
+            ),
+            ("img:2", AssetType::Image, MetaProvider::new()),
+            ("gfx:0", AssetType::Graphics, MetaProvider::new()),
+        ])
+        .unwrap();
+
+        let images = read_segment_metadata(bytes.clone(), AssetType::Image);
+        let image_levels: Vec<&str> = images.iter().map(|m| field(m, "IDLVL")).collect();
+        assert_eq!(image_levels, ["002", "001", "003"]);
+        let graphics = read_segment_metadata(bytes, AssetType::Graphics);
+        assert_eq!(field(&graphics[0], "SDLVL"), "004");
+        // Absent attachment levels and locations keep their defaults.
+        assert_eq!(field(&images[0], "IALVL"), "000");
+        assert_eq!(field(&images[0], "ILOC"), "0000000000");
+        assert_eq!(field(&graphics[0], "SALVL"), "000");
+    }
+
+    #[test]
+    fn colliding_display_levels_are_rejected() {
+        let err = write_segments(vec![
+            (
+                "img:0",
+                AssetType::Image,
+                MetaProvider::new().set("IDLVL", "002"),
+            ),
+            (
+                "gfx:0",
+                AssetType::Graphics,
+                MetaProvider::new().set("SDLVL", "002"),
+            ),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("display level 002") && err.contains("img:0") && err.contains("gfx:0"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn invalid_levels_are_rejected() {
+        for (asset_type, key, value) in [
+            (AssetType::Image, "IDLVL", "000"),
+            (AssetType::Image, "IDLVL", "abc"),
+            (AssetType::Image, "IALVL", "999"),
+            (AssetType::Graphics, "SDLVL", "1000"),
+            (AssetType::Text, "TXTALVL", "-1"),
+        ] {
+            let err = write_segments(vec![("a", asset_type, MetaProvider::new().set(key, value))])
+                .unwrap_err();
+            assert!(err.contains(key), "{key}={value}: unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn integer_levels_are_accepted() {
+        let meta = MetaProvider::new()
+            .set("IDLVL", 7)
+            .set("IALVL", serde_json::json!(3));
+        let asset = make_asset("img1", AssetType::Image, meta);
+        let (levels, _) = resolve_display_levels(&[&asset], &[]).unwrap();
+        assert_eq!(levels, [7]);
+        let dict = asset.provider.metadata().entries(None);
+        assert_eq!(attachment_level_field(&dict, "IALVL").unwrap(), b"003");
+    }
+
+    #[test]
+    fn segment_ids_fall_back_to_asset_key_and_blank_sname_is_kept() {
+        let writer = make_writer();
+
+        let text = make_asset("text:0", AssetType::Text, MetaProvider::new());
+        let subheader = writer.create_text_subheader(&text).unwrap();
+        assert_eq!(extract_str(&subheader, 2, 7), "text:0 ");
+
+        let gfx = make_asset(
+            "gfx:0",
+            AssetType::Graphics,
+            MetaProvider::new().set("SNAME", ""),
+        );
+        let subheader = writer.create_graphic_subheader(&gfx, 1).unwrap();
+        assert_eq!(extract_str(&subheader, 2, 10), "gfx:0     ");
+        assert_eq!(extract_str(&subheader, 12, 20), " ".repeat(20));
     }
 }
