@@ -125,19 +125,20 @@ fn write_nitf(
 
 /// Writes a synthetic NITF (IC=NC) from `config` and returns its bytes.
 fn write_nitf_config(config: MemoryImageConfig, imode: char, seed: u8) -> Vec<u8> {
-    let (bands, rows, cols, ty) = (
-        config.num_bands,
-        config.num_rows,
-        config.num_columns,
-        config.pixel_type,
-    );
+    let len = (config.num_bands * config.num_rows * config.num_columns) as usize
+        * config.pixel_type.bytes_per_pixel();
+    write_nitf_pixels(config, imode, &pattern(len, seed))
+}
+
+/// Writes a synthetic NITF (IC=NC) from `config` holding `pixels` (native-endian
+/// BSQ) and returns its bytes.
+fn write_nitf_pixels(config: MemoryImageConfig, imode: char, pixels: &[u8]) -> Vec<u8> {
     let meta = BufferedMetadataProvider::new();
     meta.set("IC", serde_json::json!("NC"));
     meta.set("IMODE", serde_json::json!(imode.to_string()));
     let mut provider = BufferedImageAssetProvider::new("image:0", config);
     provider = provider.with_metadata(Arc::new(meta));
-    let len = (bands * rows * cols) as usize * ty.bytes_per_pixel();
-    provider.set_full_image_bytes(&pattern(len, seed)).unwrap();
+    provider.set_full_image_bytes(pixels).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("image.ntf");
@@ -461,6 +462,8 @@ fn nitf_nc_sub_byte_edge_blocks() {
         (PixelType::UInt8, 2),
         (PixelType::UInt8, 4),
         (PixelType::UInt16, 12),
+        (PixelType::Int8, 4),
+        (PixelType::Int16, 12),
     ] {
         for imode in ['B', 'S'] {
             let config = MemoryImageConfig::new(11, 13)
@@ -519,6 +522,45 @@ fn nitf_nc_bit_packed_left_justified() {
     let t = decode_tile(&config, &[0xFF, 0xE0, 0x02]).unwrap();
     assert_eq!(t.shape(), [1, 1, 2]);
     assert_eq!(t.as_slice::<u16>().unwrap(), &[2047, 1]);
+}
+
+/// A bit-packed PVTYPE=SI chunk (NBPP 12) decodes sign-extended: the stored
+/// fields `0x800` and `0xFFF` are −2048 and −1.
+#[test]
+fn nitf_nc_bit_packed_signed() {
+    let p = JbpRawParams {
+        nbpp: 12,
+        abpp: 12,
+        pvtype: PixelValueType::SignedInt,
+        imode: InterleaveMode::B,
+        nbands: 1,
+        pjust: PixelJustification::Right,
+        block_width: 2,
+        block_height: 1,
+        band_separated: false,
+    };
+    let config = CodecConfig::new(Params::JbpRaw(p));
+    let t = decode_tile(&config, &[0x80, 0x0F, 0xFF]).unwrap();
+    assert_eq!(t.shape(), [1, 1, 2]);
+    assert_eq!(t.as_slice::<i16>().unwrap(), &[-2048, -1]);
+}
+
+/// Int16 pixels written at NBPP 12 read back with their sign, across the full
+/// 12-bit signed range.
+#[test]
+fn nitf_nc_bit_packed_signed_round_trip() {
+    let values: [i16; 8] = [-2048, -2047, -1, 0, 1, 1000, -1000, 2047];
+    let config = MemoryImageConfig::new(4, 2)
+        .with_block_size(4, 2)
+        .with_pixel_type(PixelType::Int16)
+        .with_bits_per_pixel(12)
+        .with_actual_bits_per_pixel(12);
+    let pixels: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let file = write_nitf_pixels(config, 'B', &pixels);
+    let image = nitf_image(&file);
+    assert_eq!(image.num_bits_per_pixel(), 12);
+    let block = image.get_block(0, 0, 0, None).unwrap();
+    assert_eq!(block.as_slice::<i16>().unwrap(), &values);
 }
 
 // ── decode_tile == get_block: TIFF ──────────────────────────────────────────────

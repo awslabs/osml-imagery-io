@@ -208,6 +208,19 @@ impl UncompressedBlockDecoder {
         }
     }
 
+    /// Number of significant bits in each bit-packed pixel value.
+    ///
+    /// ABPP adjacent bits within each NBPP-bit field represent the value
+    /// (JBP §5.13.2.14). A malformed ABPP (0, or not below NBPP) is read as NBPP,
+    /// as in [`Self::left_justified_shift`].
+    fn significant_bits(&self) -> u32 {
+        if self.abpp > 0 && self.abpp < self.nbpp {
+            u32::from(self.abpp)
+        } else {
+            u32::from(self.nbpp)
+        }
+    }
+
     /// Unpack a bit-packed band into its decoded container representation.
     ///
     /// Each pixel occupies `nbpp` bits in the packed bitstream. The output uses
@@ -216,6 +229,11 @@ impl UncompressedBlockDecoder {
     /// values (PJUST=L) are shifted down so the output always holds the ABPP
     /// significant bits right-justified.
     ///
+    /// PVTYPE=SI values are two's complement in their significant bits, so they are
+    /// sign-extended from the top significant bit (bit ABPP−1 for either
+    /// justification: the nonsignificant bits are 0, JBP §5.13.2.15) to the full
+    /// container width.
+    ///
     /// For NBPP <= 8: output is 1 byte per pixel.
     /// For NBPP 9-16 (e.g., 12): output is 2 bytes per pixel (big-endian u16).
     fn unpack_bitstream(&self, packed: &[u8], num_pixels: usize) -> Vec<u8> {
@@ -223,6 +241,12 @@ impl UncompressedBlockDecoder {
         let bpp = self.bytes_per_pixel();
         let mask: u32 = (1u32 << nbpp) - 1;
         let shift = self.left_justified_shift();
+        // Left shift that puts the sign bit of an SI value at bit 31, so an
+        // arithmetic right shift by the same amount sign-extends it.
+        let sign_shift = match self.pvtype {
+            PixelValueType::SignedInt => Some(32 - self.significant_bits()),
+            _ => None,
+        };
         let mut output = Vec::with_capacity(num_pixels * bpp);
 
         let mut bit_offset = 0usize;
@@ -248,6 +272,9 @@ impl UncompressedBlockDecoder {
             }
 
             value = (value & mask) >> shift;
+            if let Some(s) = sign_shift {
+                value = (((value << s) as i32) >> s) as u32;
+            }
 
             match bpp {
                 1 => output.push(value as u8),
@@ -1715,6 +1742,165 @@ mod tests {
                 );
                 assert_eq!(decode(&d), values, "ABPP {abpp}");
             }
+        }
+    }
+
+    /// PVTYPE=SI on bit-packed data: each value is two's complement in its
+    /// significant bits and decodes sign-extended to the Int8/Int16 container.
+    mod bit_packed_signed_tests {
+        use super::bit_packed_edge_block_tests::pack;
+        use super::*;
+
+        fn decoder(
+            ncols: u32,
+            nbpp: u8,
+            abpp: u8,
+            pvtype: PixelValueType,
+            pjust: PixelJustification,
+            image_data: Vec<u8>,
+        ) -> UncompressedBlockDecoder {
+            UncompressedBlockDecoder {
+                abpp,
+                pvtype,
+                pjust,
+                ..create_test_decoder(
+                    1,
+                    ncols,
+                    1,
+                    1,
+                    ncols,
+                    1,
+                    1,
+                    nbpp,
+                    InterleaveMode::B,
+                    image_data,
+                )
+            }
+        }
+
+        /// Decoded values read as signed integers of the container width.
+        fn decode(decoder: &UncompressedBlockDecoder) -> Vec<i32> {
+            let (data, _) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
+            if decoder.nbpp <= 8 {
+                data.iter().map(|&v| i32::from(v as i8)).collect()
+            } else {
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| i32::from(i16::from_ne_bytes(c)))
+                    .collect()
+            }
+        }
+
+        /// The stored two's complement field of `v` in `bits` bits.
+        fn field(v: i32, bits: u8) -> u32 {
+            (v as u32) & ((1u32 << bits) - 1)
+        }
+
+        /// NBPP 12 covers −2048 to +2047 (JBP Table 5.12-1); 0x800–0xFFF on disk
+        /// are the negative values. The sub-byte widths decode to Int8.
+        #[test]
+        fn full_range_sign_extends() {
+            for nbpp in [12u8, 7, 4, 2, 1] {
+                let (min, max) = (-(1i32 << (nbpp - 1)), (1i32 << (nbpp - 1)) - 1);
+                let values: Vec<i32> = [min, min + 1, -1, 0, 1, max - 1, max]
+                    .into_iter()
+                    .filter(|v| (min..=max).contains(v))
+                    .collect();
+                let stored: Vec<u32> = values.iter().map(|&v| field(v, nbpp)).collect();
+                let d = decoder(
+                    values.len() as u32,
+                    nbpp,
+                    nbpp,
+                    PixelValueType::SignedInt,
+                    PixelJustification::Right,
+                    pack(&stored, nbpp),
+                );
+                assert_eq!(decode(&d), values, "NBPP {nbpp}");
+            }
+        }
+
+        /// The bug report: 0x800 and 0xFFF are −2048 and −1, not 2048 and 4095.
+        #[test]
+        fn twelve_bit_negative_values() {
+            let d = decoder(
+                4,
+                12,
+                12,
+                PixelValueType::SignedInt,
+                PixelJustification::Right,
+                pack(&[0x800, 0xFFF, 0x7FF, 0x000], 12),
+            );
+            assert_eq!(decode(&d), vec![-2048, -1, 2047, 0]);
+        }
+
+        /// With ABPP < NBPP the value is ABPP bits wide and the nonsignificant
+        /// bits are 0 (JBP §5.13.2.14, §5.13.2.15), so the sign bit is ABPP−1
+        /// whether the significant bits sit high (PJUST=L) or low (PJUST=R).
+        #[test]
+        fn sign_bit_is_top_significant_bit() {
+            for (nbpp, abpp) in [(12u8, 11u8), (12, 8), (7, 5), (4, 3)] {
+                let (min, max) = (-(1i32 << (abpp - 1)), (1i32 << (abpp - 1)) - 1);
+                let values = vec![min, -1, 0, 1, max];
+                for pjust in [PixelJustification::Left, PixelJustification::Right] {
+                    let shift = if pjust == PixelJustification::Left {
+                        nbpp - abpp
+                    } else {
+                        0
+                    };
+                    let stored: Vec<u32> =
+                        values.iter().map(|&v| field(v, abpp) << shift).collect();
+                    let d = decoder(
+                        values.len() as u32,
+                        nbpp,
+                        abpp,
+                        PixelValueType::SignedInt,
+                        pjust,
+                        pack(&stored, nbpp),
+                    );
+                    assert_eq!(decode(&d), values, "NBPP {nbpp}, ABPP {abpp}, {pjust:?}");
+                }
+            }
+        }
+
+        /// A malformed ABPP (0, or not below NBPP) sign-extends from bit NBPP−1.
+        #[test]
+        fn malformed_abpp_sign_extends_from_nbpp() {
+            for abpp in [0u8, 12, 13, 99] {
+                let d = decoder(
+                    3,
+                    12,
+                    abpp,
+                    PixelValueType::SignedInt,
+                    PixelJustification::Left,
+                    pack(&[0x800, 0xFFF, 0x7FF], 12),
+                );
+                assert_eq!(decode(&d), vec![-2048, -1, 2047], "ABPP {abpp}");
+            }
+        }
+
+        /// PVTYPE=INT is not sign-extended.
+        #[test]
+        fn unsigned_values_unchanged() {
+            let d = decoder(
+                2,
+                12,
+                12,
+                PixelValueType::UnsignedInt,
+                PixelJustification::Right,
+                pack(&[0x800, 0xFFF], 12),
+            );
+            let (data, _) = d.decode_block(0, 0, 0, None).unwrap().into_test_parts();
+            let got: Vec<u16> = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_ne_bytes(c))
+                .collect();
+            assert_eq!(got, vec![0x800, 0xFFF]);
         }
     }
 
