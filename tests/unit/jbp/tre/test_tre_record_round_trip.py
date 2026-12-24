@@ -232,6 +232,52 @@ MPDSRA = (
 OFFSET = (("LINE", "12345671"), ("SAMPLE", "12345672"))
 
 
+# ---------------------------------------------------------------------------
+# PATCHA (115-byte form), PIATGA, REGPTB and SECTGA
+# ---------------------------------------------------------------------------
+
+PATCHA = (
+    ("PAT_NO", "0001"), ("LAST_PAT_FLAG", "1"), ("LNSTRT", "0000001"),
+    ("LNSTOP", "0001024"), ("AZL", "01024"), ("NVL", "01024"), ("FVL", "001"),
+    ("NPIXEL", "01024"), ("FVPIX", "00001"), ("FRAME", "   "), ("UTC", "32400.00"),
+    ("SHEAD", "359.999"), ("GRAVITY", "31.0000"), ("INS_V_NC", "+1111"),
+    ("INS_V_EC", "+2222"), ("INS_V_DC", "+3333"), ("OFFLAT", "-11.1111"),
+    ("OFFLONG", "-22.2222"), ("TRACK", "359"), ("GSWEEP", "119.99"),
+    ("SHEAR", "0.850000"),
+)
+
+PIATGA = (
+    ("TGTUTM", "018591234567890"), ("PIATGAID", "BE123456789012 "),
+    ("PIACTRY", "US"), ("PIACAT", "98765"), ("TGTGEO", "071131N0183250E"),
+    ("DATUM", "X34"), ("TGTNAME", "AIRBASE".ljust(38)), ("PERCOVER", "010"),
+)
+
+SECTGA = (("SEC_ID", "TGT1PRIME_ID"), ("SEC_BE", "TGT1PRIME_BE   "), ("RESERVED_001", "0"))
+
+
+def _regptb() -> dict:
+    """Four registration points (Table P-7): CEL = 4 + 4 * 77 = 312."""
+    points = [
+        ("PII:1:0", "+044.3510266483", "+033.3648157404", "00000000001", "00000000001"),
+        ("PII:1:1", "+044.3542459563", "+033.3648157404", "00000000512", "00000000001"),
+        ("PII:1:2", "+044.3542459563", "+033.3615964362", "00000000512", "00000000512"),
+        ("PII:1:3", "+044.3510266483", "+033.3615964362", "00000000001", "00000000512"),
+    ]
+    raw = f"{len(points):04d}"
+    decoded = []
+    for pid, lon, lat, dix, diy in points:
+        point = {
+            "PID": pid.ljust(10), "LON": lon, "LAT": lat, "ZVL": " " * 15,
+            "DIX": dix, "DIY": diy,
+        }
+        raw += "".join(point.values())
+        decoded.append(point)
+    return {
+        "cedata": raw.encode("ascii"),
+        "decoded": {"NUM_PTS": f"{len(points):04d}", "POINTS": decoded},
+    }
+
+
 _CMETAA_SOURCE = "STDI-0002 v2.1, Section 17.7"
 
 RECORDS = [
@@ -293,6 +339,34 @@ RECORDS = [
         source="MIL-STD-2500A, App B, Table B-2",
         **_flat(OFFSET),
         total_bytes=16,
+    ),
+    Record(
+        id="patcha",
+        tre="tre_patcha",
+        source="STDI-0002 v2.1, Table 8-20",
+        **_flat(PATCHA),
+        total_bytes=115,
+    ),
+    Record(
+        id="piatga",
+        tre="tre_piatga",
+        source="STDI-0002 v2.1, Table 10-8",
+        **_flat(PIATGA),
+        total_bytes=96,
+    ),
+    Record(
+        id="regptb",
+        tre="tre_regptb",
+        source="STDI-0002 Vol 1, App P, Table P-7",
+        **_regptb(),
+        total_bytes=312,
+    ),
+    Record(
+        id="sectga",
+        tre="tre_sectga",
+        source="STDI-0002 Vol 1, App E, Table E-23",
+        **_flat(SECTGA),
+        total_bytes=28,
     ),
 ]
 
