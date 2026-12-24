@@ -2,7 +2,7 @@
 
 This module provides :class:`OversightMLParser`, a single VirtualiZarr parser
 that works for any imagery format the library supports: NITF (2.0, 2.1,
-NSIF 1.0, SICD, SIDD), standalone JPEG 2000 (.j2k, .jp2), TIFF, and
+NSIF 1.0 and 01.01, SICD, SIDD), standalone JPEG 2000 (.j2k, .jp2), TIFF, and
 GeoTIFF.  Format detection is handled by ``IO.open()`` — the parser itself
 is format-agnostic.
 
@@ -884,7 +884,7 @@ def _discover_rset_companions(url: str) -> dict[int, str]:
 class OversightMLParser:
     """VirtualiZarr parser for any imagery format supported by IO.open().
 
-    Supports NITF (2.0, 2.1, NSIF 1.0, SICD, SIDD), standalone JPEG 2000
+    Supports NITF (2.0, 2.1, NSIF 1.0 and 01.01, SICD, SIDD), standalone JPEG 2000
     (.j2k, .jp2), TIFF, and GeoTIFF.  Format detection is derived from the URL
     extension — the parser itself is format-agnostic.
 

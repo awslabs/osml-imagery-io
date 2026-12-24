@@ -14,14 +14,21 @@ use std::sync::Arc;
 
 /// Detected NITF format variant.
 ///
-/// NITF files can be either NITF 2.1 (US standard) or NSIF 1.0 (NATO variant).
-/// The format is determined by the magic number at the start of the file.
+/// NITF files can be NITF 2.1 (US standard) or NSIF (NATO variant) 1.0 or
+/// 01.01. The format is determined by the magic number at the start of the file.
+///
+/// JBP-2024.1 profiles NITF 02.10 and NSIF 01.01 with one file header table
+/// (Table 5.11-1); only the FHDR/FVER values differ (§5.11.1.1, §5.11.1.2). NSIF
+/// 1.0 shares the same layout, so every variant reads and writes through the
+/// NITF 02.10 structure definitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NitfFormat {
     /// NITF 2.1 format (magic: "NITF02.10")
     Nitf21,
     /// NSIF 1.0 format (magic: "NSIF01.00")
     Nsif10,
+    /// NSIF 01.01 format (magic: "NSIF01.01")
+    Nsif11,
 }
 
 impl NitfFormat {
@@ -30,30 +37,48 @@ impl NitfFormat {
         match self {
             NitfFormat::Nitf21 => "NITF02.10",
             NitfFormat::Nsif10 => "NSIF01.00",
+            NitfFormat::Nsif11 => "NSIF01.01",
+        }
+    }
+
+    /// Whether this is an NSIF variant.
+    pub fn is_nsif(&self) -> bool {
+        matches!(self, NitfFormat::Nsif10 | NitfFormat::Nsif11)
+    }
+
+    /// The NSIF variant a file version (`FVER`) names, if any.
+    ///
+    /// Trailing spaces are ignored. Anything other than `01.00` or `01.01`
+    /// (including NITF's `02.10`) is `None`.
+    pub fn nsif_from_fver(fver: &str) -> Option<Self> {
+        match fver.trim_end() {
+            "01.00" => Some(NitfFormat::Nsif10),
+            "01.01" => Some(NitfFormat::Nsif11),
+            _ => None,
         }
     }
 
     /// Returns the structure definition name for the file header.
     pub fn file_header_definition(&self) -> &'static str {
-        // NSIF 1.0 uses the same structure as NITF 2.1
+        // NSIF uses the same structure as NITF 2.1 (JBP Table 5.11-1)
         "nitf_02.10_file_header"
     }
 
     /// Returns the structure definition name for image subheaders.
     pub fn image_subheader_definition(&self) -> &'static str {
-        // NSIF 1.0 uses the same structure as NITF 2.1
+        // NSIF uses the same structure as NITF 2.1
         "nitf_02.10_image_subheader"
     }
 
     /// Returns the structure definition name for graphic subheaders.
     pub fn graphic_subheader_definition(&self) -> &'static str {
-        // NSIF 1.0 uses the same structure as NITF 2.1
+        // NSIF uses the same structure as NITF 2.1
         "nitf_02.10_graphic_subheader"
     }
 
     /// Returns the structure definition name for text subheaders.
     pub fn text_subheader_definition(&self) -> &'static str {
-        // NSIF 1.0 uses the same structure as NITF 2.1
+        // NSIF uses the same structure as NITF 2.1
         "nitf_02.10_text_subheader"
     }
 }
@@ -63,6 +88,7 @@ impl std::fmt::Display for NitfFormat {
         match self {
             NitfFormat::Nitf21 => write!(f, "NITF 2.1"),
             NitfFormat::Nsif10 => write!(f, "NSIF 1.0"),
+            NitfFormat::Nsif11 => write!(f, "NSIF 01.01"),
         }
     }
 }
@@ -674,12 +700,13 @@ mod tests {
     fn nitf_format_magic() {
         assert_eq!(NitfFormat::Nitf21.magic(), "NITF02.10");
         assert_eq!(NitfFormat::Nsif10.magic(), "NSIF01.00");
+        assert_eq!(NitfFormat::Nsif11.magic(), "NSIF01.01");
     }
 
     #[test]
     fn nitf_format_file_header_definition() {
-        // Both NITF 2.1 and NSIF 1.0 use the same structure definitions
-        // since NSIF 1.0 is structurally identical to NITF 2.1
+        // NITF 2.1 and both NSIF versions use the same structure definitions
+        // since NSIF is structurally identical to NITF 2.1
         assert_eq!(
             NitfFormat::Nitf21.file_header_definition(),
             "nitf_02.10_file_header"
@@ -688,12 +715,38 @@ mod tests {
             NitfFormat::Nsif10.file_header_definition(),
             "nitf_02.10_file_header"
         );
+        assert_eq!(
+            NitfFormat::Nsif11.file_header_definition(),
+            "nitf_02.10_file_header"
+        );
+    }
+
+    #[test]
+    fn nitf_format_nsif_from_fver() {
+        assert_eq!(
+            NitfFormat::nsif_from_fver("01.00"),
+            Some(NitfFormat::Nsif10)
+        );
+        assert_eq!(
+            NitfFormat::nsif_from_fver("01.01"),
+            Some(NitfFormat::Nsif11)
+        );
+        assert_eq!(
+            NitfFormat::nsif_from_fver("01.01 "),
+            Some(NitfFormat::Nsif11)
+        );
+        assert_eq!(NitfFormat::nsif_from_fver("02.10"), None);
+        assert_eq!(NitfFormat::nsif_from_fver(""), None);
+        assert!(NitfFormat::Nsif10.is_nsif());
+        assert!(NitfFormat::Nsif11.is_nsif());
+        assert!(!NitfFormat::Nitf21.is_nsif());
     }
 
     #[test]
     fn nitf_format_display() {
         assert_eq!(NitfFormat::Nitf21.to_string(), "NITF 2.1");
         assert_eq!(NitfFormat::Nsif10.to_string(), "NSIF 1.0");
+        assert_eq!(NitfFormat::Nsif11.to_string(), "NSIF 01.01");
     }
 
     #[test]

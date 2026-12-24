@@ -282,7 +282,7 @@ COG-specific test properties:
 
 NSIF is a version variant of the JBP container, not a separate format. The file structure, IC codes, and compression schemes are identical to NITF 2.1. NSIF tests belong in `jbp/` and focus on:
 
-- Version string roundtrip: write as `"nsif"`, read back, verify header identifies as NSIF 1.0
+- Version string roundtrip: write as `"nsif"`, read back, verify header identifies as NSIF 01.01 (and `"nsif10"` as NSIF 01.00)
 - Any NSIF-specific field constraints
 - Optionally parametrize existing roundtrip tests over `format=["nitf", "nsif"]`
 

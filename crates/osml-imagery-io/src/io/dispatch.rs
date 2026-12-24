@@ -38,7 +38,7 @@ pub(crate) fn reader_for(
     let _ = structures;
     Ok(match format {
         #[cfg(feature = "nitf")]
-        Format::Nitf | Format::Nsif => Box::new(
+        Format::Nitf | Format::Nsif | Format::Nsif10 | Format::Nsif11 => Box::new(
             crate::jbp::JBPDatasetReader::from_buffer_with_registry(buffer, structures.registry())?,
         ),
         #[cfg(feature = "tiff")]
@@ -82,19 +82,24 @@ pub(crate) fn writer_for(
     let _ = structures;
     Ok(match format {
         #[cfg(feature = "nitf")]
-        Format::Nitf | Format::Nsif => {
+        Format::Nitf | Format::Nsif | Format::Nsif10 | Format::Nsif11 => {
             use crate::jbp::{JBPDatasetWriter, NitfFormat};
 
-            let version = if format == Format::Nitf {
-                NitfFormat::Nitf21
-            } else {
-                NitfFormat::Nsif10
+            // Plain NSIF output is NSIF01.01, the version JBP-2024.1 profiles,
+            // unless the file metadata's FVER keeps an NSIF source's version. A
+            // format that names its version writes exactly that version.
+            let (version, pinned) = match format {
+                Format::Nitf => (NitfFormat::Nitf21, true),
+                Format::Nsif10 => (NitfFormat::Nsif10, true),
+                Format::Nsif11 => (NitfFormat::Nsif11, true),
+                _ => (NitfFormat::Nsif11, false),
             };
-            Box::new(JBPDatasetWriter::new_with_output_and_registry(
+            let writer = JBPDatasetWriter::new_with_output_and_registry(
                 output,
                 version,
                 structures.registry(),
-            )?)
+            )?;
+            Box::new(if pinned { writer.pin_version() } else { writer })
         }
         #[cfg(feature = "tiff")]
         Format::Tiff => Box::new(crate::tiff::TIFFDatasetWriter::new_with_output(output)?),

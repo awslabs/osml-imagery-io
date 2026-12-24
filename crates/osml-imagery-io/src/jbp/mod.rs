@@ -8,7 +8,7 @@
 //!
 //! - [`JBPDatasetReader`] - Reader for NITF/NSIF files implementing DatasetReader
 //! - [`JBPDatasetWriter`] - Writer for NITF/NSIF files implementing DatasetWriter
-//! - [`NitfFormat`] - Detected format variant (NITF 2.1 or NSIF 1.0)
+//! - [`NitfFormat`] - Detected format variant (NITF 2.1, NSIF 1.0 or NSIF 01.01)
 //! - [`SegmentOffsets`] - Pre-calculated segment offsets for direct access
 
 #[cfg(feature = "nitf")]

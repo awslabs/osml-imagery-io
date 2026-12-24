@@ -535,7 +535,10 @@ All default to `"U"` for classification and blank for everything else.
 
 Some fields are always computed by the writer and cannot be overridden:
 
-- `FHDR`, `FVER` — determined by the output format (NITF 2.1 / NSIF 1.0)
+- `FHDR`, `FVER` — determined by the output format: `NITF02.10` for NITF,
+  `NSIF01.00` for `"nsif10"`, `NSIF01.01` for `"nsif11"`; for plain `"nsif"`,
+  `NSIF01.01` unless `FVER` is `"01.00"` or `"01.01"`, which is kept (so a copy keeps
+  an NSIF source's version)
 - `FL`, `HL` — computed from actual file and header lengths
 - `NUMI`, `NUMS`, `NUMT`, `NUMDES`, `NUMRES` — segment counts
 - Segment length arrays (`LISH`/`LI`, `LSSH`/`LS`, etc.)

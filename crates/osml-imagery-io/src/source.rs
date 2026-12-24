@@ -226,7 +226,12 @@ impl ByteSource {
 /// into several requests.
 pub(crate) fn remote_header_hint(format: Format) -> Option<u64> {
     match format {
-        Format::Tiff | Format::Jpeg2000 | Format::Nitf | Format::Nsif => Some(64 * 1024),
+        Format::Tiff
+        | Format::Jpeg2000
+        | Format::Nitf
+        | Format::Nsif
+        | Format::Nsif10
+        | Format::Nsif11 => Some(64 * 1024),
         Format::Dted => Some(4 * 1024),
         Format::Png | Format::Jpeg => None,
     }
