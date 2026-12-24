@@ -434,7 +434,7 @@ pub fn compress_8bit(
 /// The decompressed pixel data at `expected_width × expected_height` dimensions,
 /// with any libjpeg warning (see [`Decompressed`]). If the JPEG stream is smaller
 /// than expected (partial edge block), the output is zero-padded to the expected
-/// dimensions.
+/// dimensions. Multi-band output is pixel-interleaved (RGBRGB...) in both cases.
 ///
 /// # Edge block handling
 ///
@@ -493,21 +493,19 @@ pub fn decompress_8bit(
     }
 
     // Non-conformant edge block: JPEG stream is smaller than the declared block
-    // size (see doc comment above). Zero-pad each band to the expected dimensions
-    // so callers receive data at the full block size.
-    let expected_band_size = expected_width * expected_height;
-    let jpeg_band_size = width * height;
-    let mut padded = vec![0u8; num_bands * expected_band_size];
+    // size (see doc comment above). TurboJPEG returns pixel-interleaved rows
+    // (`TJPF_RGB` for 3 bands), so copy each decoded row into the top-left of a
+    // zeroed block-size buffer with the same interleaved layout.
+    let src_row = width * num_bands;
+    let dst_row = expected_width * num_bands;
+    let mut padded = vec![0u8; expected_height * dst_row];
 
-    for band in 0..num_bands {
-        let src_offset = band * jpeg_band_size;
-        let dst_offset = band * expected_band_size;
-        for row in 0..height {
-            let src_start = src_offset + row * width;
-            let dst_start = dst_offset + row * expected_width;
-            padded[dst_start..dst_start + width]
-                .copy_from_slice(&decoded[src_start..src_start + width]);
-        }
+    for (src, dst) in decoded
+        .chunks_exact(src_row)
+        .zip(padded.chunks_exact_mut(dst_row))
+        .take(height)
+    {
+        dst[..src_row].copy_from_slice(src);
     }
 
     Ok(Decompressed {
@@ -747,15 +745,31 @@ mod tests {
 
     #[test]
     fn test_partial_block_rgb_pads_to_expected() {
-        let jpeg_w = 6;
-        let jpeg_h = 6;
-        let block_w = 8;
-        let block_h = 8;
+        // A 3-band stream smaller than the block must come back pixel-interleaved
+        // (RGBRGB...) at the block size, like a full-size stream: the decoded rows
+        // in the top-left corner, zeros elsewhere. Each band carries a different
+        // smooth gradient so a row or band taken from the wrong offset shows up.
+        let jpeg_w = 16;
+        let jpeg_h = 12;
+        let block_w = 24;
+        let block_h = 20;
         let num_bands = 3;
 
-        let mut src = vec![128u8; jpeg_w * jpeg_h * num_bands];
-        for (i, px) in src.iter_mut().enumerate() {
-            *px = (i * 5 % 256) as u8;
+        let expected = |row: usize, col: usize, band: usize| -> i32 {
+            match band {
+                0 => (col * 14) as i32,
+                1 => (row * 18) as i32,
+                _ => 250 - ((row + col) * 7) as i32,
+            }
+        };
+
+        let mut src = vec![0u8; jpeg_w * jpeg_h * num_bands];
+        for row in 0..jpeg_h {
+            for col in 0..jpeg_w {
+                for band in 0..num_bands {
+                    src[(row * jpeg_w + col) * num_bands + band] = expected(row, col, band) as u8;
+                }
+            }
         }
 
         let jpeg_data = compress_8bit(&src, jpeg_w, jpeg_h, num_bands, 95).unwrap();
@@ -763,6 +777,23 @@ mod tests {
             .unwrap()
             .pixels;
         assert_eq!(decoded.len(), block_w * block_h * num_bands);
+
+        for row in 0..block_h {
+            for col in 0..block_w {
+                for band in 0..num_bands {
+                    let dec = decoded[(row * block_w + col) * num_bands + band] as i32;
+                    if row < jpeg_h && col < jpeg_w {
+                        let want = expected(row, col, band);
+                        assert!(
+                            (dec - want).abs() <= 20,
+                            "pixel ({row},{col}) band {band}: decoded {dec}, expected {want}"
+                        );
+                    } else {
+                        assert_eq!(dec, 0, "pad pixel ({row},{col}) band {band} should be zero");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

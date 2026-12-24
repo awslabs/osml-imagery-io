@@ -1142,6 +1142,60 @@ mod tests {
         }
 
         #[test]
+        fn test_decode_undersized_rgb_block_is_band_sequential() {
+            // An IMODE=P RGB stream smaller than the block (an edge block written
+            // at its clipped size) decodes to the full block, band-sequential,
+            // with each band's pixels in the top-left corner and zeros elsewhere.
+            let (jpeg_w, jpeg_h) = (16, 8);
+            let (block_w, block_h) = (24, 16);
+            let value = |row: usize, col: usize, band: usize| -> i32 {
+                match band {
+                    0 => (col * 14) as i32,
+                    1 => (row * 28) as i32,
+                    _ => 240 - (col * 10) as i32,
+                }
+            };
+            let mut src = vec![0u8; jpeg_w * jpeg_h * 3];
+            for row in 0..jpeg_h {
+                for col in 0..jpeg_w {
+                    for band in 0..3 {
+                        src[(row * jpeg_w + col) * 3 + band] = value(row, col, band) as u8;
+                    }
+                }
+            }
+            let jpeg_data = compress_8bit(&src, jpeg_w, jpeg_h, 3, 95).unwrap();
+
+            let decoder = JpegBlockDecoder::new(
+                8,
+                3,
+                block_w,
+                block_h,
+                InterleaveMode::P,
+                JpegColorSpace::Rgb,
+            )
+            .unwrap();
+            let decoded = decoder.decode_block(&jpeg_data).unwrap();
+            assert_eq!(decoded.len(), block_w * block_h * 3);
+
+            for band in 0..3 {
+                for row in 0..block_h {
+                    for col in 0..block_w {
+                        let dec = decoded[band * block_w * block_h + row * block_w + col] as i32;
+                        if row < jpeg_h && col < jpeg_w {
+                            let want = value(row, col, band);
+                            assert!(
+                                (dec - want).abs() <= 20,
+                                "band {band} pixel ({row},{col}): decoded {dec}, expected {want}"
+                            );
+                        } else {
+                            assert_eq!(dec, 0, "band {band} pad pixel ({row},{col})");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn test_decode_multiband_single_band() {
             // Single band should work with decode_multiband_block
             let width = 8;
