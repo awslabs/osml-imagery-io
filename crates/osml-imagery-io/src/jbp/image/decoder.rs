@@ -227,8 +227,9 @@ pub trait BlockDecoder: Send + Sync {
     /// The band as a native-endian `[1, rows, cols]` tensor.
     ///
     /// # Errors
-    /// `CodecError::Unsupported` unless the decoder stores bands as separate planes
-    /// (uncompressed only); `CodecError::Decode` if the offset is out of range.
+    /// `CodecError::Unsupported` unless the decoder stores each band of a block
+    /// separately (uncompressed planes, or one JPEG stream per band for IC=M3);
+    /// `CodecError::Decode` if the offset is out of range.
     fn decode_band_at_offset(
         &self,
         offset: u64,
@@ -238,7 +239,7 @@ pub trait BlockDecoder: Send + Sync {
     ) -> Result<DlTensor, CodecError> {
         let _ = (offset, block_row, block_col, resolution_level);
         Err(CodecError::Unsupported(
-            "Per-band block offsets are supported only for uncompressed images".into(),
+            "Per-band block offsets are supported only for uncompressed and JPEG DCT images".into(),
         ))
     }
 

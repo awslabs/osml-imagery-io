@@ -319,6 +319,21 @@ impl JpegBlockDecoder {
         ))
     }
 
+    /// Decode one band's JPEG stream (one component, at the block size).
+    ///
+    /// Under IMODE=S each block of each band is its own JPEG stream whose frame
+    /// holds only that band (MIL-STD-188-198A §4.15.2, §5.2.3.3.2.2).
+    #[cfg(feature = "jpeg")]
+    pub fn decode_band_stream(&self, jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
+        use crate::jpeg::ffi;
+
+        if self.bits_per_pixel == 8 {
+            Ok(ffi::decompress_8bit(jpeg_data, self.block_width, self.block_height, 1)?.pixels)
+        } else {
+            ffi::decompress_12bit(jpeg_data, self.block_width, self.block_height)
+        }
+    }
+
     /// Convert pixel-interleaved data to band-sequential format.
     ///
     /// Input: RGBRGBRGB... (pixel interleaved)
@@ -751,6 +766,67 @@ impl BlockDecoder for JpegNitfBlockDecoder {
         };
 
         self.crop_and_select(&decoded, actual_rows, actual_cols, bands)
+    }
+
+    /// Masked IMODE=S (IC=M3): the band's mask record points at a JPEG stream
+    /// holding only that band of the block, coded at the full block size
+    /// (MIL-STD-188-198A §5.2.3.3.2.2; JBP-2021.2-063/064).
+    fn decode_band_at_offset(
+        &self,
+        offset: u64,
+        block_row: u32,
+        block_col: u32,
+        resolution_level: u32,
+    ) -> Result<DlTensor, CodecError> {
+        if resolution_level != 0 {
+            return Err(CodecError::InvalidBlockCoordinates(
+                block_row,
+                block_col,
+                resolution_level,
+            ));
+        }
+        if block_row >= self.nbpc || block_col >= self.nbpr {
+            return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
+        }
+        let (actual_rows, actual_cols) = self.actual_block_dimensions(block_row, block_col);
+
+        // The image data is resident after construction (materialized in `new`).
+        let image_bytes = self.image_data.as_bytes();
+        let stream = usize::try_from(offset)
+            .ok()
+            .and_then(|start| image_bytes.get(start..))
+            .filter(|rest| !rest.is_empty())
+            .ok_or_else(|| {
+                CodecError::Decode(format!(
+                    "Band offset {} exceeds image data length {}",
+                    offset,
+                    image_bytes.len()
+                ))
+            })?;
+        let end = find_jpeg_end(stream).ok_or_else(|| {
+            CodecError::Decode("Could not find JPEG EOI marker in band data".into())
+        })?;
+        let decoded = self.jpeg_decoder.decode_band_stream(&stream[..end])?;
+
+        let bpp = self.bytes_per_pixel();
+        let full_row = self.nppbh as usize * bpp;
+        if decoded.len() < self.nppbv as usize * full_row {
+            return Err(CodecError::Decode(format!(
+                "Decoded JPEG band has {} bytes, expected {}",
+                decoded.len(),
+                self.nppbv as usize * full_row
+            )));
+        }
+        let mut tensor = DlTensor::for_block([1, actual_rows, actual_cols], self.pixel_type)?;
+        let row_bytes = actual_cols as usize * bpp;
+        for (row, out) in tensor
+            .as_mut_bytes()?
+            .chunks_exact_mut(row_bytes)
+            .enumerate()
+        {
+            out.copy_from_slice(&decoded[row * full_row..row * full_row + row_bytes]);
+        }
+        Ok(tensor)
     }
 
     fn tile_index(&self) -> Option<TileIndex> {
