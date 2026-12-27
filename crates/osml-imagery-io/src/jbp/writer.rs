@@ -1634,6 +1634,91 @@ impl JBPDatasetWriter {
         }
     }
 
+    /// Encode a masked JPEG DCT image (IC=M3) with IMODE=S and more than one band.
+    ///
+    /// One JPEG stream per block per band, each holding only that band
+    /// (MIL-STD-188-198A §4.15.2), with its own mask record, band-major (JBP
+    /// §5.13.4.6). The streams are laid out in the same order: every block of band
+    /// 0, then band 1, and so on (MIL-STD-188-198A §5.2.3.3.2.2). Returns the mask
+    /// table followed by the streams.
+    #[cfg_attr(not(feature = "jpeg"), allow(unused_variables, unused_mut))]
+    fn encode_masked_jpeg_band_sequential(
+        assembler: &TileAssembler<'_>,
+        provided_blocks: &HashSet<(u32, u32)>,
+        mut mask: crate::jbp::image::ImageDataMask,
+        hints: &EncodingHints,
+        props: &ImageProperties,
+    ) -> Result<Vec<u8>, CodecError> {
+        #[cfg(not(feature = "jpeg"))]
+        return Err(CodecError::Unsupported(
+            "JPEG DCT compression (IC=M3) requires the 'jpeg' feature to be enabled.".into(),
+        ));
+
+        #[cfg(feature = "jpeg")]
+        {
+            let (grid_rows, grid_cols) = assembler.output_grid_size();
+            let nbands = props.nbands as usize;
+            let blocks_per_band = (grid_rows * grid_cols) as usize;
+            let mut band_streams: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); nbands];
+
+            for block_row in 0..grid_rows {
+                for block_col in 0..grid_cols {
+                    if !provided_blocks.contains(&(block_row, block_col)) {
+                        continue;
+                    }
+                    let block_index = (block_row * grid_cols + block_col) as usize;
+                    let tile = assembler.get_output_tile(block_row, block_col)?;
+                    let tile_data = tile.as_bytes()?;
+                    let [_, rows, cols] = tile.block_shape();
+                    let plane = tile_data.len() / nbands;
+
+                    for (band, streams) in band_streams.iter_mut().enumerate() {
+                        // A one-band, one-block encoder whose image is this tile and
+                        // whose block is the nominal size: every stream is a full
+                        // NPPBV x NPPBH JPEG, an edge tile filled out to it
+                        // (JBP-2021.2-063/064).
+                        let mut block_encoder = create_block_encoder(
+                            "C3",
+                            rows,
+                            cols,
+                            1,
+                            props.nbpp as u8,
+                            false,
+                            InterleaveMode::B,
+                            hints.nppbh,
+                            hints.nppbv,
+                            None, // No J2K hints for JPEG
+                            hints.comrat.as_deref(),
+                        )?;
+                        block_encoder.encode_block(
+                            0,
+                            0,
+                            &tile_data[band * plane..(band + 1) * plane],
+                            [1, rows, cols],
+                        )?;
+                        streams.push((block_index, block_encoder.finalize()?));
+                    }
+                }
+            }
+
+            // Masked blocks already have EMPTY_BLOCK_OFFSET from from_provided_blocks.
+            let mut encoded_data = Vec::new();
+            for (band, streams) in band_streams.into_iter().enumerate() {
+                for (block_index, stream) in streams {
+                    mask.block_offsets[band * blocks_per_band + block_index] =
+                        encoded_data.len() as u32;
+                    encoded_data.extend_from_slice(&stream);
+                }
+            }
+
+            let mask_bytes = mask.to_bytes();
+            let mut result = Vec::with_capacity(mask_bytes.len() + encoded_data.len());
+            result.extend_from_slice(&mask_bytes);
+            result.extend_from_slice(&encoded_data);
+            Ok(result)
+        }
+    }
+
     /// Encode image data using BlockEncoder and TileAssembler.
     ///
     /// This method uses the block-based encoding architecture to convert image data
@@ -1833,6 +1918,15 @@ impl JBPDatasetWriter {
                 result.extend_from_slice(&encoded_data);
 
                 Ok(result)
+            } else if encoding_ic == "C3" && imode == InterleaveMode::S && props.nbands > 1 {
+                drop(encoder);
+                Self::encode_masked_jpeg_band_sequential(
+                    &assembler,
+                    &provided_blocks,
+                    mask,
+                    hints,
+                    props,
+                )
             } else if encoding_ic == "C3" {
                 // Masked JPEG DCT image (M3): encode each block as a separate JPEG stream.
                 // The decoder expects each block to be a standalone JPEG stream.
@@ -8131,6 +8225,118 @@ mod jpeg_edge_block_tests {
                             "{ic} {bands}-band block ({block_row}, {block_col}): error {worst}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Number of components (Nf) in a JPEG stream's SOF.
+    fn jpeg_components(data: &[u8]) -> u8 {
+        let mut pos = 2;
+        loop {
+            let marker = data[pos + 1];
+            let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+            if (0xC0..=0xC3).contains(&marker) {
+                return data[pos + 9];
+            }
+            assert_ne!(marker, 0xDA, "no SOF before the scan");
+            pos += 2 + len;
+        }
+    }
+
+    #[test]
+    fn masked_jpeg_imode_s_records_every_band() {
+        // Under IMODE=S every band of every block has its own record (JBP
+        // §5.13.4.6), pointing at a full-size one-band JPEG stream
+        // (MIL-STD-188-198A §4.15.2), stored band-major (§5.2.3.3.2.2).
+        let skip = [(0, 0)];
+        let bands = 3;
+        let provider = image(bands, "M3", "S", &skip);
+        let encoded = encode(&provider, "M3", "S");
+        let (mask, _) =
+            ImageDataMask::parse(&encoded, GRID.0 * GRID.1, bands, InterleaveMode::S).unwrap();
+        let data = &encoded[mask.image_data_offset as usize..];
+        let mut expected_offset = 0;
+        for band in 0..bands {
+            for block_row in 0..GRID.0 {
+                for block_col in 0..GRID.1 {
+                    let offset = mask.get_block_offset(
+                        block_row,
+                        block_col,
+                        GRID.1,
+                        GRID.0,
+                        band,
+                        InterleaveMode::S,
+                    );
+                    if skip.contains(&(block_row, block_col)) {
+                        assert_eq!(offset, None);
+                        continue;
+                    }
+                    let offset = offset.expect("present block has an offset") as usize;
+                    assert_eq!(
+                        offset, expected_offset,
+                        "band {band} ({block_row}, {block_col})"
+                    );
+                    let (sof, len) = jpeg_stream(&data[offset..]);
+                    assert_eq!(sof, (BLOCK as u16, BLOCK as u16));
+                    assert_eq!(jpeg_components(&data[offset..]), 1);
+                    expected_offset += len;
+                }
+            }
+        }
+        assert_eq!(expected_offset, data.len());
+    }
+
+    #[test]
+    fn masked_jpeg_imode_s_round_trip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("m3_s.ntf");
+        let skip = [(0, 1)];
+        let bands = 3;
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        let provider = Arc::new(image(bands, "M3", "S", &skip));
+        writer
+            .add_asset("image:0", AssetProvider::Image(provider), "Image", "", &[])
+            .unwrap();
+        writer.close().unwrap();
+
+        let buffer = OwnedBuffer::from_vec(std::fs::read(&path).unwrap());
+        let reader = JBPDatasetReader::from_buffer(buffer).unwrap();
+        let key = reader
+            .get_asset_keys(None, None)
+            .into_iter()
+            .next()
+            .unwrap();
+        let image = reader.get_asset(&key).unwrap().as_image().unwrap().clone();
+        for selection in [vec![0u32, 1, 2], vec![2], vec![2, 0]] {
+            for block_row in 0..GRID.0 {
+                for block_col in 0..GRID.1 {
+                    let present = !skip.contains(&(block_row, block_col));
+                    assert_eq!(image.has_block(block_row, block_col, 0).unwrap(), present);
+                    if !present {
+                        continue;
+                    }
+                    let block = image
+                        .get_block(block_row, block_col, 0, Some(&selection))
+                        .unwrap();
+                    let got = block.as_bytes().unwrap();
+                    let all = block_pixels(bands, block_row, block_col);
+                    let plane = all.len() / bands as usize;
+                    let want: Vec<u8> = selection
+                        .iter()
+                        .flat_map(|&b| all[b as usize * plane..(b as usize + 1) * plane].to_vec())
+                        .collect();
+                    assert_eq!(got.len(), want.len());
+                    let worst = got
+                        .iter()
+                        .zip(&want)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap();
+                    assert!(
+                        worst <= 8,
+                        "bands {selection:?} block ({block_row}, {block_col}): error {worst}"
+                    );
                 }
             }
         }

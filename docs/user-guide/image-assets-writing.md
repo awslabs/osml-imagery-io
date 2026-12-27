@@ -551,6 +551,11 @@ downsampled JPEG with a 2048×2048 dimension limit.
 | NBPP | `8` | Number of bits per pixel. Must be 8 (8-bit pixels only) for JPEG DCT |
 | COMRAT | `00.0`–`99.9` | Quality factor (default: 75.0) |
 
+For `M3` with `IMODE=S` and more than one band, every band of every block is written
+as its own one-band JPEG stream with its own block mask record, all of the first band's blocks
+first (MIL-STD-188-198A §5.2.3.3.2.2, JBP §5.13.4.6). On read, each band is decoded
+from its own record, and a band whose record marks it absent is filled.
+
 ```python
 # JPEG at quality 85
 metadata = BufferedMetadataProvider()

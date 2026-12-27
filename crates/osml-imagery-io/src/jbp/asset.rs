@@ -340,11 +340,11 @@ impl JBPImageAssetProvider {
         )
     }
 
-    /// Read a block of a masked IMODE=S uncompressed image with a block table.
+    /// Read a block of a masked IMODE=S image (IC=NM or M3) with a block table.
     ///
     /// Each band of each block has its own mask record (JBP §5.13.4.6): the band's
-    /// plane is read at IMDATOFF plus that record, or filled when the record marks
-    /// it absent (0xFFFFFFFF).
+    /// plane (NM) or JPEG stream (M3) is read at IMDATOFF plus that record, or
+    /// filled when the record marks it absent (0xFFFFFFFF).
     fn get_band_separated_masked_block(
         &self,
         mask: &ImageDataMask,
@@ -517,11 +517,14 @@ impl ImageAssetProvider for JBPImageAssetProvider {
         if let Some(ref mask) = self.mask {
             let imode = subheader.imode()?;
 
-            // Masked IMODE=S uncompressed data with a block table: every band of a
-            // block has its own offset (BMRnBNDm, JBP §5.13.4.6), so read band by band.
+            // Masked IMODE=S data with a block table: every band of a block has its
+            // own offset (BMRnBNDm, JBP §5.13.4.6), so read band by band. Of the
+            // compressions this library reads, only JPEG DCT (M3) allows IMODE=S
+            // (JBP §5.13.2.32); its bands are separate streams (MIL-STD-188-198A
+            // §5.2.3.3.2.2).
             if imode == InterleaveMode::S
                 && mask.block_mask_record_length != 0
-                && subheader.ic()? == "NM"
+                && matches!(subheader.ic()?.trim(), "NM" | "M3")
             {
                 return self.get_band_separated_masked_block(
                     mask,
@@ -1932,6 +1935,137 @@ mod tests {
     fn masked_imode_s_band_out_of_range_is_an_error() {
         let provider = imode_s_block_mask_provider();
         assert!(provider.get_block(0, 0, 0, Some(&[3])).is_err());
+    }
+
+    // Masked JPEG DCT (IC=M3), IMODE=S: one JPEG stream per block per band
+    // (MIL-STD-188-198A §4.15.2), each with its own mask record (JBP §5.13.4.6).
+
+    /// Value of every pixel of `band` in block `block` of the M3 IMODE=S fixture.
+    #[cfg(feature = "jpeg")]
+    fn m3_imode_s_value(band: u32, block: u32) -> u8 {
+        (30 + band * 70 + block * 15) as u8
+    }
+
+    /// 7x6 (rows x cols), 3 bands, 4x4 blocks (2x2 grid, clipped on the right and
+    /// bottom). Each band of each block is a constant full-size 4x4 one-band JPEG
+    /// stream; the streams are stored in reverse (band, block) order and band 1 of
+    /// block (0, 1) is not stored at all.
+    #[cfg(feature = "jpeg")]
+    fn m3_imode_s_provider() -> JBPImageAssetProvider {
+        let spec = ImageSegmentSpec {
+            ic: b"M3",
+            imode: b'S',
+            nbands: 3,
+            nrows: 7,
+            ncols: 6,
+            nbpr: 2,
+            nbpc: 2,
+            nppbh: 4,
+            nppbv: 4,
+        };
+        let blocks = spec.nbpr * spec.nbpc;
+        let records = blocks * spec.nbands;
+        // IMDATOFF(4) + BMRLNTH(2) + TMRLNTH(2) + TPXCDLNTH(2) + TPXCD(1) + BMR records
+        let header_len = 11 + 4 * records;
+
+        let mut streams = Vec::new();
+        let mut offsets = vec![0xFFFF_FFFFu32; records as usize];
+        for band in (0..spec.nbands).rev() {
+            for block in (0..blocks).rev() {
+                if (band, block) == IMODE_S_MASKED {
+                    continue;
+                }
+                offsets[(band * blocks + block) as usize] = streams.len() as u32;
+                let plane = vec![m3_imode_s_value(band, block); 16];
+                streams.extend(crate::jpeg::ffi::compress_8bit(&plane, 4, 4, 1, 100).unwrap());
+            }
+        }
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&header_len.to_be_bytes()); // IMDATOFF
+        data.extend_from_slice(&4u16.to_be_bytes()); // BMRLNTH
+        data.extend_from_slice(&0u16.to_be_bytes()); // TMRLNTH: no pad pixel mask
+        data.extend_from_slice(&8u16.to_be_bytes()); // TPXCDLNTH
+        data.push(IMODE_S_PAD); // TPXCD
+        for offset in offsets {
+            data.extend_from_slice(&offset.to_be_bytes());
+        }
+        assert_eq!(data.len() as u32, header_len);
+        data.extend_from_slice(&streams);
+
+        let (file_data, subheader_len, image_data_len) = build_image_segment(&spec, data);
+        let metadata = create_test_metadata(create_test_definition());
+        let location = SegmentLocation::new(0, subheader_len, subheader_len, image_data_len);
+        JBPImageAssetProvider::new(
+            "image:0".to_string(),
+            "Test Image".to_string(),
+            "A test image segment".to_string(),
+            vec![crate::Role::DATA],
+            location,
+            file_data,
+            metadata,
+            create_test_registry(),
+            test_format(),
+        )
+        .unwrap()
+    }
+
+    /// Checks block (`br`, `bc`) of [`m3_imode_s_provider`] read with `bands`.
+    #[cfg(feature = "jpeg")]
+    fn assert_m3_imode_s_block(provider: &JBPImageAssetProvider, br: u32, bc: u32, bands: &[u32]) {
+        let (rows, cols) = (if br == 0 { 4 } else { 3 }, if bc == 0 { 4 } else { 2 });
+        let request = (!bands.is_empty()).then_some(bands);
+        let (bytes, shape) = provider
+            .get_block(br, bc, 0, request)
+            .unwrap()
+            .into_test_parts();
+        let selected: Vec<u32> = if bands.is_empty() {
+            vec![0, 1, 2]
+        } else {
+            bands.to_vec()
+        };
+        assert_eq!(shape, [selected.len() as u32, rows, cols]);
+        let plane = (rows * cols) as usize;
+        for (got, &band) in bytes.chunks_exact(plane).zip(&selected) {
+            let block = br * 2 + bc;
+            if (band, block) == IMODE_S_MASKED {
+                assert!(
+                    got.iter().all(|&p| p == IMODE_S_PAD),
+                    "band {band} block {block}"
+                );
+            } else {
+                let want = m3_imode_s_value(band, block);
+                assert!(
+                    got.iter().all(|&p| p.abs_diff(want) <= 1),
+                    "band {band} block {block}: {got:?}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn masked_m3_imode_s_reads_each_band_at_its_own_offset() {
+        let provider = m3_imode_s_provider();
+        for br in 0..2 {
+            for bc in 0..2 {
+                assert!(provider.has_block(br, bc, 0).unwrap());
+                assert_m3_imode_s_block(&provider, br, bc, &[]);
+            }
+        }
+    }
+
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn masked_m3_imode_s_band_subset_returns_the_selected_bands() {
+        let provider = m3_imode_s_provider();
+        for bands in [vec![2u32], vec![1], vec![2, 0], vec![1, 2]] {
+            for br in 0..2 {
+                for bc in 0..2 {
+                    assert_m3_imode_s_block(&provider, br, bc, &bands);
+                }
+            }
+        }
     }
 
     // Remote-backing tests: the slice-first conversion must work over a `Remote`
