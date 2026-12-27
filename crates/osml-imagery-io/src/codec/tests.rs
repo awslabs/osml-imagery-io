@@ -524,6 +524,27 @@ fn nitf_nc_bit_packed_left_justified() {
     assert_eq!(t.as_slice::<u16>().unwrap(), &[2047, 1]);
 }
 
+/// A byte-aligned PJUST=L chunk (NBPP 16, ABPP 11) decodes right-justified: the
+/// stored values `0xFFE0` and `0x0020` are 2047 and 1.
+#[test]
+fn nitf_nc_byte_aligned_left_justified() {
+    let p = JbpRawParams {
+        nbpp: 16,
+        abpp: 11,
+        pvtype: PixelValueType::UnsignedInt,
+        imode: InterleaveMode::B,
+        nbands: 1,
+        pjust: PixelJustification::Left,
+        block_width: 2,
+        block_height: 1,
+        band_separated: false,
+    };
+    let config = CodecConfig::new(Params::JbpRaw(p));
+    let t = decode_tile(&config, &[0xFF, 0xE0, 0x00, 0x20]).unwrap();
+    assert_eq!(t.shape(), [1, 1, 2]);
+    assert_eq!(t.as_slice::<u16>().unwrap(), &[2047, 1]);
+}
+
 /// A bit-packed PVTYPE=SI chunk (NBPP 12) decodes sign-extended: the stored
 /// fields `0x800` and `0xFFF` are −2048 and −1.
 #[test]

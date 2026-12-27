@@ -192,7 +192,7 @@ impl UncompressedBlockDecoder {
         self.packed_band_size_bytes() * (self.nbands as usize)
     }
 
-    /// Right shift that moves a bit-packed pixel's significant bits to the low end.
+    /// Right shift that moves a pixel's significant bits to the low end.
     ///
     /// With PJUST=L and ABPP < NBPP the ABPP significant bits sit in the high bits
     /// of the NBPP-bit field and the low `NBPP - ABPP` bits are zero fill
@@ -313,6 +313,39 @@ impl UncompressedBlockDecoder {
         }
     }
 
+    /// Right-justifies byte-aligned pixel values in place.
+    ///
+    /// `pixels` holds native-endian values of `ceil(NBPP / 8)` bytes each. With
+    /// PJUST=L and ABPP < NBPP the significant bits are the high bits of each value
+    /// (JBP §5.13.2.15), so each value is shifted down by NBPP − ABPP, as
+    /// [`Self::unpack_bitstream`] does for bit-packed NBPP. Only PVTYPE INT and SI
+    /// are integer values; bit-packed NBPP was already handled while unpacking.
+    fn justify_byte_aligned(&self, pixels: &mut [u8]) {
+        let shift = self.left_justified_shift();
+        if shift == 0
+            || self.is_bit_packed()
+            || !matches!(
+                self.pvtype,
+                PixelValueType::UnsignedInt | PixelValueType::SignedInt
+            )
+        {
+            return;
+        }
+        macro_rules! shift_values {
+            ($u:ty) => {
+                for c in pixels.as_chunks_mut::<{ size_of::<$u>() }>().0 {
+                    *c = (<$u>::from_ne_bytes(*c) >> shift).to_ne_bytes();
+                }
+            };
+        }
+        match self.bytes_per_pixel() {
+            1 => shift_values!(u8),
+            2 => shift_values!(u16),
+            4 => shift_values!(u32),
+            _ => {}
+        }
+    }
+
     /// The `PixelType` decoded blocks carry, as `JBPImageAssetProvider` reports it.
     fn pixel_type(&self) -> PixelType {
         self.pvtype.to_pixel_type(self.nbpp)
@@ -400,6 +433,7 @@ impl UncompressedBlockDecoder {
                 }
             }
         }
+        self.justify_byte_aligned(dst);
         Ok(tensor)
     }
 
@@ -811,11 +845,9 @@ impl BlockDecoder for UncompressedBlockDecoder {
 
         let raw = self.image_data.try_slice(start..end)?;
         let mut tensor = DlTensor::for_block([1, actual_rows, actual_cols], self.pixel_type())?;
-        swap_be_to_ne_into(
-            raw.as_bytes(),
-            tensor.as_mut_bytes()?,
-            swap_width(self.pvtype, bpp),
-        );
+        let dst = tensor.as_mut_bytes()?;
+        swap_be_to_ne_into(raw.as_bytes(), dst, swap_width(self.pvtype, bpp));
+        self.justify_byte_aligned(dst);
         Ok(tensor)
     }
 
@@ -1901,6 +1933,175 @@ mod tests {
                 .map(|&c| u16::from_ne_bytes(c))
                 .collect();
             assert_eq!(got, vec![0x800, 0xFFF]);
+        }
+    }
+
+    /// PJUST and ABPP < NBPP on byte-aligned NBPP (8, 16, 32): stored values
+    /// are whole big-endian containers, justified per JBP §5.13.2.15.
+    mod byte_aligned_justification_tests {
+        use super::*;
+
+        /// Stores `values` big-endian in `ceil(nbpp / 8)` bytes each.
+        fn store(values: &[u64], nbpp: u8) -> Vec<u8> {
+            let bpp = (nbpp as usize).div_ceil(8);
+            values
+                .iter()
+                .flat_map(|v| v.to_be_bytes()[8 - bpp..].to_vec())
+                .collect()
+        }
+
+        /// Reads decoded native-endian values of `ceil(nbpp / 8)` bytes each.
+        fn values(data: &[u8], nbpp: u8) -> Vec<u64> {
+            let bpp = (nbpp as usize).div_ceil(8);
+            data.chunks_exact(bpp)
+                .map(|c| match bpp {
+                    1 => u64::from(c[0]),
+                    2 => u64::from(u16::from_ne_bytes([c[0], c[1]])),
+                    _ => u64::from(u32::from_ne_bytes(c.try_into().unwrap())),
+                })
+                .collect()
+        }
+
+        /// A one-band, one-row, one-block IMODE=B decoder.
+        fn row_decoder(
+            nbpp: u8,
+            abpp: u8,
+            pvtype: PixelValueType,
+            pjust: PixelJustification,
+            stored: &[u64],
+        ) -> UncompressedBlockDecoder {
+            let n = stored.len() as u32;
+            UncompressedBlockDecoder {
+                abpp,
+                pvtype,
+                pjust,
+                ..create_test_decoder(
+                    1,
+                    n,
+                    1,
+                    1,
+                    n,
+                    1,
+                    1,
+                    nbpp,
+                    InterleaveMode::B,
+                    store(stored, nbpp),
+                )
+            }
+        }
+
+        fn decode(decoder: &UncompressedBlockDecoder) -> Vec<u64> {
+            let (data, _) = decoder
+                .decode_block(0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
+            values(&data, decoder.nbpp)
+        }
+
+        /// The bug report's case (NBPP 16, ABPP 11, PJUST=L read ×32) and the
+        /// other container widths.
+        #[test]
+        fn left_justified_values_decode_right_justified() {
+            for (nbpp, abpp) in [(8u8, 5u8), (16, 11), (16, 12), (32, 24)] {
+                let max = (1u64 << abpp) - 1;
+                let expected = vec![0, 1, max / 3, max - 1, max];
+                let stored: Vec<u64> = expected.iter().map(|v| v << (nbpp - abpp)).collect();
+                let d = row_decoder(
+                    nbpp,
+                    abpp,
+                    PixelValueType::UnsignedInt,
+                    PixelJustification::Left,
+                    &stored,
+                );
+                assert_eq!(decode(&d), expected, "NBPP {nbpp}, ABPP {abpp}");
+            }
+        }
+
+        /// Every IMODE, full and edge blocks, band selection, and the masked
+        /// (`decode_block_at_offset`, `decode_band_at_offset`) paths: PJUST=L
+        /// decodes to the PJUST=R reading of the same bytes shifted down.
+        #[test]
+        fn left_justified_every_read_path() {
+            let (nbpp, abpp) = (16u8, 11u8);
+            // 3 × 3 image in 2 × 2 blocks, 2 bands: four blocks of 2·2·2 values.
+            let stored: Vec<u64> = (0..32u64).map(|i| (i * 61 % 2048) << 5).collect();
+            for imode in [
+                InterleaveMode::B,
+                InterleaveMode::P,
+                InterleaveMode::R,
+                InterleaveMode::S,
+            ] {
+                let make = |pjust| UncompressedBlockDecoder {
+                    abpp,
+                    pjust,
+                    ..create_test_decoder(3, 3, 2, 2, 2, 2, 2, nbpp, imode, store(&stored, nbpp))
+                };
+                let (left, right) = (
+                    make(PixelJustification::Left),
+                    make(PixelJustification::Right),
+                );
+                let shifted = |t: DlTensor| -> Vec<u64> {
+                    values(&t.into_test_parts().0, nbpp)
+                        .into_iter()
+                        .map(|v| v >> 5)
+                        .collect()
+                };
+                let plain = |t: DlTensor| values(&t.into_test_parts().0, nbpp);
+                for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    for bands in [None, Some(&[1u32][..])] {
+                        assert_eq!(
+                            plain(left.decode_block(row, col, 0, bands).unwrap()),
+                            shifted(right.decode_block(row, col, 0, bands).unwrap()),
+                            "{imode:?} block ({row}, {col}) bands {bands:?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    plain(left.decode_block_at_offset(16, 1, 1, 0, None).unwrap()),
+                    shifted(right.decode_block_at_offset(16, 1, 1, 0, None).unwrap()),
+                    "{imode:?} decode_block_at_offset"
+                );
+                assert_eq!(
+                    plain(left.decode_band_at_offset(8, 0, 0, 0).unwrap()),
+                    shifted(right.decode_band_at_offset(8, 0, 0, 0).unwrap()),
+                    "{imode:?} decode_band_at_offset"
+                );
+            }
+        }
+
+        /// PJUST=R, a malformed ABPP (0, or not below NBPP) and non-integer
+        /// PVTYPEs leave the stored values as they are.
+        #[test]
+        fn values_not_shifted() {
+            let stored = [0x07FF, 0x0400, 0x0001];
+            let d = row_decoder(
+                16,
+                11,
+                PixelValueType::UnsignedInt,
+                PixelJustification::Right,
+                &stored,
+            );
+            assert_eq!(decode(&d), stored, "PJUST=R");
+            for abpp in [0u8, 16, 17, 99] {
+                let stored = [0xFFFF, 0x8000, 0x0001];
+                let d = row_decoder(
+                    16,
+                    abpp,
+                    PixelValueType::UnsignedInt,
+                    PixelJustification::Left,
+                    &stored,
+                );
+                assert_eq!(decode(&d), stored, "ABPP {abpp}");
+            }
+            let stored = [u64::from(1.5f32.to_bits())];
+            let d = row_decoder(
+                32,
+                24,
+                PixelValueType::Real,
+                PixelJustification::Left,
+                &stored,
+            );
+            assert_eq!(decode(&d), stored, "PVTYPE=R");
         }
     }
 
