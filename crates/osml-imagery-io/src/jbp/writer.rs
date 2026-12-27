@@ -1661,7 +1661,9 @@ impl JBPDatasetWriter {
         hints: &EncodingHints,
         props: &ImageProperties,
     ) -> Result<Vec<u8>, CodecError> {
-        use crate::jbp::image::{is_masked_ic, swap_ne_to_be, unmask_ic, ImageDataMask};
+        use crate::jbp::image::encoder::BlockEncoder;
+        use crate::jbp::image::nc_encoder::UncompressedBlockEncoder;
+        use crate::jbp::image::{is_masked_ic, unmask_ic, ImageDataMask};
 
         // Parse IMODE from hints
         let imode = InterleaveMode::from_char(hints.imode.chars().next().unwrap_or('B'))?;
@@ -1687,17 +1689,21 @@ impl JBPDatasetWriter {
         // rather than as one 8-byte value.
         let is_complex = provider.pixel_value_type() == crate::types::PixelType::Complex64;
 
-        // For masked compressed images (M8, MD, M3), we don't need the initial multi-tile encoder
-        // because we create per-block single-tile encoders later. Skip creating it
-        // to avoid issues with decomposition levels vs image dimensions.
-        let is_masked_compressed =
-            is_masked && (encoding_ic == "C8" || encoding_ic == "CD" || encoding_ic == "C3");
+        // Masked images (NM, M8, MD, M3) are encoded block by block with one-block
+        // encoders below, so we don't need the initial multi-tile encoder. Skip
+        // creating it to avoid issues with decomposition levels vs image dimensions
+        // (and a whole-image buffer for NM).
+        let is_masked_per_block = is_masked
+            && (encoding_ic == "NC"
+                || encoding_ic == "C8"
+                || encoding_ic == "CD"
+                || encoding_ic == "C3");
 
         // Create the block encoder based on IC code (use underlying compression for masked)
-        // Skip for masked compressed images - we'll create per-block encoders later
+        // Skip for masked images encoded per block - we'll create per-block encoders later
         #[cfg(feature = "jpeg2000")]
         let encoder: Option<Box<dyn crate::jbp::image::encoder::BlockEncoder>> =
-            if is_masked_compressed {
+            if is_masked_per_block {
                 None
             } else {
                 Some(create_block_encoder(
@@ -1717,7 +1723,7 @@ impl JBPDatasetWriter {
 
         #[cfg(not(feature = "jpeg2000"))]
         let encoder: Option<Box<dyn crate::jbp::image::encoder::BlockEncoder>> =
-            if is_masked_compressed {
+            if is_masked_per_block {
                 None
             } else {
                 Some(create_block_encoder(
@@ -1758,27 +1764,53 @@ impl JBPDatasetWriter {
             // the encoder which handles its own offset tracking.
             if encoding_ic == "NC" {
                 // Uncompressed masked image: encode blocks sequentially
+                drop(encoder);
                 let mut encoded_data = Vec::new();
-                let bpp = (props.nbpp as usize).div_ceil(8);
 
                 for block_row in 0..grid_rows {
                     for block_col in 0..grid_cols {
                         let block_index = (block_row * grid_cols + block_col) as usize;
 
                         if provided_blocks.contains(&(block_row, block_col)) {
-                            // Get the tile data
                             let tile = assembler.get_output_tile(block_row, block_col)?;
-                            let tile_data = tile.as_bytes()?;
                             let shape = tile.block_shape();
+
+                            // Once the mask gives its offset, an NM block is stored
+                            // exactly like an NC block: a full NPPBH x NPPBV block
+                            // filled on the right and at the bottom
+                            // (JBP-2021.2-063/064), bit-packed for sub-byte NBPP
+                            // (JBP-2021.2-067), big-endian (JBP-2021.2-013). A
+                            // one-block NC encoder whose image is this tile and whose
+                            // block is the nominal size writes exactly that.
+                            let mut block_encoder = UncompressedBlockEncoder::new(
+                                shape[1],
+                                shape[2],
+                                props.nbands,
+                                props.nbpp as u8,
+                                imode,
+                                hints.nppbh,
+                                hints.nppbv,
+                            );
+                            let tile_data = tile.as_bytes()?;
+                            if is_complex {
+                                // As on the unmasked path: the block encoder swaps
+                                // 8-byte pixels whole, so pre-swap the f32 halves.
+                                let mut fixed = tile_data.to_vec();
+                                crate::jbp::image::decoder::swap_complex_halves(&mut fixed);
+                                block_encoder.encode_block(0, 0, &fixed, shape)?;
+                            } else {
+                                block_encoder.encode_block(0, 0, tile_data, shape)?;
+                            }
+                            let block = Box::new(block_encoder).finalize()?;
 
                             // Record the offset where this block starts. Under IMODE=S
                             // every band has its own record, band-major (JBP §5.13.4.6);
-                            // the block's bands are written as consecutive planes.
+                            // the block's bands are written as consecutive full planes.
                             let block_start = encoded_data.len() as u32;
                             if imode == InterleaveMode::S {
                                 let blocks_per_band = (grid_rows * grid_cols) as usize;
-                                let plane = (shape[1] * shape[2]) as usize * bpp;
-                                for band in 0..shape[0] as usize {
+                                let plane = block.len() / props.nbands as usize;
+                                for band in 0..props.nbands as usize {
                                     mask.block_offsets[band * blocks_per_band + block_index] =
                                         block_start + (band * plane) as u32;
                                 }
@@ -1786,21 +1818,7 @@ impl JBPDatasetWriter {
                                 mask.block_offsets[block_index] = block_start;
                             }
 
-                            // NITF mandates big-endian for uncompressed multi-byte pixel data
-                            // (JBP Section 4.6.2, requirement JBP-2021.2-013). Convert from
-                            // native-endian (internal contract) to big-endian before writing.
-                            let swap_width = if is_complex { bpp / 2 } else { bpp };
-                            let be_data = swap_ne_to_be(tile_data, swap_width);
-
-                            // Convert from BSQ to target IMODE and append
-                            let converted = crate::jbp::image::interleave::from_band_sequential(
-                                &be_data, imode, shape[1], // rows
-                                shape[2], // cols
-                                shape[0], // bands
-                                bpp,
-                            )?;
-
-                            encoded_data.extend_from_slice(&converted);
+                            encoded_data.extend_from_slice(&block);
                         }
                         // Masked blocks already have EMPTY_BLOCK_OFFSET from from_provided_blocks
                     }
@@ -8111,6 +8129,278 @@ mod jpeg_edge_block_tests {
                         assert!(
                             worst <= 8,
                             "{ic} {bands}-band block ({block_row}, {block_col}): error {worst}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Masked uncompressed (IC=NM) blocks are stored like NC blocks: full
+/// NPPBH x NPPBV with fill on the right and at the bottom (JBP-2021.2-063/064),
+/// bit-packed for sub-byte NBPP (JBP-2021.2-067), big-endian.
+#[cfg(test)]
+mod masked_nc_edge_block_tests {
+    use super::*;
+    use crate::buffered::{
+        BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
+    };
+    use crate::jbp::image::ImageDataMask;
+    use crate::jbp::JBPDatasetReader;
+    use crate::owned_buffer::OwnedBuffer;
+    use crate::traits::DatasetReaderImpl;
+    use crate::types::PixelType;
+    use tempfile::tempdir;
+
+    // 7 x 5 in 4 x 3 blocks: a 2 x 2 grid whose right column holds 3 valid
+    // columns and whose bottom row holds 2 valid rows.
+    const ROWS: u32 = 5;
+    const COLS: u32 = 7;
+    const BH: u32 = 4;
+    const BV: u32 = 3;
+    const GRID: (u32, u32) = (2, 2);
+    const BANDS: u32 = 2;
+    /// Block (0, 0) is left out, so every stored block is an edge block.
+    const SKIP: (u32, u32) = (0, 0);
+
+    /// (container type, NBPP) cases: bit-packed and byte-aligned.
+    const CASES: [(PixelType, u32); 6] = [
+        (PixelType::UInt8, 1),
+        (PixelType::UInt8, 2),
+        (PixelType::UInt8, 4),
+        (PixelType::UInt8, 8),
+        (PixelType::UInt16, 12),
+        (PixelType::UInt16, 16),
+    ];
+
+    fn sample(nbpp: u32, band: u32, row: u32, col: u32) -> u32 {
+        (band * 7 + row * 5 + col * 3 + 1) % (1u32 << nbpp.min(16))
+    }
+
+    fn rows_cols(block_row: u32, block_col: u32) -> (u32, u32) {
+        (BV.min(ROWS - block_row * BV), BH.min(COLS - block_col * BH))
+    }
+
+    /// One block's pixels clipped to the image, BSQ, native-endian containers.
+    fn block_pixels(ty: PixelType, nbpp: u32, block_row: u32, block_col: u32) -> Vec<u8> {
+        let (rows, cols) = rows_cols(block_row, block_col);
+        let mut out = Vec::new();
+        for band in 0..BANDS {
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = sample(nbpp, band, block_row * BV + r, block_col * BH + c);
+                    match ty {
+                        PixelType::UInt8 => out.push(v as u8),
+                        _ => out.extend_from_slice(&(v as u16).to_ne_bytes()),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The expected stored bytes of one block, built independently of the
+    /// encoder: NPPBH x NPPBV values per band (fill 0), in IMODE order, each
+    /// band (B/S) or the whole block (P/R) one MSB-first bitstream zero-filled to
+    /// a byte.
+    fn expected_block(nbpp: u32, imode: char, block_row: u32, block_col: u32) -> Vec<u8> {
+        let (rows, cols) = rows_cols(block_row, block_col);
+        let v = |band: u32, r: u32, c: u32| {
+            if r < rows && c < cols {
+                sample(nbpp, band, block_row * BV + r, block_col * BH + c)
+            } else {
+                0
+            }
+        };
+        let mut streams: Vec<Vec<u32>> = Vec::new();
+        match imode {
+            'B' | 'S' => {
+                for band in 0..BANDS {
+                    let mut s = Vec::new();
+                    for r in 0..BV {
+                        s.extend((0..BH).map(|c| v(band, r, c)));
+                    }
+                    streams.push(s);
+                }
+            }
+            'P' => {
+                let mut s = Vec::new();
+                for r in 0..BV {
+                    for c in 0..BH {
+                        s.extend((0..BANDS).map(|band| v(band, r, c)));
+                    }
+                }
+                streams.push(s);
+            }
+            'R' => {
+                let mut s = Vec::new();
+                for r in 0..BV {
+                    for band in 0..BANDS {
+                        s.extend((0..BH).map(|c| v(band, r, c)));
+                    }
+                }
+                streams.push(s);
+            }
+            _ => unreachable!(),
+        }
+        let mut out = Vec::new();
+        for s in streams {
+            let mut bytes = vec![0u8; (s.len() * nbpp as usize).div_ceil(8)];
+            for (i, value) in s.iter().enumerate() {
+                for b in 0..nbpp as usize {
+                    if (value >> (nbpp as usize - 1 - b)) & 1 == 1 {
+                        let bit = i * nbpp as usize + b;
+                        bytes[bit / 8] |= 0x80 >> (bit % 8);
+                    }
+                }
+            }
+            out.extend(bytes);
+        }
+        out
+    }
+
+    fn imodes(nbpp: u32) -> &'static [char] {
+        // Bit-packed IMODE P/R is not supported (stored like B); test B and S.
+        if nbpp.is_multiple_of(8) {
+            &['B', 'P', 'R', 'S']
+        } else {
+            &['B', 'S']
+        }
+    }
+
+    fn image(ty: PixelType, nbpp: u32, imode: char) -> BufferedImageAssetProvider {
+        let config = MemoryImageConfig::new(COLS, ROWS)
+            .with_bands(BANDS)
+            .with_block_size(BH, BV)
+            .with_pixel_type(ty)
+            .with_bits_per_pixel(nbpp)
+            .with_actual_bits_per_pixel(nbpp);
+        let meta = BufferedMetadataProvider::new();
+        meta.set("IC", serde_json::json!("NM"));
+        meta.set("IMODE", serde_json::json!(imode.to_string()));
+        let provider =
+            BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(meta));
+        for block_row in 0..GRID.0 {
+            for block_col in 0..GRID.1 {
+                if (block_row, block_col) != SKIP {
+                    provider
+                        .set_block_bytes(
+                            block_row,
+                            block_col,
+                            &block_pixels(ty, nbpp, block_row, block_col),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        provider
+    }
+
+    #[test]
+    fn masked_nc_edge_blocks_written_full_size() {
+        for (ty, nbpp) in CASES {
+            for &imode in imodes(nbpp) {
+                let provider = image(ty, nbpp, imode);
+                let hints = EncodingHints {
+                    imode: imode.to_string(),
+                    ic: "NM".to_string(),
+                    nppbh: BH,
+                    nppbv: BV,
+                    ..EncodingHints::default()
+                };
+                let props = ImageProperties {
+                    nrows: ROWS,
+                    ncols: COLS,
+                    nbands: BANDS,
+                    nbpp,
+                    abpp: nbpp,
+                    nppbh: BH,
+                    nppbv: BV,
+                    ..ImageProperties::default()
+                };
+                let encoded =
+                    JBPDatasetWriter::encode_image_with_block_encoder(&provider, &hints, &props)
+                        .unwrap();
+                let imode_enum = InterleaveMode::from_char(imode).unwrap();
+                let (mask, _) =
+                    ImageDataMask::parse(&encoded, GRID.0 * GRID.1, BANDS, imode_enum).unwrap();
+                let data = &encoded[mask.image_data_offset as usize..];
+                let band_size = ((BH * BV * nbpp) as usize).div_ceil(8);
+                let block_size = band_size * BANDS as usize;
+                let mut stored = 0;
+                for block_row in 0..GRID.0 {
+                    for block_col in 0..GRID.1 {
+                        let ctx = format!("NBPP {nbpp}, IMODE {imode}, ({block_row}, {block_col})");
+                        let offset = |band| {
+                            mask.get_block_offset(
+                                block_row, block_col, GRID.1, GRID.0, band, imode_enum,
+                            )
+                        };
+                        if (block_row, block_col) == SKIP {
+                            assert_eq!(offset(0), None, "{ctx}");
+                            continue;
+                        }
+                        let start = offset(0).unwrap() as usize;
+                        if imode == 'S' {
+                            assert_eq!(
+                                offset(1),
+                                Some((start + band_size) as u64),
+                                "{ctx}: band 1 record"
+                            );
+                        }
+                        assert_eq!(
+                            &data[start..start + block_size],
+                            &expected_block(nbpp, imode, block_row, block_col)[..],
+                            "{ctx}"
+                        );
+                        stored += 1;
+                    }
+                }
+                assert_eq!(
+                    data.len(),
+                    stored * block_size,
+                    "NBPP {nbpp}, IMODE {imode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn masked_nc_edge_blocks_round_trip() {
+        let dir = tempdir().unwrap();
+        for (ty, nbpp) in CASES {
+            for &imode in imodes(nbpp) {
+                let path = dir.path().join(format!("nm_{nbpp}_{imode}.ntf"));
+                let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+                let provider = Arc::new(image(ty, nbpp, imode));
+                writer
+                    .add_asset("image:0", AssetProvider::Image(provider), "Image", "", &[])
+                    .unwrap();
+                writer.close().unwrap();
+
+                let buffer = OwnedBuffer::from_vec(std::fs::read(&path).unwrap());
+                let reader = JBPDatasetReader::from_buffer(buffer).unwrap();
+                let key = reader
+                    .get_asset_keys(None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                let image = reader.get_asset(&key).unwrap().as_image().unwrap().clone();
+                assert_eq!(image.num_bits_per_pixel(), nbpp);
+                for block_row in 0..GRID.0 {
+                    for block_col in 0..GRID.1 {
+                        let ctx = format!("NBPP {nbpp}, IMODE {imode}, ({block_row}, {block_col})");
+                        let block = image.get_block(block_row, block_col, 0, None).unwrap();
+                        let (rows, cols) = rows_cols(block_row, block_col);
+                        assert_eq!(block.block_shape(), [BANDS, rows, cols], "{ctx}");
+                        if (block_row, block_col) == SKIP {
+                            continue;
+                        }
+                        assert_eq!(
+                            block.as_bytes().unwrap(),
+                            &block_pixels(ty, nbpp, block_row, block_col)[..],
+                            "{ctx}"
                         );
                     }
                 }
