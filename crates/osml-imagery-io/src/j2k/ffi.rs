@@ -1072,6 +1072,18 @@ pub struct ComponentInfo {
     pub y0: u32,
 }
 
+/// A lossless 1-band 8-bit codestream, for tests, whose image area [1, 6) x [1, 6)
+/// is tiled from the image origin with 4x4 tiles and has 2 resolutions. At level 1
+/// the image is `ceil(6/2) - ceil(1/2)` = 2 samples across and the second tile
+/// row and column, `ceil(6/2) - ceil(5/2)` = 0 samples, are empty: OpenJPEG fails
+/// to decode those tiles at that level.
+#[cfg(test)]
+pub(crate) fn encode_with_empty_reduced_tiles() -> Vec<u8> {
+    encode_with_geometry((1, 1), (6, 6), (1, 1), (4, 4), &[(1, 1)], 2, |_, i, j| {
+        (i * 40 + j * 7) as u8
+    })
+}
+
 /// Losslessly encode an 8-bit image with arbitrary SIZ geometry, for tests: the
 /// image area `[origin, end)`, a tile grid from `tile_origin` with `tile_size`
 /// tiles, one component per `subsampling` entry, and `num_resolutions` levels.

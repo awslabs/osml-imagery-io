@@ -131,7 +131,12 @@ pub trait ImageAssetProvider: AssetMetadata {
     /// Read an arbitrary pixel rectangle as one [`DlTensor`].
     ///
     /// `window` is in pixels at `resolution_level`. Reduced levels are taken to halve
-    /// the image and block dimensions per level, rounding up.
+    /// the image and block dimensions per level, rounding up. The exception is a
+    /// JPEG 2000 codestream whose image origin `(x0, y0)` (SIZ `XOsiz`, `YOsiz`, divided
+    /// by the finest component sub-sampling, rounding up) is not a multiple of
+    /// `2^level`: level `L` is then `ceil((x0 + width) / 2^L) -
+    /// ceil(x0 / 2^L)` columns wide (likewise for rows), as OpenJPEG decodes it, which
+    /// can be one fewer.
     ///
     /// # Arguments
     ///

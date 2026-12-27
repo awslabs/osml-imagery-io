@@ -10,6 +10,7 @@ use crate::codec::{CodecConfig, TileIndex};
 use crate::tensor::DlTensor;
 use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
 use crate::types::PixelType;
+use crate::window::Window;
 
 /// Wraps an `ImageAssetProvider` with a new key and overview role.
 ///
@@ -89,6 +90,17 @@ impl ImageAssetProvider for OverviewAssetWrapper {
     ) -> crate::Result<DlTensor> {
         self.inner
             .get_block(block_row, block_col, resolution_level, bands)
+    }
+
+    fn read_window(
+        &self,
+        window: Window,
+        resolution_level: u32,
+        bands: Option<&[u32]>,
+        fill: Option<f64>,
+    ) -> crate::Result<DlTensor> {
+        self.inner
+            .read_window(window, resolution_level, bands, fill)
     }
 
     fn num_resolution_levels(&self) -> u32 {

@@ -290,7 +290,9 @@ library adds no descriptor API: a descriptor comes from public provider properti
 `pad_pixel_value`, metadata) combined with the engine's own schema. Ground footprints need
 geolocation (RPCs, sensor models, GeoTIFF transforms), which is outside this library; it
 exposes the metadata they are computed from. Reduced-resolution geometry is derived by the
-caller: each level halves the image and block dimensions, rounding up.
+caller: each level halves the image and block dimensions, rounding up (a JPEG 2000
+codestream with an image origin `x0` that is not a multiple of `2^level` is
+`ceil((x0 + width) / 2^level) - ceil(x0 / 2^level)` wide instead).
 
 **Pixels materialize transiently**, inside an operator, one tile or a small batch at a
 time. To survive a shuffle, the engine caches open readers and co-locates tiles of one
