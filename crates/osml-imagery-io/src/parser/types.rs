@@ -286,6 +286,9 @@ pub enum Encoding {
     BcsA,
     /// NITF Basic Character Set - Numeric (digits 0-9, plus, minus, decimal point, slash)
     BcsN,
+    /// NITF Basic Character Set - Numeric Integer (digits 0-9, plus, minus;
+    /// JBP §4.6.3.1 "BCS-N integer")
+    BcsNI,
     /// NITF Basic Character Set - Numeric Positive Integer (digits 0-9 only)
     BcsNPI,
     /// NITF Extended Character Set - Alphanumeric: one byte per character,
@@ -301,7 +304,7 @@ impl Encoding {
     pub fn default_pad(&self) -> u8 {
         match self {
             Encoding::Ascii | Encoding::BcsA | Encoding::EcsA | Encoding::Utf8 => 0x20, // space
-            Encoding::BcsN | Encoding::BcsNPI => 0x30,                                  // '0'
+            Encoding::BcsN | Encoding::BcsNI | Encoding::BcsNPI => 0x30,                // '0'
         }
     }
 
@@ -322,6 +325,10 @@ impl Encoding {
                     || byte == 0x2D // '-'
                     || byte == 0x2E // '.'
                     || byte == 0x2F // '/'
+            }
+            Encoding::BcsNI => {
+                // Integer subset: digits 0-9, plus, minus, and space
+                (0x30..=0x39).contains(&byte) || byte == 0x20 || byte == 0x2B || byte == 0x2D
             }
             Encoding::BcsNPI => {
                 // Positive integer subset: digits 0-9 and space only
@@ -573,6 +580,23 @@ mod tests {
         // Invalid BCS-N
         assert!(!Encoding::BcsN.is_valid_byte(0x41)); // 'A'
         assert!(!Encoding::BcsN.is_valid_byte(0x3A)); // ':'
+    }
+
+    #[test]
+    fn encoding_bcs_ni_validation() {
+        // Valid BCS-N integer (JBP §4.6.3.1): digits, plus, minus; and space,
+        // as for the other numeric sets
+        assert!(Encoding::BcsNI.is_valid_byte(0x30)); // '0'
+        assert!(Encoding::BcsNI.is_valid_byte(0x39)); // '9'
+        assert!(Encoding::BcsNI.is_valid_byte(0x2B)); // '+'
+        assert!(Encoding::BcsNI.is_valid_byte(0x2D)); // '-'
+        assert!(Encoding::BcsNI.is_valid_byte(0x20)); // space
+
+        // Invalid BCS-N integer: decimal point, slash, letters
+        assert!(!Encoding::BcsNI.is_valid_byte(0x2E)); // '.'
+        assert!(!Encoding::BcsNI.is_valid_byte(0x2F)); // '/'
+        assert!(!Encoding::BcsNI.is_valid_byte(0x41)); // 'A'
+        assert_eq!(Encoding::BcsNI.default_pad(), 0x30);
     }
 
     #[test]
