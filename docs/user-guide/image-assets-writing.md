@@ -545,11 +545,25 @@ downsampled JPEG with a 2048×2048 dimension limit.
 | Field | Values | Description |
 |-------|--------|-------------|
 | IC | `C3`, `M3`, `I1` | JPEG / JPEG masked / downsampled JPEG. `I1` is limited to images ≤ 2048×2048 |
-| IMODE | `B`, `P`, `S` | Band interleave mode. `R` (row interleaved) is not supported for JPEG DCT |
+| IMODE | `B`, `P`, `S` | Band interleave mode; the band counts each allows are below. `R` (row interleaved) is not supported for JPEG DCT |
 | NPPBH | 1–8192 | Pixels per block horizontal |
 | NPPBV | 1–8192 | Pixels per block vertical |
 | NBPP | `8` | Number of bits per pixel. Must be 8 (8-bit pixels only) for JPEG DCT |
 | COMRAT | `00.0`–`99.9` | Quality factor (default: 75.0) |
+
+The image data is laid out as MIL-STD-188-198A §4.15 and §5.2.3.3 define it. A JPEG
+frame holds one or three components, so the IMODE limits the band count:
+
+| Bands | IMODE | Layout |
+|-------|-------|--------|
+| 1 | `B` (or `P`) | One JPEG stream per block |
+| 3 | `P` | One stream per block: one frame, the three bands in one interleaved scan |
+| 3 | `B` | One stream per block: one frame, one scan per band, the bands coded directly (no colour transform) |
+| 2 or more | `S` | One single-band stream per block per band: every block of the first band, then every block of the next. The image must have more than one block |
+
+Other combinations (for example 2 or 4 bands with `IMODE=B` or `P`, or `IMODE=S` with a
+single band or a single block) raise an error when the image is written. Use `IMODE=S` with more than one
+block for band counts other than 1 or 3, or another compression such as `C8`.
 
 For `M3` with `IMODE=S` and more than one band, every band of every block is written
 as its own one-band JPEG stream with its own block mask record, all of the first band's blocks

@@ -53,20 +53,60 @@ class TestJpegLossyRoundtrip:
         )
         assert_lossy_quality(array, decoded)
 
-    @given(jpeg_image_for_compression(min_size=32, max_size=64, min_bands=2, max_bands=4))
+    @given(jpeg_image_for_compression(min_size=32, max_size=64, min_bands=3, max_bands=3))
     @pbt_settings
-    def test_jpeg_8bit_multiband_roundtrip(self, image_tuple):
-        """JPEG DCT Lossy Roundtrip - 8-bit Multiband."""
+    def test_jpeg_8bit_rgb_imode_b_roundtrip(self, image_tuple):
+        """JPEG DCT Lossy Roundtrip - 8-bit RGB, one scan per band (IMODE=B)."""
         array, pixel_type, num_bands, num_rows, num_cols = image_tuple
-
-        # Skip 3-band images (tested separately as RGB)
-        assume(num_bands != 3)
-
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
             metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "B"},
+            block_width=16,
+            block_height=16,
         )
         assert_lossy_quality(array, decoded)
+
+    @given(jpeg_image_for_compression(min_size=32, max_size=64, min_bands=2, max_bands=5))
+    @pbt_settings
+    def test_jpeg_8bit_multiband_roundtrip(self, image_tuple):
+        """JPEG DCT Lossy Roundtrip - 8-bit Multiband, one stream per band (IMODE=S)."""
+        array, pixel_type, num_bands, num_rows, num_cols = image_tuple
+        # IMODE=S needs more than one block (MIL-STD-188-198A 5.2.3.3.2.2).
+        decoded = write_and_read_jbp(
+            array, pixel_type, num_bands, num_rows, num_cols,
+            metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "S"},
+            block_width=16,
+            block_height=16,
+        )
+        assert_lossy_quality(array, decoded)
+
+    @given(jpeg_image_for_compression(min_size=32, max_size=64, min_bands=2, max_bands=5))
+    @pbt_settings
+    def test_jpeg_frame_band_counts_other_than_1_or_3_rejected(self, image_tuple):
+        """A B or P frame holds 1 or 3 bands (MIL-STD-188-198A 5.2.3.3.1.3)."""
+        array, pixel_type, num_bands, num_rows, num_cols = image_tuple
+        assume(num_bands != 3)
+        for imode in ("B", "P"):
+            with pytest.raises(Exception, match="MIL-STD-188-198A"):
+                write_and_read_jbp(
+                    array, pixel_type, num_bands, num_rows, num_cols,
+                    metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": imode},
+                    block_width=16,
+                    block_height=16,
+                )
+
+    @given(jpeg_image_for_compression(min_size=32, max_size=64, min_bands=1, max_bands=1))
+    @pbt_settings
+    def test_jpeg_single_band_imode_s_rejected(self, image_tuple):
+        """IMODE=S needs more than one band (MIL-STD-188-198A 5.2.3.3.2.2)."""
+        array, pixel_type, num_bands, num_rows, num_cols = image_tuple
+        with pytest.raises(Exception, match="MIL-STD-188-198A"):
+            write_and_read_jbp(
+                array, pixel_type, num_bands, num_rows, num_cols,
+                metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "S"},
+                block_width=16,
+                block_height=16,
+            )
 
 
 @pytest.mark.property

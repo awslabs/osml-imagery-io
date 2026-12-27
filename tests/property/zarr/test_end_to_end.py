@@ -375,6 +375,10 @@ class TestEndToEndNitfJpeg:
     def test_c3_io_vs_zarr(self, image_tuple):
         """IO path and zarr path produce matching tiles for IC=C3."""
         array, pixel_type, num_bands, num_rows, num_cols = image_tuple
+        # A B frame holds 1 or 3 bands. Other band counts are one stream per band
+        # (IMODE=S), whose non-contiguous chunks a plain kerchunk reference store
+        # cannot fetch; the V3 tests cover them.
+        assume(num_bands != 2)
 
         block_size = 32
         num_rows = (num_rows // block_size) * block_size

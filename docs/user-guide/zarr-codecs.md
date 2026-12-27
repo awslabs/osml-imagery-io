@@ -103,8 +103,9 @@ How tile boundaries are calculated depends on the format and compression:
   the image dimensions, pixel type, and interleave mode. Formats that support
   sparse tile arrays (ex: NITF masked images) may have existing metadata that
   contains these boundaries.
-- JPEG tiles are length-prefixed. The parser scans the length headers
-  sequentially to locate each tile boundary.
+- NITF JPEG tiles are complete JPEG streams stored one after another. The
+  parser scans for each stream's EOI marker to locate each tile boundary;
+  under `IMODE=S` each band of a tile is its own stream.
 - JPEG 2000 codestreams use SOT (Start of Tile-part) markers that record the
   byte offset and length of each tile-part. If the codestream contains a TLM
   (Tile-part Length Marker) in its main header, the full tile index is available
