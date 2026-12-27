@@ -45,8 +45,13 @@ The JPEG data MAY use 8-bit or 12-bit sample precision as indicated by the
 ### Decoding
 
 1. Decode the JPEG stream using the specified `color_space` and `bits_per_pixel`.
+   With `imode` `"B"` or `"P"` the chunk is one stream holding one band, or three
+   bands in one frame (MIL-STD-188-198A §5.2.3.3.1.3). With `imode` `"S"` and more
+   than one band, each band of a block is its own single-band stream; the chunk is
+   one band's stream, or every band's stream one after another (§5.2.3.3.2.2).
 2. Convert the decoded pixels from the input `imode` to band-sequential (BSQ) format.
-3. Return an array with shape `(num_bands, block_height, block_width)` and `uint8` dtype (or `uint16` for 12-bit).
+3. Return an array with shape `(num_bands, block_height, block_width)` and `uint8` dtype
+   (or `uint16` for 12-bit); for an `"S"` chunk holding one band, the first dimension is 1.
 
 ### Encoding
 

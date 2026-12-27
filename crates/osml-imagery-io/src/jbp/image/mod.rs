@@ -28,6 +28,8 @@ pub mod j2k_encoder;
 pub mod jpeg_decoder;
 #[cfg(all(feature = "nitf", feature = "jpeg"))]
 pub mod jpeg_encoder;
+#[cfg(all(feature = "nitf", feature = "jpeg"))]
+mod jpeg_scans;
 #[cfg(feature = "nitf")]
 pub mod mask;
 #[cfg(feature = "nitf")]

@@ -537,6 +537,17 @@ _BAND_SELECT_COMPRESSIONS = [
 ]
 
 
+def _jpeg_band_layout(ic_code, num_bands, block_h, block_w):
+    """Return (extra hints, block_h, block_w) that keep a JPEG image inside
+    MIL-STD-188-198A: a block's frame holds 1 or 3 bands (IMODE=B), and any
+    other band count is written band-sequential (IMODE=S), which needs more
+    than one block. Images here are at least 16x16, so 8x8 blocks suffice.
+    """
+    if ic_code != "C3" or num_bands in (1, 3):
+        return {}, block_h, block_w
+    return {"IMODE": "S"}, 8, 8
+
+
 @pytest.mark.property
 class TestBandSelection:
     """Property tests for band selection in get_block().
@@ -598,13 +609,17 @@ class TestBandSelection:
             actual_block_height = num_rows
             actual_block_width = num_cols
 
+        layout_hints, actual_block_height, actual_block_width = _jpeg_band_layout(
+            ic_code, num_bands, actual_block_height, actual_block_width
+        )
+
         with tempfile.NamedTemporaryFile(suffix='.ntf', delete=False) as f:
             path = Path(f.name)
 
         try:
             metadata = BufferedMetadataProvider()
             metadata["IC"] = ic_code
-            for k, v in extra_hints.items():
+            for k, v in {**extra_hints, **layout_hints}.items():
                 metadata[k] = v
 
             provider = BufferedImageAssetProvider.create(
@@ -709,6 +724,12 @@ class TestBandSelection:
             if ic_code == "C8":
                 block_w = num_cols
                 block_h = num_rows
+
+            layout_hints, block_h, block_w = _jpeg_band_layout(
+                ic_code, num_bands, block_h, block_w
+            )
+            for k, v in layout_hints.items():
+                metadata[k] = v
 
             provider = BufferedImageAssetProvider.create(
                 key="image:0",

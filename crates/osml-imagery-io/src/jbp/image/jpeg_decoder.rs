@@ -5,13 +5,16 @@
 //!
 //! # Supported Configurations
 //!
-//! | Configuration | Pixel Type | Bands | Notes |
-//! |--------------|------------|-------|-------|
-//! | Mono 8-bit | UInt8 | 1 | Standard grayscale |
-//! | Mono 12-bit | UInt16 | 1 | Extended JPEG |
-//! | RGB 24-bit | UInt8 | 3 | Pixel interleaved |
-//! | YCbCr601 24-bit | UInt8 | 3 | Color space conversion |
-//! | Multiband 8-bit | UInt8 | 2-999 | Each band separate JPEG |
+//! The layouts are those of MIL-STD-188-198A §4.15 and §5.2.3.3:
+//!
+//! | Configuration | Pixel Type | Bands | IMODE | Layout |
+//! |--------------|------------|-------|-------|--------|
+//! | Mono 8-bit | UInt8 | 1 | any | One one-component frame per block |
+//! | Mono 12-bit | UInt16 | 1 | any | Extended JPEG |
+//! | RGB 24-bit | UInt8 | 3 | P | One frame per block, interleaved |
+//! | RGB 24-bit | UInt8 | 3 | B | One frame per block, one scan per band |
+//! | YCbCr601 24-bit | UInt8 | 3 | B, P | Color space conversion |
+//! | Multiband 8-bit | UInt8 | 2-999 | S | One one-band frame per block per band, band-major |
 //!
 //! # Requirements
 //! - 1.1: Decode JPEG DCT compressed blocks (IC=C3)
@@ -19,7 +22,7 @@
 //! - 1.3: Decode 12-bit monochrome JPEG blocks
 //! - 1.4: Decode RGB 24-bit JPEG blocks (IMODE=P)
 //! - 1.5: Decode YCbCr601 24-bit JPEG blocks with color space conversion
-//! - 1.6: Decode multiband JPEG (IMODE=B or S)
+//! - 1.6: Decode multiband JPEG (IMODE=B with 3 bands, or S)
 
 use crate::codec::{CodecConfig, JpegColor, JpegParams, Params, TileIndex};
 use crate::error::CodecError;
@@ -29,6 +32,9 @@ use crate::jbp::image::types::{ImageRepresentation, InterleaveMode};
 use crate::owned_buffer::OwnedBuffer;
 use crate::tensor::{resolve_bands, DlTensor};
 use crate::types::PixelType;
+
+#[cfg(feature = "jpeg")]
+use super::jpeg_scans::split_component_scans;
 
 /// Color space for JPEG decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +180,14 @@ impl JpegBlockDecoder {
         self.color_space
     }
 
-    /// Decode a JPEG compressed block.
+    /// Decode a block's JPEG stream under IMODE B or P.
+    ///
+    /// The stream holds the block's one band, or its three bands in one frame
+    /// (MIL-STD-188-198A §4.15.2, §5.2.3.3.1.3): one interleaved scan (P), or
+    /// one scan per band (B). A frame of one-band scans is decoded band by band,
+    /// with no colour transform, unless IREP says the bands are YCbCr601. A
+    /// frame holds no other band count; under IMODE=S each band is its own
+    /// stream (see [`Self::decode_band_stream`]).
     ///
     /// # Arguments
     /// * `jpeg_data` - The JPEG compressed data
@@ -192,128 +205,43 @@ impl JpegBlockDecoder {
     pub fn decode_block(&self, jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         use crate::jpeg::ffi;
 
-        if self.bits_per_pixel == 8 {
-            // Determine output bands based on color space
-            let output_bands = match self.color_space {
-                JpegColorSpace::Grayscale => 1,
-                JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 => 3,
-            };
-
-            // Decompress using turbojpeg
-            // Note: turbojpeg automatically handles YCbCr to RGB conversion
-            // A libjpeg warning (a recoverable stream defect) still yields the
-            // whole block; the block decoder has no channel to report it on.
-            let decoded =
-                ffi::decompress_8bit(jpeg_data, self.block_width, self.block_height, output_bands)?
-                    .pixels;
-
-            // For RGB/YCbCr, the data comes out as pixel-interleaved (RGBRGBRGB...)
-            // We need to convert to band-sequential format (RRR...GGG...BBB...)
-            if output_bands == 3 {
+        match self.num_bands {
+            1 => self.decode_band_stream(jpeg_data),
+            3 => {
+                if self.imode != InterleaveMode::P && self.color_space != JpegColorSpace::YCbCr601 {
+                    if let Some(bands) = split_component_scans(jpeg_data)? {
+                        if bands.len() != 3 {
+                            return Err(CodecError::Decode(format!(
+                                "JPEG frame has {} components, expected 3",
+                                bands.len()
+                            )));
+                        }
+                        let mut out = Vec::new();
+                        for band in &bands {
+                            out.extend_from_slice(&self.decode_band_stream(band)?);
+                        }
+                        return Ok(out);
+                    }
+                }
+                // Decompress using turbojpeg, which converts YCbCr to RGB. A
+                // libjpeg warning (a recoverable stream defect) still yields the
+                // whole block; the block decoder has no channel to report it on.
+                let decoded =
+                    ffi::decompress_8bit(jpeg_data, self.block_width, self.block_height, 3)?.pixels;
+                // Pixel-interleaved (RGBRGB...) to band-sequential (RRR...GGG...BBB...)
                 Ok(self.pixel_to_band_sequential(&decoded))
-            } else {
-                Ok(decoded)
             }
-        } else {
-            // 12-bit decoding returns u16 values packed as bytes (little-endian)
-            ffi::decompress_12bit(jpeg_data, self.block_width, self.block_height)
+            n => Err(CodecError::Unsupported(format!(
+                "a JPEG DCT block with IMODE={} holds 1 or 3 bands in one frame \
+                 (MIL-STD-188-198A §5.2.3.3.1.3); this image has {n}",
+                self.imode.to_char()
+            ))),
         }
     }
 
     /// Decode a JPEG compressed block (stub when libjpeg-turbo is not available).
     #[cfg(not(feature = "jpeg"))]
     pub fn decode_block(&self, _jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
-        Err(CodecError::Unsupported(
-            "JPEG decoding requires the jpeg feature".into(),
-        ))
-    }
-
-    /// Decode a multiband JPEG block where each band is a separate JPEG stream.
-    ///
-    /// For IMODE=B (block interleaved) or IMODE=S (sequential), each band is
-    /// encoded as a separate JPEG stream. The streams are concatenated with
-    /// 4-byte length prefixes.
-    ///
-    /// # Arguments
-    /// * `jpeg_data` - The concatenated JPEG streams with length prefixes
-    ///
-    /// # Returns
-    /// The decoded pixel data in band-sequential format.
-    ///
-    /// # Data Format
-    /// The input data is structured as:
-    /// ```text
-    /// [4-byte length BE][JPEG stream 1][4-byte length BE][JPEG stream 2]...
-    /// ```
-    ///
-    /// # Requirements
-    /// - 1.6: Multiband JPEG decoding (IMODE=B or S)
-    #[cfg(feature = "jpeg")]
-    pub fn decode_multiband_block(&self, jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
-        use crate::jpeg::ffi;
-
-        if self.num_bands == 1 {
-            // Single band - just decode directly
-            return self.decode_block(jpeg_data);
-        }
-
-        // For 3-band RGB/YCbCr with IMODE=P, the data is a single JPEG stream
-        if self.num_bands == 3
-            && self.imode == InterleaveMode::P
-            && (self.color_space == JpegColorSpace::Rgb
-                || self.color_space == JpegColorSpace::YCbCr601)
-        {
-            return self.decode_block(jpeg_data);
-        }
-
-        // For IMODE=B or S, each band is a separate JPEG stream with length prefix
-        let pixels_per_band = self.block_width * self.block_height;
-        let bytes_per_pixel = if self.bits_per_pixel == 12 { 2 } else { 1 };
-        let mut output = Vec::with_capacity(self.num_bands * pixels_per_band * bytes_per_pixel);
-
-        let mut offset = 0;
-        for band in 0..self.num_bands {
-            // Read 4-byte length prefix (big-endian)
-            if offset + 4 > jpeg_data.len() {
-                return Err(CodecError::Decode(format!(
-                    "Unexpected end of data reading length prefix for band {}",
-                    band
-                )));
-            }
-            let length = u32::from_be_bytes([
-                jpeg_data[offset],
-                jpeg_data[offset + 1],
-                jpeg_data[offset + 2],
-                jpeg_data[offset + 3],
-            ]) as usize;
-            offset += 4;
-
-            // Read JPEG stream
-            if offset + length > jpeg_data.len() {
-                return Err(CodecError::Decode(format!(
-                    "Unexpected end of data reading JPEG stream for band {} (need {} bytes at offset {}, have {})",
-                    band, length, offset, jpeg_data.len()
-                )));
-            }
-            let band_jpeg = &jpeg_data[offset..offset + length];
-            offset += length;
-
-            // Decode this band's JPEG stream
-            let band_data = if self.bits_per_pixel == 8 {
-                ffi::decompress_8bit(band_jpeg, self.block_width, self.block_height, 1)?.pixels
-            } else {
-                ffi::decompress_12bit(band_jpeg, self.block_width, self.block_height)?
-            };
-
-            output.extend_from_slice(&band_data);
-        }
-
-        Ok(output)
-    }
-
-    /// Decode a multiband JPEG block (stub when libjpeg-turbo is not available).
-    #[cfg(not(feature = "jpeg"))]
-    pub fn decode_multiband_block(&self, _jpeg_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         Err(CodecError::Unsupported(
             "JPEG decoding requires the jpeg feature".into(),
         ))
@@ -400,8 +328,10 @@ pub struct JpegNitfBlockDecoder {
     pixel_type: PixelType,
     /// Interleave mode
     imode: InterleaveMode,
-    /// Block offsets (lazily computed for multi-block images)
-    /// Each entry is (start_offset, end_offset) for the JPEG stream
+    /// Stream offsets (lazily computed for multi-block images): each entry is
+    /// (start_offset, end_offset) of one JPEG stream, in file order. That is
+    /// one per block, or under IMODE=S with several bands one per block per
+    /// band, band-major (see [`Self::band_separated`]).
     block_offsets: std::sync::OnceLock<Vec<(usize, usize)>>,
 }
 
@@ -516,82 +446,121 @@ impl JpegNitfBlockDecoder {
         (self.nbpp as usize).div_ceil(8)
     }
 
-    /// Compute block offsets by scanning through the image data for JPEG EOI markers.
+    /// Whether each band of a block is its own JPEG stream: IMODE=S with more
+    /// than one band. The streams hold every block of band 0, then every block
+    /// of band 1, and so on (MIL-STD-188-198A §5.2.3.3.2.2).
+    fn band_separated(&self) -> bool {
+        self.imode == InterleaveMode::S && self.nbands > 1
+    }
+
+    /// Compute stream offsets by scanning through the image data for JPEG EOI markers.
     ///
-    /// For multi-block JPEG images (IC=C3), each block is stored as a separate JPEG
-    /// stream concatenated together. This method scans through the data to find the
-    /// start and end of each JPEG stream.
+    /// The image data is the image's JPEG streams one after another, with
+    /// nothing between them (MIL-STD-188-198A §5.2.3.3.2): one per block, left
+    /// to right and top to bottom, or under IMODE=S with several bands one per
+    /// block per band, band-major. This scans through the data to find the start
+    /// and end of each stream.
     ///
-    /// Returns a vector of (start_offset, end_offset) tuples for each block in
-    /// row-major order.
+    /// Returns a vector of (start_offset, end_offset) tuples in file order.
     fn compute_block_offsets(&self) -> Vec<(usize, usize)> {
-        let total_blocks = (self.nbpc * self.nbpr) as usize;
-        let mut offsets = Vec::with_capacity(total_blocks);
+        let per_block = if self.band_separated() {
+            self.nbands as usize
+        } else {
+            1
+        };
+        let total_streams = (self.nbpc * self.nbpr) as usize * per_block;
+        let mut offsets = Vec::with_capacity(total_streams);
 
         // The image data is resident after construction (materialized in `new`).
         let image_bytes = self.image_data.as_bytes();
 
-        // For single-block images, the entire data is one JPEG stream
-        if total_blocks == 1 {
+        // For single-stream images, the entire data is one JPEG stream
+        if total_streams == 1 {
             offsets.push((0, image_bytes.len()));
             return offsets;
         }
 
-        // Determine if blocks contain multiple length-prefixed JPEG streams
-        // (multiband with IMODE=B or S, excluding 3-band RGB/YCbCr with IMODE=P)
-        let is_multiband_separate =
-            self.nbands > 1 && !(self.nbands == 3 && self.imode == InterleaveMode::P);
-
         // Scan through the data to find JPEG stream boundaries
         let mut current_offset = 0;
 
-        for _ in 0..total_blocks {
+        for _ in 0..total_streams {
             if current_offset >= image_bytes.len() {
-                // No more data - remaining blocks will have invalid offsets
+                // No more data - remaining streams will have invalid offsets
                 offsets.push((current_offset, current_offset));
                 continue;
             }
 
-            if is_multiband_separate {
-                // Each block has N length-prefixed JPEG streams:
-                // [4-byte len BE][JPEG stream] repeated per band
-                let block_start = current_offset;
-                for band in 0..self.nbands {
-                    if current_offset + 4 > image_bytes.len() {
-                        break;
-                    }
-                    let length = u32::from_be_bytes([
-                        image_bytes[current_offset],
-                        image_bytes[current_offset + 1],
-                        image_bytes[current_offset + 2],
-                        image_bytes[current_offset + 3],
-                    ]) as usize;
-                    current_offset += 4 + length;
-                    if current_offset > image_bytes.len() {
-                        // Truncated stream — clamp to data length
-                        current_offset = image_bytes.len();
-                        break;
-                    }
-                    let _ = band; // suppress unused warning
-                }
-                offsets.push((block_start, current_offset));
-            } else {
-                let remaining_data = &image_bytes[current_offset..];
+            let remaining_data = &image_bytes[current_offset..];
 
-                // Find the end of this JPEG stream (EOI marker)
-                if let Some(jpeg_len) = find_jpeg_end(remaining_data) {
-                    let end_offset = current_offset + jpeg_len;
-                    offsets.push((current_offset, end_offset));
-                    current_offset = end_offset;
-                } else {
-                    // No EOI found - use remaining data as the last block
-                    offsets.push((current_offset, image_bytes.len()));
-                    current_offset = image_bytes.len();
-                }
+            // Find the end of this JPEG stream (EOI marker)
+            if let Some(jpeg_len) = find_jpeg_end(remaining_data) {
+                let end_offset = current_offset + jpeg_len;
+                offsets.push((current_offset, end_offset));
+                current_offset = end_offset;
+            } else {
+                // No EOI found - use remaining data as the last stream
+                offsets.push((current_offset, image_bytes.len()));
+                current_offset = image_bytes.len();
             }
         }
 
         offsets
+    }
+
+    /// The JPEG stream of `band` (0 unless [`Self::band_separated`]) of the block
+    /// at `block_index`.
+    fn stream(&self, band: u32, block_index: usize) -> Result<&[u8], CodecError> {
+        let offsets = self.get_block_offsets();
+        let blocks = (self.nbpc * self.nbpr) as usize;
+        let index = band as usize * blocks + block_index;
+        let &(start, end) = offsets.get(index).ok_or_else(|| {
+            CodecError::Decode(format!(
+                "JPEG stream {} out of range (have {} streams)",
+                index,
+                offsets.len()
+            ))
+        })?;
+        // The image data is resident after construction (materialized in `new`).
+        let image_bytes = self.image_data.as_bytes();
+        if start >= end || end > image_bytes.len() {
+            return Err(CodecError::Decode(format!(
+                "Invalid block offsets: start={}, end={}, data_len={}",
+                start,
+                end,
+                image_bytes.len()
+            )));
+        }
+        Ok(&image_bytes[start..end])
+    }
+
+    /// Decodes one band's stream (coded at the full block size) and copies its
+    /// `actual_rows x actual_cols` top-left corner into `out`.
+    fn decode_band_into(
+        &self,
+        stream: &[u8],
+        actual_rows: u32,
+        actual_cols: u32,
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
+        let decoded = self.jpeg_decoder.decode_band_stream(stream)?;
+        let bpp = self.bytes_per_pixel();
+        let full_row = self.nppbh as usize * bpp;
+        if decoded.len() < self.nppbv as usize * full_row {
+            return Err(CodecError::Decode(format!(
+                "Decoded JPEG band has {} bytes, expected {}",
+                decoded.len(),
+                self.nppbv as usize * full_row
+            )));
+        }
+        let row_bytes = actual_cols as usize * bpp;
+        for (row, dst) in out
+            .chunks_exact_mut(row_bytes)
+            .take(actual_rows as usize)
+            .enumerate()
+        {
+            dst.copy_from_slice(&decoded[row * full_row..row * full_row + row_bytes]);
+        }
+        Ok(())
     }
 
     /// Get block offsets, computing them lazily if needed.
@@ -665,42 +634,30 @@ impl BlockDecoder for JpegNitfBlockDecoder {
 
         let (actual_rows, actual_cols) = self.actual_block_dimensions(block_row, block_col);
 
-        // Get the block offsets and find the JPEG data for this block
-        let block_offsets = self.get_block_offsets();
         let block_index = (block_row * self.nbpr + block_col) as usize;
 
-        if block_index >= block_offsets.len() {
-            return Err(CodecError::Decode(format!(
-                "Block index {} out of range (have {} blocks)",
-                block_index,
-                block_offsets.len()
-            )));
+        if self.band_separated() {
+            // IMODE=S: decode each selected band from its own stream.
+            let selected = resolve_bands(bands.filter(|b| !b.is_empty()), self.nbands)?;
+            let mut tensor = DlTensor::for_block(
+                [selected.len() as u32, actual_rows, actual_cols],
+                self.pixel_type,
+            )?;
+            let plane = actual_rows as usize * actual_cols as usize * self.bytes_per_pixel();
+            for (out, &band) in tensor
+                .as_mut_bytes()?
+                .chunks_exact_mut(plane)
+                .zip(&selected)
+            {
+                let stream = self.stream(band, block_index)?;
+                self.decode_band_into(stream, actual_rows, actual_cols, out)?;
+            }
+            return Ok(tensor);
         }
 
-        let (start_offset, end_offset) = block_offsets[block_index];
-
-        // The image data is resident after construction (materialized in `new`).
-        let image_bytes = self.image_data.as_bytes();
-        if start_offset >= end_offset || end_offset > image_bytes.len() {
-            return Err(CodecError::Decode(format!(
-                "Invalid block offsets: start={}, end={}, data_len={}",
-                start_offset,
-                end_offset,
-                image_bytes.len()
-            )));
-        }
-
-        let block_jpeg_data = &image_bytes[start_offset..end_offset];
-
-        // Decode the JPEG data
-        // For single-band or RGB/YCbCr with IMODE=P, use decode_block
-        // For multiband with IMODE=B or S, use decode_multiband_block
-        let decoded = if self.nbands == 1 || (self.nbands == 3 && self.imode == InterleaveMode::P) {
-            self.jpeg_decoder.decode_block(block_jpeg_data)?
-        } else {
-            self.jpeg_decoder.decode_multiband_block(block_jpeg_data)?
-        };
-
+        let decoded = self
+            .jpeg_decoder
+            .decode_block(self.stream(0, block_index)?)?;
         self.crop_and_select(&decoded, actual_rows, actual_cols, bands)
     }
 
@@ -758,12 +715,9 @@ impl BlockDecoder for JpegNitfBlockDecoder {
 
         let block_jpeg = &jpeg_data[..jpeg_end];
 
-        // Decode the JPEG data
-        let decoded = if self.nbands == 1 || (self.nbands == 3 && self.imode == InterleaveMode::P) {
-            self.jpeg_decoder.decode_block(block_jpeg)?
-        } else {
-            self.jpeg_decoder.decode_multiband_block(block_jpeg)?
-        };
+        // One stream holds the whole block (IMODE B or P); masked IMODE=S data
+        // is read band by band through `decode_band_at_offset`.
+        let decoded = self.jpeg_decoder.decode_block(block_jpeg)?;
 
         self.crop_and_select(&decoded, actual_rows, actual_cols, bands)
     }
@@ -806,38 +760,29 @@ impl BlockDecoder for JpegNitfBlockDecoder {
         let end = find_jpeg_end(stream).ok_or_else(|| {
             CodecError::Decode("Could not find JPEG EOI marker in band data".into())
         })?;
-        let decoded = self.jpeg_decoder.decode_band_stream(&stream[..end])?;
-
-        let bpp = self.bytes_per_pixel();
-        let full_row = self.nppbh as usize * bpp;
-        if decoded.len() < self.nppbv as usize * full_row {
-            return Err(CodecError::Decode(format!(
-                "Decoded JPEG band has {} bytes, expected {}",
-                decoded.len(),
-                self.nppbv as usize * full_row
-            )));
-        }
         let mut tensor = DlTensor::for_block([1, actual_rows, actual_cols], self.pixel_type)?;
-        let row_bytes = actual_cols as usize * bpp;
-        for (row, out) in tensor
-            .as_mut_bytes()?
-            .chunks_exact_mut(row_bytes)
-            .enumerate()
-        {
-            out.copy_from_slice(&decoded[row * full_row..row * full_row + row_bytes]);
-        }
+        self.decode_band_into(
+            &stream[..end],
+            actual_rows,
+            actual_cols,
+            tensor.as_mut_bytes()?,
+        )?;
         Ok(tensor)
     }
 
     fn tile_index(&self) -> Option<TileIndex> {
-        // One JPEG stream (or, for multiband B/S, one length-prefixed run of
-        // per-band streams) per block: every chunk holds all bands.
+        // One JPEG stream per block, holding all bands; under IMODE=S with
+        // several bands, one stream per band of each block.
         let offsets = self.get_block_offsets();
-        let mut index = TileIndex::new(false);
+        let separated = self.band_separated();
+        let blocks = (self.nbpc * self.nbpr) as usize;
+        let mut index = TileIndex::new(separated);
         for (idx, &(start, end)) in offsets.iter().enumerate() {
-            let row = idx as u32 / self.nbpr;
-            let col = idx as u32 % self.nbpr;
-            index.insert(row, col, None, &[(start as u64, (end - start) as u64)]);
+            let block = idx % blocks;
+            let row = (block / self.nbpr as usize) as u32;
+            let col = (block % self.nbpr as usize) as u32;
+            let band = separated.then_some((idx / blocks) as u32);
+            index.insert(row, col, band, &[(start as u64, (end - start) as u64)]);
         }
         index.non_empty()
     }
@@ -868,8 +813,9 @@ unsafe impl Send for JpegNitfBlockDecoder {}
 unsafe impl Sync for JpegNitfBlockDecoder {}
 
 /// Decodes one IC=C3 chunk (see [`crate::codec::decode_tile`]): a block's JPEG
-/// stream, or for multiband IMODE B/S its length-prefixed per-band streams. Edge
-/// blocks are encoded at the nominal block size (JBP-2021.2-063/064) and decode at it.
+/// stream, or under IMODE=S with several bands one band's stream, or every
+/// band's stream of a block one after another. Edge blocks are encoded at the
+/// nominal block size (JBP-2021.2-063/064) and decode at it.
 #[cfg(feature = "jpeg")]
 pub(crate) fn decode_jpeg_chunk(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor, CodecError> {
     let color_space = match p.color_space {
@@ -886,18 +832,36 @@ pub(crate) fn decode_jpeg_chunk(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor
         color_space,
     )
     .map_err(|e| CodecError::InvalidInput(e.to_string()))?;
-    // The same single-stream rule as `JpegNitfBlockDecoder::decode_block`.
-    let decoded = if p.num_bands == 1 || (p.num_bands == 3 && p.imode == InterleaveMode::P) {
-        decoder.decode_block(bytes)?
+    let (num_bands, decoded) = if p.imode == InterleaveMode::S && p.num_bands > 1 {
+        let mut streams = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let end = find_jpeg_end(rest)
+                .ok_or_else(|| CodecError::Decode("Could not find JPEG EOI marker".into()))?;
+            streams.push(&rest[..end]);
+            rest = &rest[end..];
+        }
+        if streams.len() != 1 && streams.len() != p.num_bands as usize {
+            return Err(CodecError::Decode(format!(
+                "IMODE=S JPEG chunk holds {} streams, expected 1 or {}",
+                streams.len(),
+                p.num_bands
+            )));
+        }
+        let mut decoded = Vec::new();
+        for stream in &streams {
+            decoded.extend_from_slice(&decoder.decode_band_stream(stream)?);
+        }
+        (streams.len() as u32, decoded)
     } else {
-        decoder.decode_multiband_block(bytes)?
+        (p.num_bands, decoder.decode_block(bytes)?)
     };
     let ty = if p.bits_per_pixel <= 8 {
         PixelType::UInt8
     } else {
         PixelType::UInt16
     };
-    let shape = [p.num_bands, p.block_height, p.block_width];
+    let shape = [num_bands, p.block_height, p.block_width];
     let expected =
         shape.iter().map(|&d| d as u128).product::<u128>() * ty.bytes_per_pixel() as u128;
     if decoded.len() as u128 != expected {
@@ -1272,31 +1236,30 @@ mod tests {
         }
 
         #[test]
-        fn test_decode_multiband_single_band() {
-            // Single band should work with decode_multiband_block
-            let width = 8;
-            let height = 8;
-            let src = vec![128u8; width * height];
-
-            let jpeg_data = compress_8bit(&src, width, height, 1, 90).unwrap();
-
-            let decoder = JpegBlockDecoder::new(
-                8,
-                1,
-                width,
-                height,
-                InterleaveMode::B,
-                JpegColorSpace::Grayscale,
-            )
-            .unwrap();
-
-            let decoded = decoder.decode_multiband_block(&jpeg_data).unwrap();
-            assert_eq!(decoded.len(), width * height);
+        fn test_decode_rgb_imode_b_frame_has_no_colour_transform() {
+            // MIL-STD-188-198A §5.2.3.3.1.3 / Table VII: an IMODE=B frame codes
+            // R, G, B directly, one scan each, with component ids 0, 1, 2 and no
+            // marker naming a colour space. Each band decodes as itself.
+            let (width, height) = (16, 8);
+            let levels = [30u8, 220, 90];
+            let streams: Vec<_> = levels
+                .iter()
+                .map(|&v| compress_8bit(&vec![v; width * height], width, height, 1, 95).unwrap())
+                .collect();
+            let frame = crate::jbp::image::jpeg_scans::merge_band_streams(&streams).unwrap();
+            let decoder =
+                JpegBlockDecoder::new(8, 3, width, height, InterleaveMode::B, JpegColorSpace::Rgb)
+                    .unwrap();
+            let decoded = decoder.decode_block(&frame).unwrap();
+            assert_eq!(decoded.len(), width * height * 3);
+            for (band, &level) in decoded.chunks_exact(width * height).zip(&levels) {
+                assert!(band.iter().all(|&v| (v as i32 - level as i32).abs() <= 2));
+            }
         }
 
         #[test]
-        fn test_decode_multiband_rgb_imode_p() {
-            // RGB with IMODE=P should decode as single stream
+        fn test_decode_rgb_imode_p_stream() {
+            // RGB with IMODE=P is a single interleaved stream
             let width = 8;
             let height = 8;
             let src = vec![128u8; width * height * 3];
@@ -1307,118 +1270,44 @@ mod tests {
                 JpegBlockDecoder::new(8, 3, width, height, InterleaveMode::P, JpegColorSpace::Rgb)
                     .unwrap();
 
-            let decoded = decoder.decode_multiband_block(&jpeg_data).unwrap();
+            let decoded = decoder.decode_block(&jpeg_data).unwrap();
             assert_eq!(decoded.len(), width * height * 3);
         }
 
         #[test]
-        fn test_decode_multiband_separate_streams() {
-            // Create multiband data with length-prefixed JPEG streams
-            let width = 8;
-            let height = 8;
-            let num_bands = 4;
-
-            // Compress each band separately
-            let mut multiband_data = Vec::new();
-            for band in 0..num_bands {
-                let band_src = vec![(band * 50) as u8; width * height];
-                let band_jpeg = compress_8bit(&band_src, width, height, 1, 90).unwrap();
-
-                // Add 4-byte length prefix (big-endian)
-                let length = band_jpeg.len() as u32;
-                multiband_data.extend_from_slice(&length.to_be_bytes());
-                multiband_data.extend_from_slice(&band_jpeg);
+        fn test_decode_block_rejects_frames_of_other_band_counts() {
+            // A frame holds 1 or 3 components (MIL-STD-188-198A Table IV);
+            // other band counts are stored one band per stream under IMODE=S.
+            let jpeg = compress_8bit(&[9u8; 64], 8, 8, 1, 90).unwrap();
+            for imode in [InterleaveMode::B, InterleaveMode::P] {
+                let decoder =
+                    JpegBlockDecoder::new(8, 4, 8, 8, imode, JpegColorSpace::Grayscale).unwrap();
+                assert!(matches!(
+                    decoder.decode_block(&jpeg),
+                    Err(CodecError::Unsupported(_))
+                ));
             }
-
-            let decoder = JpegBlockDecoder::new(
-                8,
-                num_bands,
-                width,
-                height,
-                InterleaveMode::B,
-                JpegColorSpace::Grayscale,
-            )
-            .unwrap();
-
-            let decoded = decoder.decode_multiband_block(&multiband_data).unwrap();
-            assert_eq!(decoded.len(), width * height * num_bands);
         }
 
         #[test]
-        fn test_decode_multiband_imode_s() {
-            // Test IMODE=S (sequential) with separate JPEG streams
-            let width = 8;
-            let height = 8;
-            let num_bands = 2;
-
-            // Compress each band separately
-            let mut multiband_data = Vec::new();
-            for band in 0..num_bands {
-                let band_src = vec![(band * 100 + 50) as u8; width * height];
-                let band_jpeg = compress_8bit(&band_src, width, height, 1, 90).unwrap();
-
-                // Add 4-byte length prefix (big-endian)
-                let length = band_jpeg.len() as u32;
-                multiband_data.extend_from_slice(&length.to_be_bytes());
-                multiband_data.extend_from_slice(&band_jpeg);
-            }
-
-            let decoder = JpegBlockDecoder::new(
-                8,
-                num_bands,
-                width,
-                height,
-                InterleaveMode::S, // Sequential mode
-                JpegColorSpace::Grayscale,
-            )
-            .unwrap();
-
-            let decoded = decoder.decode_multiband_block(&multiband_data).unwrap();
-            assert_eq!(decoded.len(), width * height * num_bands);
-
-            // Verify bands are in sequential order
-            let band0 = &decoded[0..width * height];
-            let band1 = &decoded[width * height..2 * width * height];
-
-            // Band 0 should have values around 50, band 1 around 150
-            let avg_band0: f64 = band0.iter().map(|&x| x as f64).sum::<f64>() / band0.len() as f64;
-            let avg_band1: f64 = band1.iter().map(|&x| x as f64).sum::<f64>() / band1.len() as f64;
-
-            assert!(
-                avg_band0 < avg_band1,
-                "Band 0 avg {} should be less than band 1 avg {}",
-                avg_band0,
-                avg_band1
-            );
-        }
-
-        #[test]
-        fn test_decode_multiband_truncated_length_prefix() {
-            // Test error handling for truncated length prefix
+        fn test_decode_band_stream_imode_s() {
+            // IMODE=S: each band of a block is its own one-band stream.
             let decoder =
-                JpegBlockDecoder::new(8, 2, 8, 8, InterleaveMode::B, JpegColorSpace::Grayscale)
+                JpegBlockDecoder::new(8, 2, 8, 8, InterleaveMode::S, JpegColorSpace::Grayscale)
                     .unwrap();
-
-            // Only 2 bytes - not enough for 4-byte length prefix
-            let truncated_data = vec![0x00, 0x00];
-            let result = decoder.decode_multiband_block(&truncated_data);
-            assert!(result.is_err());
+            let jpeg = compress_8bit(&[150u8; 64], 8, 8, 1, 95).unwrap();
+            let band = decoder.decode_band_stream(&jpeg).unwrap();
+            assert_eq!(band.len(), 64);
+            assert!(band.iter().all(|&v| (v as i32 - 150).abs() <= 2));
         }
 
         #[test]
-        fn test_decode_multiband_truncated_stream() {
-            // Test error handling for truncated JPEG stream
+        fn test_decode_band_stream_truncated() {
             let decoder =
-                JpegBlockDecoder::new(8, 2, 8, 8, InterleaveMode::B, JpegColorSpace::Grayscale)
+                JpegBlockDecoder::new(8, 2, 8, 8, InterleaveMode::S, JpegColorSpace::Grayscale)
                     .unwrap();
-
-            // Length prefix says 1000 bytes, but only 10 bytes follow
-            let mut truncated_data = Vec::new();
-            truncated_data.extend_from_slice(&1000u32.to_be_bytes());
-            truncated_data.extend_from_slice(&[0u8; 10]);
-
-            let result = decoder.decode_multiband_block(&truncated_data);
-            assert!(result.is_err());
+            let jpeg = compress_8bit(&[150u8; 64], 8, 8, 1, 95).unwrap();
+            assert!(decoder.decode_band_stream(&jpeg[..10]).is_err());
         }
 
         /// Test YCbCr601 decoding with color space conversion (Requirement 1.5)

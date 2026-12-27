@@ -5,13 +5,15 @@
 //!
 //! # Supported Configurations
 //!
-//! | Configuration | Pixel Type | Bands | Notes |
-//! |--------------|------------|-------|-------|
-//! | Mono 8-bit | UInt8 | 1 | Standard grayscale |
-//! | Mono 12-bit | UInt16 | 1 | Not supported (returns error) |
-//! | RGB 24-bit | UInt8 | 3 | Pixel interleaved |
-//! | YCbCr601 24-bit | UInt8 | 3 | Color space conversion |
-//! | Multiband 8-bit | UInt8 | 2-999 | Each band separate JPEG |
+//! The layouts are those of MIL-STD-188-198A §4.15 and §5.2.3.3:
+//!
+//! | Configuration | Bands | IMODE | Layout |
+//! |--------------|-------|-------|--------|
+//! | Mono 8-bit | 1 | B, P, S | One one-component frame per block |
+//! | Mono 12-bit | 1 | B | Not supported (returns error) |
+//! | RGB 24-bit | 3 | P | One frame per block, one interleaved scan |
+//! | RGB 24-bit | 3 | B | One frame per block, one scan per band, no colour transform |
+//! | Multiband 8-bit | 2-999 | S | One one-band frame per block per band, band-major |
 //!
 //! # Requirements
 //! - 2.1: Encode JPEG DCT compressed blocks (IC=C3)
@@ -19,7 +21,7 @@
 //! - 2.3: Return error for 12-bit JPEG requests
 //! - 2.4: Encode 3-band RGB images (IMODE=P)
 //! - 2.5: Convert RGB to YCbCr601 before compression
-//! - 2.6: Encode multiband images (IMODE=B or S)
+//! - 2.6: Encode multiband images (IMODE=B with 3 bands, or S)
 
 use std::collections::HashSet;
 
@@ -31,6 +33,9 @@ use crate::jbp::image::jpeg_decoder::JpegColorSpace;
 
 #[cfg(feature = "jpeg")]
 use crate::jpeg::JpegComrat;
+
+#[cfg(feature = "jpeg")]
+use super::jpeg_scans::merge_band_streams;
 
 /// Block encoder for JPEG DCT compressed imagery.
 ///
@@ -212,17 +217,12 @@ impl JpegBlockEncoder {
 
         // 8-bit encoding
         match self.color_space {
-            JpegColorSpace::Grayscale => {
-                // Single band grayscale - data is already in correct format
-                ffi::compress_8bit(
-                    pixel_data,
-                    self.block_width,
-                    self.block_height,
-                    1,
-                    self.quality,
-                )
-            }
-            JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 => {
+            JpegColorSpace::Grayscale if self.num_bands == 1 => self.encode_band(pixel_data),
+            JpegColorSpace::Grayscale => Err(CodecError::Encode(format!(
+                "a {}-band block has no single grayscale JPEG stream; encode each band",
+                self.num_bands
+            ))),
+            JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 if self.imode == InterleaveMode::P => {
                 // RGB/YCbCr - need to convert from BSQ to pixel-interleaved
                 let interleaved = self.band_sequential_to_pixel(pixel_data);
                 // turbojpeg handles YCbCr conversion internally
@@ -234,69 +234,23 @@ impl JpegBlockEncoder {
                     self.quality,
                 )
             }
+            JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 => {
+                // IMODE=B: one frame with one scan per band, coding the bands
+                // directly (MIL-STD-188-198A §5.2.3.3.1.3, Table VII).
+                let plane = self.block_width * self.block_height;
+                let streams = pixel_data
+                    .chunks_exact(plane)
+                    .map(|band| self.encode_band(band))
+                    .collect::<Result<Vec<_>, _>>()?;
+                merge_band_streams(&streams)
+            }
         }
     }
 
-    /// Encode a block to JPEG format (stub when libjpeg-turbo is not available).
-    #[cfg(not(feature = "jpeg"))]
-    pub fn encode_block(&self, _pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
-        Err(CodecError::Unsupported(
-            "JPEG encoding requires the jpeg feature".into(),
-        ))
-    }
-
-    /// Encode a multiband block where each band is encoded as a separate JPEG stream.
-    ///
-    /// For IMODE=B (block interleaved) or IMODE=S (sequential), each band is
-    /// encoded as a separate JPEG stream. The streams are concatenated with
-    /// 4-byte length prefixes (big-endian).
-    ///
-    /// # Arguments
-    /// * `pixel_data` - The raw pixel data in band-sequential format (BSQ).
-    ///
-    /// # Returns
-    /// The concatenated JPEG streams with length prefixes.
-    ///
-    /// # Data Format
-    /// The output data is structured as:
-    /// ```text
-    /// [4-byte length BE][JPEG stream 1][4-byte length BE][JPEG stream 2]...
-    /// ```
-    ///
-    /// # Requirements
-    /// - 2.6: Multiband JPEG encoding (IMODE=B or S)
+    /// Encode one band of a block (`block_width x block_height` samples) as a
+    /// one-component JPEG stream.
     #[cfg(feature = "jpeg")]
-    pub fn encode_multiband_block(&self, pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
-        use crate::jpeg::ffi;
-
-        if self.num_bands == 1 {
-            // Single band - just encode directly
-            return self.encode_block(pixel_data);
-        }
-
-        // For 3-band RGB/YCbCr with IMODE=P, encode as a single JPEG stream
-        if self.num_bands == 3
-            && self.imode == InterleaveMode::P
-            && (self.color_space == JpegColorSpace::Rgb
-                || self.color_space == JpegColorSpace::YCbCr601)
-        {
-            return self.encode_block(pixel_data);
-        }
-
-        // Validate input size
-        let expected_size = self.expected_input_size();
-        if pixel_data.len() != expected_size {
-            return Err(CodecError::Encode(format!(
-                "Input buffer size {} doesn't match expected size {} ({}x{}x{} bands, {} bits)",
-                pixel_data.len(),
-                expected_size,
-                self.block_width,
-                self.block_height,
-                self.num_bands,
-                self.bits_per_pixel
-            )));
-        }
-
+    pub fn encode_band(&self, band: &[u8]) -> Result<Vec<u8>, CodecError> {
         if self.bits_per_pixel == 12 {
             return Err(CodecError::Unsupported(
                 "12-bit JPEG encoding is not supported. \
@@ -304,38 +258,12 @@ impl JpegBlockEncoder {
                     .into(),
             ));
         }
-
-        // For IMODE=B or S, encode each band as a separate JPEG stream
-        let pixels_per_band = self.block_width * self.block_height;
-        let mut output = Vec::new();
-
-        for band in 0..self.num_bands {
-            // Extract this band's data
-            let band_start = band * pixels_per_band;
-            let band_end = band_start + pixels_per_band;
-            let band_data = &pixel_data[band_start..band_end];
-
-            // Compress this band as grayscale
-            let band_jpeg = ffi::compress_8bit(
-                band_data,
-                self.block_width,
-                self.block_height,
-                1,
-                self.quality,
-            )?;
-
-            // Add 4-byte length prefix (big-endian)
-            let length = band_jpeg.len() as u32;
-            output.extend_from_slice(&length.to_be_bytes());
-            output.extend_from_slice(&band_jpeg);
-        }
-
-        Ok(output)
+        crate::jpeg::ffi::compress_8bit(band, self.block_width, self.block_height, 1, self.quality)
     }
 
-    /// Encode a multiband block (stub when libjpeg-turbo is not available).
+    /// Encode a block to JPEG format (stub when libjpeg-turbo is not available).
     #[cfg(not(feature = "jpeg"))]
-    pub fn encode_multiband_block(&self, _pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
+    pub fn encode_block(&self, _pixel_data: &[u8]) -> Result<Vec<u8>, CodecError> {
         Err(CodecError::Unsupported(
             "JPEG encoding requires the jpeg feature".into(),
         ))
@@ -412,10 +340,11 @@ pub struct JpegNitfBlockEncoder {
     /// for diagnostics but not read back thereafter.
     #[allow(dead_code)]
     nbpp: u8,
-    /// Interleave mode
-    imode: InterleaveMode,
-    /// Accumulated encoded data buffer
+    /// Accumulated encoded data buffer (IMODE B or P: every block's stream)
     encoded_data: Vec<u8>,
+    /// IMODE=S with more than one band: each band's streams, block by block.
+    /// They are written band-major (MIL-STD-188-198A §5.2.3.3.2.2).
+    band_data: Vec<Vec<u8>>,
     /// Track which blocks have been encoded
     encoded_blocks: HashSet<(u32, u32)>,
     /// Bytes per pixel
@@ -471,17 +400,7 @@ impl JpegNitfBlockEncoder {
             None => JpegComrat::default().quality(),
         };
 
-        // Determine color space from band count and IMODE
-        let color_space = if nbands == 1 {
-            JpegColorSpace::Grayscale
-        } else if nbands == 3 && imode == InterleaveMode::P {
-            // 3-band pixel-interleaved is typically RGB or YCbCr
-            // Default to RGB, let the encoder handle YCbCr conversion
-            JpegColorSpace::Rgb
-        } else {
-            // Multiband - encode each band as grayscale
-            JpegColorSpace::Grayscale
-        };
+        let color_space = layout_color_space(nbands, imode)?;
 
         // Create the underlying JPEG encoder
         let jpeg_encoder = JpegBlockEncoder::new(
@@ -511,8 +430,12 @@ impl JpegNitfBlockEncoder {
             nppbv,
             nbands,
             nbpp,
-            imode,
             encoded_data: Vec::new(),
+            band_data: if imode == InterleaveMode::S && nbands > 1 {
+                vec![Vec::new(); nbands as usize]
+            } else {
+                Vec::new()
+            },
             encoded_blocks: HashSet::new(),
             bytes_per_pixel,
         })
@@ -594,18 +517,21 @@ impl BlockEncoder for JpegNitfBlockEncoder {
             data
         };
 
-        // Encode the block using the JPEG encoder
-        let jpeg_data = if self.nbands > 1 && self.imode != InterleaveMode::P {
-            // Multiband with IMODE=B or S - encode each band separately
-            self.jpeg_encoder.encode_multiband_block(data_to_encode)?
+        if self.band_data.is_empty() {
+            // IMODE B or P: one stream per block holding every band (one band,
+            // or three in one frame). For NITF JPEG each block is stored in order.
+            let jpeg_data = self.jpeg_encoder.encode_block(data_to_encode)?;
+            self.encoded_data.extend_from_slice(&jpeg_data);
         } else {
-            // Single band or pixel-interleaved RGB
-            self.jpeg_encoder.encode_block(data_to_encode)?
-        };
-
-        // Append the JPEG data to the output buffer
-        // For NITF JPEG, each block is stored sequentially
-        self.encoded_data.extend_from_slice(&jpeg_data);
+            // IMODE=S: one stream per band of the block.
+            let plane = (self.nppbv * self.nppbh) as usize * self.bytes_per_pixel;
+            for (band, out) in data_to_encode
+                .chunks_exact(plane)
+                .zip(self.band_data.iter_mut())
+            {
+                out.extend_from_slice(&self.jpeg_encoder.encode_band(band)?);
+            }
+        }
 
         // Track encoded block
         self.encoded_blocks.insert((block_row, block_col));
@@ -624,7 +550,11 @@ impl BlockEncoder for JpegNitfBlockEncoder {
             )));
         }
 
-        Ok(self.encoded_data)
+        if self.band_data.is_empty() {
+            Ok(self.encoded_data)
+        } else {
+            Ok(self.band_data.concat())
+        }
     }
 
     #[cfg(test)]
@@ -635,6 +565,35 @@ impl BlockEncoder for JpegNitfBlockEncoder {
     #[cfg(test)]
     fn block_dimensions(&self) -> (u32, u32) {
         (self.nppbv, self.nppbh)
+    }
+}
+
+/// The colour space a block's JPEG stream is coded in, from the band count and
+/// IMODE, or an error for a combination MIL-STD-188-198A does not define.
+///
+/// A frame has one or three components (Table IV), so under IMODE B and P a
+/// block holds one band, or three as one frame: one interleaved scan for P, one
+/// scan per band for B (§5.2.3.3.1.3). Under S each band of a block is its own
+/// one-component frame, for two or more bands (§5.2.3.3.2.2). JBP §5.13.2.32 gives
+/// JPEG DCT no IMODE=R layout.
+#[cfg(feature = "jpeg")]
+fn layout_color_space(nbands: u32, imode: InterleaveMode) -> Result<JpegColorSpace, CodecError> {
+    match (imode, nbands) {
+        (InterleaveMode::R, _) => Err(CodecError::Unsupported(
+            "JPEG DCT has no IMODE=R layout (JBP §5.13.2.32); use B, P, or S".into(),
+        )),
+        (InterleaveMode::S, 1) => Err(CodecError::Unsupported(
+            "JPEG DCT with IMODE=S needs more than one band (MIL-STD-188-198A \
+             §5.2.3.3.2.2); use IMODE=B for a single band"
+                .into(),
+        )),
+        (_, 1) | (InterleaveMode::S, _) => Ok(JpegColorSpace::Grayscale),
+        (InterleaveMode::B | InterleaveMode::P, 3) => Ok(JpegColorSpace::Rgb),
+        (_, n) => Err(CodecError::Unsupported(format!(
+            "JPEG DCT with IMODE={} holds 1 or 3 bands in a frame (MIL-STD-188-198A \
+             §5.2.3.3.1.3), got {n}; use IMODE=S for other band counts",
+            imode.to_char()
+        ))),
     }
 }
 
@@ -1094,144 +1053,143 @@ mod tests {
             assert!(matches!(result, Err(CodecError::Encode(_))));
         }
 
-        #[test]
-        fn test_encode_multiband_single_band() {
-            // Single band should work with encode_multiband_block
-            let width = 8;
-            let height = 8;
-            let src = vec![128u8; width * height];
+        /// Splits `data` into its SOI..EOI streams.
+        fn streams(data: &[u8]) -> Vec<&[u8]> {
+            let mut out = Vec::new();
+            let mut rest = data;
+            while !rest.is_empty() {
+                assert_eq!(&rest[..2], &[0xFF, 0xD8], "stream starts with SOI");
+                let end = rest.windows(2).position(|w| w == [0xFF, 0xD9]).unwrap() + 2;
+                out.push(&rest[..end]);
+                rest = &rest[end..];
+            }
+            out
+        }
 
-            let encoder = JpegBlockEncoder::new(
-                8,
-                1,
-                width,
-                height,
-                InterleaveMode::B,
-                JpegColorSpace::Grayscale,
-                90,
-            )
-            .unwrap();
-
-            let jpeg_data = encoder.encode_multiband_block(&src).unwrap();
-            assert!(!jpeg_data.is_empty());
+        fn mean(data: &[u8]) -> f64 {
+            data.iter().map(|&x| x as f64).sum::<f64>() / data.len() as f64
         }
 
         #[test]
-        fn test_encode_multiband_rgb_imode_p() {
-            // RGB with IMODE=P should encode as single stream
-            let width = 8;
-            let height = 8;
-            let num_pixels = width * height;
-            let src = vec![128u8; num_pixels * 3];
-
+        fn test_encode_rgb_imode_b_is_one_frame_with_a_scan_per_band() {
+            // MIL-STD-188-198A §5.2.3.3.1.3: one frame, n = 3 scans, the bands
+            // coded directly (no colour transform).
+            let (width, height) = (16, 16);
+            let plane = width * height;
+            let levels = [40u8, 200, 120];
+            let src: Vec<u8> = levels.iter().flat_map(|&v| vec![v; plane]).collect();
             let encoder = JpegBlockEncoder::new(
                 8,
                 3,
                 width,
                 height,
-                InterleaveMode::P,
+                InterleaveMode::B,
                 JpegColorSpace::Rgb,
                 90,
             )
             .unwrap();
-
-            let jpeg_data = encoder.encode_multiband_block(&src).unwrap();
-            assert!(!jpeg_data.is_empty());
+            let jpeg = encoder.encode_block(&src).unwrap();
+            assert_eq!(streams(&jpeg).len(), 1, "one stream per block");
+            assert_eq!(
+                jpeg.windows(2).filter(|w| *w == [0xFF, 0xDA]).count(),
+                3,
+                "one scan per band"
+            );
+            let parts = crate::jbp::image::jpeg_scans::split_component_scans(&jpeg)
+                .unwrap()
+                .unwrap();
+            for (part, &level) in parts.iter().zip(&levels) {
+                let band = crate::jpeg::ffi::decompress_8bit(part, width, height, 1)
+                    .unwrap()
+                    .pixels;
+                assert!((mean(&band) - level as f64).abs() < 2.0);
+            }
         }
 
         #[test]
-        fn test_encode_multiband_separate_streams() {
-            // Create multiband data (4 bands)
-            let width = 8;
-            let height = 8;
-            let num_bands = 4;
-            let pixels_per_band = width * height;
+        fn test_encode_multiband_grayscale_block_is_an_error() {
+            // Several bands have no single grayscale stream: IMODE=S encodes
+            // each band on its own.
+            let encoder =
+                JpegBlockEncoder::new(8, 4, 8, 8, InterleaveMode::S, JpegColorSpace::Grayscale, 90)
+                    .unwrap();
+            assert!(encoder.encode_block(&[0u8; 256]).is_err());
+            assert_eq!(streams(&encoder.encode_band(&[7u8; 64]).unwrap()).len(), 1);
+        }
 
-            let mut src = vec![0u8; pixels_per_band * num_bands];
-            for band in 0..num_bands {
-                for i in 0..pixels_per_band {
-                    src[band * pixels_per_band + i] = (band * 50) as u8;
-                }
-            }
-
-            let encoder = JpegBlockEncoder::new(
-                8,
-                num_bands,
-                width,
-                height,
-                InterleaveMode::B,
-                JpegColorSpace::Grayscale,
-                90,
-            )
-            .unwrap();
-
-            let multiband_data = encoder.encode_multiband_block(&src).unwrap();
-
-            // Verify the output has length prefixes
-            // Each band should have a 4-byte length prefix followed by JPEG data
-            let mut offset = 0;
-            for _band in 0..num_bands {
-                assert!(offset + 4 <= multiband_data.len(), "Missing length prefix");
-                let length = u32::from_be_bytes([
-                    multiband_data[offset],
-                    multiband_data[offset + 1],
-                    multiband_data[offset + 2],
-                    multiband_data[offset + 3],
-                ]) as usize;
-                offset += 4;
-
-                assert!(
-                    offset + length <= multiband_data.len(),
-                    "Truncated JPEG stream"
+        #[test]
+        fn test_layout_color_space_follows_the_standard() {
+            use InterleaveMode::*;
+            for imode in [B, P] {
+                assert_eq!(
+                    layout_color_space(1, imode).unwrap(),
+                    JpegColorSpace::Grayscale
                 );
-                // Verify JPEG magic bytes (SOI marker)
-                assert_eq!(multiband_data[offset], 0xFF);
-                assert_eq!(multiband_data[offset + 1], 0xD8);
-                offset += length;
+            }
+            assert_eq!(layout_color_space(3, B).unwrap(), JpegColorSpace::Rgb);
+            assert_eq!(layout_color_space(3, P).unwrap(), JpegColorSpace::Rgb);
+            for n in [2, 3, 4, 12] {
+                assert_eq!(layout_color_space(n, S).unwrap(), JpegColorSpace::Grayscale);
+            }
+            for (n, imode) in [(1, S), (2, B), (4, B), (2, P), (4, P), (1, R), (3, R)] {
+                assert!(
+                    matches!(
+                        layout_color_space(n, imode),
+                        Err(CodecError::Unsupported(_))
+                    ),
+                    "{n} bands, IMODE={}",
+                    imode.to_char()
+                );
             }
         }
 
         #[test]
-        fn test_encode_multiband_imode_s() {
-            // Test IMODE=S (sequential) with separate JPEG streams
-            let width = 8;
-            let height = 8;
-            let num_bands = 2;
-            let pixels_per_band = width * height;
-
-            let mut src = vec![0u8; pixels_per_band * num_bands];
-            for band in 0..num_bands {
-                for i in 0..pixels_per_band {
-                    src[band * pixels_per_band + i] = (band * 100 + 50) as u8;
-                }
-            }
-
-            let encoder = JpegBlockEncoder::new(
+        fn test_nitf_encoder_imode_s_writes_bands_in_sequence() {
+            // MIL-STD-188-198A §5.2.3.3.2.2: every block of band 0, then every
+            // block of band 1, each a one-band stream with no prefix.
+            let (rows, cols, block) = (16u32, 16u32, 8u32);
+            let mut encoder = JpegNitfBlockEncoder::new(
+                "C3",
+                rows,
+                cols,
+                2,
                 8,
-                num_bands,
-                width,
-                height,
-                InterleaveMode::S, // Sequential mode
-                JpegColorSpace::Grayscale,
-                90,
+                InterleaveMode::S,
+                block,
+                block,
+                Some("90.0"),
             )
             .unwrap();
-
-            let multiband_data = encoder.encode_multiband_block(&src).unwrap();
-            assert!(!multiband_data.is_empty());
-
-            // Verify we can parse the length-prefixed streams
-            let mut offset = 0;
-            for _band in 0..num_bands {
-                let length = u32::from_be_bytes([
-                    multiband_data[offset],
-                    multiband_data[offset + 1],
-                    multiband_data[offset + 2],
-                    multiband_data[offset + 3],
-                ]) as usize;
-                offset += 4 + length;
+            let plane = (block * block) as usize;
+            for row in 0..2 {
+                for col in 0..2 {
+                    let cell = (row * 2 + col) as u8;
+                    let mut data = vec![10 + cell * 10; plane];
+                    data.extend(vec![150 + cell * 10; plane]);
+                    encoder
+                        .encode_block(row, col, &data, [2, block, block])
+                        .unwrap();
+                }
             }
-            assert_eq!(offset, multiband_data.len());
+            let data = Box::new(encoder).finalize().unwrap();
+            let parts = streams(&data);
+            assert_eq!(parts.len(), 8);
+            for (i, part) in parts.iter().enumerate() {
+                let (band, cell) = (i / 4, (i % 4) as f64);
+                let pixels = crate::jpeg::ffi::decompress_8bit(part, 8, 8, 1)
+                    .unwrap()
+                    .pixels;
+                let want = if band == 0 { 10.0 } else { 150.0 } + cell * 10.0;
+                assert!((mean(&pixels) - want).abs() < 2.0, "stream {i}");
+            }
+        }
+
+        #[test]
+        fn test_nitf_encoder_rejects_undefined_layouts() {
+            for (nbands, imode) in [(2, InterleaveMode::B), (4, InterleaveMode::P)] {
+                let result = JpegNitfBlockEncoder::new("C3", 16, 16, nbands, 8, imode, 8, 8, None);
+                assert!(matches!(result, Err(CodecError::Unsupported(_))));
+            }
         }
 
         #[test]
@@ -1277,72 +1235,6 @@ mod tests {
                 jpeg_high.len(),
                 jpeg_low.len()
             );
-        }
-
-        /// Test encoder/decoder roundtrip for multiband data
-        #[test]
-        fn test_encode_decode_multiband_roundtrip() {
-            use crate::jbp::image::jpeg_decoder::JpegBlockDecoder;
-
-            let width = 8;
-            let height = 8;
-            let num_bands = 4;
-            let pixels_per_band = width * height;
-
-            // Create source data with distinct values per band
-            let mut src = vec![0u8; pixels_per_band * num_bands];
-            for band in 0..num_bands {
-                for i in 0..pixels_per_band {
-                    src[band * pixels_per_band + i] = (band * 50 + 25) as u8;
-                }
-            }
-
-            // Encode
-            let encoder = JpegBlockEncoder::new(
-                8,
-                num_bands,
-                width,
-                height,
-                InterleaveMode::B,
-                JpegColorSpace::Grayscale,
-                95,
-            )
-            .unwrap();
-
-            let encoded = encoder.encode_multiband_block(&src).unwrap();
-
-            // Decode
-            let decoder = JpegBlockDecoder::new(
-                8,
-                num_bands,
-                width,
-                height,
-                InterleaveMode::B,
-                JpegColorSpace::Grayscale,
-            )
-            .unwrap();
-
-            let decoded = decoder.decode_multiband_block(&encoded).unwrap();
-            assert_eq!(decoded.len(), src.len());
-
-            // Verify each band's average is close to original
-            for band in 0..num_bands {
-                let orig_band = &src[band * pixels_per_band..(band + 1) * pixels_per_band];
-                let dec_band = &decoded[band * pixels_per_band..(band + 1) * pixels_per_band];
-
-                let orig_avg: f64 =
-                    orig_band.iter().map(|&x| x as f64).sum::<f64>() / pixels_per_band as f64;
-                let dec_avg: f64 =
-                    dec_band.iter().map(|&x| x as f64).sum::<f64>() / pixels_per_band as f64;
-
-                assert!(
-                    (orig_avg - dec_avg).abs() < 10.0,
-                    "Band {} avg mismatch: {} vs {}",
-                    band,
-                    orig_avg,
-                    dec_avg
-                );
-            }
         }
     }
 }

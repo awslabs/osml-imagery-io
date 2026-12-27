@@ -1563,9 +1563,8 @@ impl JBPDatasetWriter {
                 )));
             }
 
-            // JPEG supports IMODE=B, P, or S (not R for row interleaved)
-            // For RGB/YCbCr, IMODE=P is typical
-            // For multiband, IMODE=B or S is used
+            // JPEG DCT defines IMODE B, P and S (JBP §5.13.2.32, MIL-STD-188-198A);
+            // multi-band layouts are checked below.
             if hints.imode == "R" {
                 return Err(CodecError::InvalidFormat(format!(
                     "JPEG DCT images (IC={}) do not support IMODE=R (row interleaved). \
@@ -1613,6 +1612,10 @@ impl JBPDatasetWriter {
             adjusted.imode = "B".to_string();
         }
 
+        if is_jpeg {
+            Self::validate_jpeg_band_layout(ic_trimmed, &adjusted, image_props)?;
+        }
+
         // For JPEG DCT, set default COMRAT if not specified
         if is_jpeg && adjusted.comrat.is_none() {
             // Default JPEG quality is 75, which maps to COMRAT "75.0"
@@ -1620,6 +1623,57 @@ impl JBPDatasetWriter {
         }
 
         Ok(adjusted)
+    }
+
+    /// Rejects the JPEG DCT band layouts MIL-STD-188-198A does not define.
+    ///
+    /// A JPEG frame has one or three components (Table IV), so under IMODE B and
+    /// P a block holds one band, or three bands in one frame: interleaved for P,
+    /// one scan per band for B (§5.2.3.3.1.3). IMODE=S, one stream per band of
+    /// each block, is for images with several bands and several blocks;
+    /// otherwise IMODE is B or P (§5.2.3.3.2.2).
+    fn validate_jpeg_band_layout(
+        ic: &str,
+        hints: &EncodingHints,
+        props: &ImageProperties,
+    ) -> Result<(), CodecError> {
+        let nbands = props.nbands;
+        match hints.imode.as_str() {
+            "B" | "P" if nbands != 1 && nbands != 3 => Err(CodecError::InvalidFormat(format!(
+                "JPEG DCT images (IC={ic}) with IMODE={} hold 1 or 3 bands in a block's \
+                 frame (MIL-STD-188-198A §5.2.3.3.1.3), got {nbands}. Use IMODE=S with \
+                 more than one block, or another compression (e.g. IC=C8 or NC).",
+                hints.imode
+            ))),
+            "S" if nbands == 1 => Err(CodecError::InvalidFormat(format!(
+                "JPEG DCT images (IC={ic}) with IMODE=S must have more than one band \
+                 (MIL-STD-188-198A §5.2.3.3.2.2); use IMODE=B for a single band."
+            ))),
+            "S" => {
+                // NPPBH/NPPBV 0: one block spans the image.
+                let full = |n: u32, dim: u32| if n == 0 { dim.max(1) } else { n };
+                let (nppbh, nppbv) = (
+                    full(hints.nppbh, props.ncols),
+                    full(hints.nppbv, props.nrows),
+                );
+                let blocks = props.ncols.div_ceil(nppbh) * props.nrows.div_ceil(nppbv);
+                if blocks > 1 {
+                    Ok(())
+                } else {
+                    Err(CodecError::InvalidFormat(format!(
+                        "JPEG DCT images (IC={ic}) with IMODE=S must have more than one \
+                         block (MIL-STD-188-198A §5.2.3.3.2.2); this {}x{} image is one \
+                         {}x{} block. Use smaller blocks{}.",
+                        props.ncols,
+                        props.nrows,
+                        nppbh,
+                        nppbv,
+                        if nbands == 3 { ", or IMODE=B or P" } else { "" }
+                    )))
+                }
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Convert PixelType to PVTYPE string.
@@ -8338,6 +8392,215 @@ mod jpeg_edge_block_tests {
                         "bands {selection:?} block ({block_row}, {block_col}): error {worst}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Writes `provider` as a NITF and returns the file and its first image.
+    fn write_and_open(
+        provider: BufferedImageAssetProvider,
+    ) -> (Vec<u8>, Arc<dyn ImageAssetProvider>) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("image.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(provider)),
+                "Image",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(file.clone())).unwrap();
+        let key = reader
+            .get_asset_keys(None, None)
+            .into_iter()
+            .next()
+            .unwrap();
+        let image = reader.get_asset(&key).unwrap().as_image().unwrap().clone();
+        (file, image)
+    }
+
+    /// Number of scans (SOS markers) in one JPEG stream.
+    fn jpeg_scans(stream: &[u8]) -> usize {
+        stream.windows(2).filter(|w| *w == [0xFF, 0xDA]).count()
+    }
+
+    #[test]
+    fn jpeg_imode_b_three_bands_is_one_frame_per_block() {
+        // MIL-STD-188-198A §4.15.2, §5.2.3.3.1.3: one stream per block, one
+        // frame of three components, one scan per component.
+        let encoded = encode(&image(3, "C3", "B", &[]), "C3", "B");
+        let mut pos = 0;
+        let mut blocks = 0;
+        while pos < encoded.len() {
+            let (sof, len) = jpeg_stream(&encoded[pos..]);
+            let stream = &encoded[pos..pos + len];
+            assert_eq!(sof, (BLOCK as u16, BLOCK as u16));
+            assert_eq!(jpeg_components(stream), 3, "block {blocks}");
+            assert_eq!(jpeg_scans(stream), 3, "block {blocks}");
+            pos += len;
+            blocks += 1;
+        }
+        assert_eq!(blocks, GRID.0 * GRID.1);
+    }
+
+    #[test]
+    fn jpeg_imode_s_streams_are_band_major() {
+        // MIL-STD-188-198A §5.2.3.3.2.2: every block of band 0, then every
+        // block of band 1, ..., each a full-size one-band stream, no prefix.
+        for bands in [2, 4] {
+            let encoded = encode(&image(bands, "C3", "S", &[]), "C3", "S");
+            let mut pos = 0;
+            for band in 0..bands {
+                for block_row in 0..GRID.0 {
+                    for block_col in 0..GRID.1 {
+                        let (sof, len) = jpeg_stream(&encoded[pos..]);
+                        let stream = &encoded[pos..pos + len];
+                        assert_eq!(sof, (BLOCK as u16, BLOCK as u16));
+                        assert_eq!(jpeg_components(stream), 1);
+                        let pixels = crate::jpeg::ffi::decompress_8bit(
+                            stream,
+                            BLOCK as usize,
+                            BLOCK as usize,
+                            1,
+                        )
+                        .unwrap()
+                        .pixels;
+                        // The valid corner holds this band of this block.
+                        let all = block_pixels(bands, block_row, block_col);
+                        let cols = all.len()
+                            / bands as usize
+                            / BLOCK.min(ROWS - block_row * BLOCK) as usize;
+                        let want = &all[band as usize * (all.len() / bands as usize)..];
+                        assert!(
+                            pixels[..cols]
+                                .iter()
+                                .zip(want)
+                                .all(|(a, b)| a.abs_diff(*b) <= 8),
+                            "{bands} bands: band {band} block ({block_row}, {block_col})"
+                        );
+                        pos += len;
+                    }
+                }
+            }
+            assert_eq!(pos, encoded.len());
+        }
+    }
+
+    #[test]
+    fn jpeg_multiband_round_trip() {
+        // (IC, bands, IMODE, blocks left out)
+        type Case<'a> = (&'a str, u32, &'a str, &'a [(u32, u32)]);
+        let cases: [Case; 6] = [
+            ("C3", 3, "B", &[]),
+            ("C3", 2, "S", &[]),
+            ("C3", 3, "S", &[]),
+            ("C3", 4, "S", &[]),
+            ("M3", 3, "B", &[(0, 1)]),
+            ("M3", 4, "S", &[(0, 1)]),
+        ];
+        for (ic, bands, imode, skip) in cases {
+            let (file, image) = write_and_open(self::image(bands, ic, imode, skip));
+            assert_eq!(image.num_bands(), bands);
+            let all_bands: Vec<u32> = (0..bands).collect();
+            for selection in [all_bands, vec![bands - 1, 0]] {
+                for block_row in 0..GRID.0 {
+                    for block_col in 0..GRID.1 {
+                        if skip.contains(&(block_row, block_col)) {
+                            continue;
+                        }
+                        let block = image
+                            .get_block(block_row, block_col, 0, Some(&selection))
+                            .unwrap();
+                        let got = block.as_bytes().unwrap();
+                        let all = block_pixels(bands, block_row, block_col);
+                        let plane = all.len() / bands as usize;
+                        let want: Vec<u8> = selection
+                            .iter()
+                            .flat_map(|&b| {
+                                all[b as usize * plane..(b as usize + 1) * plane].to_vec()
+                            })
+                            .collect();
+                        assert_eq!(got.len(), want.len());
+                        let worst = got
+                            .iter()
+                            .zip(&want)
+                            .map(|(a, b)| a.abs_diff(*b))
+                            .max()
+                            .unwrap();
+                        assert!(
+                            worst <= 8,
+                            "{ic} {bands}-band IMODE={imode} bands {selection:?} \
+                             block ({block_row}, {block_col}): error {worst}"
+                        );
+                    }
+                }
+            }
+            // The chunk helper lives in codec::tests, which needs these formats.
+            #[cfg(all(feature = "png", feature = "dted"))]
+            if ic == "C3" {
+                // Every chunk of the tile index decodes like get_block; under
+                // IMODE=S each band of a block is its own chunk.
+                let index =
+                    crate::codec::tests::assert_chunks_decode_like_get_block(image.as_ref(), &file);
+                assert_eq!(index.is_band_separated(), imode == "S");
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_multiband_layouts_outside_the_standard_are_rejected() {
+        // MIL-STD-188-198A: a B or P frame holds 1 or 3 bands (§5.2.3.3.1.3);
+        // IMODE=S needs more than one band and more than one block (§5.2.3.3.2.2).
+        let props = |nbands, ncols, nrows| ImageProperties {
+            nrows,
+            ncols,
+            nbands,
+            nbpp: 8,
+            abpp: 8,
+            ..ImageProperties::default()
+        };
+        let hints = |ic: &str, imode: &str, block| EncodingHints {
+            imode: imode.to_string(),
+            ic: ic.to_string(),
+            nppbh: block,
+            nppbv: block,
+            ..EncodingHints::default()
+        };
+        for ic in ["C3", "M3"] {
+            for (nbands, imode, block) in [
+                (2, "B", 8),
+                (4, "B", 8),
+                (2, "P", 8),
+                (4, "P", 8),
+                (1, "S", 8),
+                (2, "S", 32),
+                (3, "S", 32),
+                (4, "S", 0),
+            ] {
+                let err = JBPDatasetWriter::validate_encoding_hints(
+                    &hints(ic, imode, block),
+                    &props(nbands, 20, 13),
+                )
+                .expect_err(&format!("{ic} {nbands}-band IMODE={imode} block {block}"));
+                assert!(err.to_string().contains("MIL-STD-188-198A"), "{err}");
+            }
+            for (nbands, imode, block) in [
+                (1, "B", 8),
+                (1, "P", 8),
+                (3, "B", 32),
+                (3, "P", 8),
+                (2, "S", 8),
+            ] {
+                JBPDatasetWriter::validate_encoding_hints(
+                    &hints(ic, imode, block),
+                    &props(nbands, 20, 13),
+                )
+                .unwrap_or_else(|e| panic!("{ic} {nbands}-band IMODE={imode}: {e}"));
             }
         }
     }

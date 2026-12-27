@@ -1,0 +1,609 @@
+//! Non-interleaved multi-component JPEG frames (IMODE=B).
+//!
+//! MIL-STD-188-198A §5.2.3.3.1.3: under IMODE=B a block's JPEG stream holds one
+//! frame with one scan per component (n = 1 or 3), each scan non-interleaved
+//! (one component). Table VII lists such scans for RGB only, so the components
+//! are the bands themselves, with no colour transform. A non-interleaved scan
+//! of a component sampled 1x1 is coded exactly like the only scan of a
+//! one-component frame of the same size, so a frame is built by merging
+//! one-band streams, and decoded by splitting it back into them.
+
+use crate::error::CodecError;
+
+const SOI: u8 = 0xD8;
+const EOI: u8 = 0xD9;
+const SOS: u8 = 0xDA;
+const DQT: u8 = 0xDB;
+const DHT: u8 = 0xC4;
+const DRI: u8 = 0xDD;
+const SOF0: u8 = 0xC0;
+const SOF1: u8 = 0xC1;
+
+/// One marker segment: the marker code and the bytes after the length field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment {
+    marker: u8,
+    body: Vec<u8>,
+}
+
+impl Segment {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[0xFF, self.marker]);
+        out.extend_from_slice(&((self.body.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&self.body);
+    }
+}
+
+/// A frame component from the frame header (ITU-T T.81 B.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Component {
+    id: u8,
+    sampling: u8,
+    tq: u8,
+}
+
+/// The frame header fields other than the components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameHeader {
+    marker: u8,
+    precision: u8,
+    lines: u16,
+    samples: u16,
+}
+
+impl FrameHeader {
+    fn segment(&self, components: &[Component]) -> Segment {
+        let mut body = vec![self.precision];
+        body.extend_from_slice(&self.lines.to_be_bytes());
+        body.extend_from_slice(&self.samples.to_be_bytes());
+        body.push(components.len() as u8);
+        for c in components {
+            body.extend_from_slice(&[c.id, c.sampling, c.tq]);
+        }
+        Segment {
+            marker: self.marker,
+            body,
+        }
+    }
+}
+
+/// A scan: the table and restart segments seen since the previous scan (or the
+/// start of the stream), its header, and its entropy-coded data (with any RSTn).
+#[derive(Debug, Clone)]
+struct Scan {
+    tables: Vec<Segment>,
+    header: Segment,
+    data: Vec<u8>,
+}
+
+impl Scan {
+    /// The component selectors of the scan header.
+    fn components(&self) -> Vec<u8> {
+        let ns = self.header.body.first().copied().unwrap_or(0) as usize;
+        (0..ns)
+            .filter_map(|k| self.header.body.get(1 + 2 * k).copied())
+            .collect()
+    }
+}
+
+/// The marker structure of one sequential-DCT JPEG stream.
+#[derive(Debug, Clone)]
+struct Stream {
+    /// Table-specification and restart segments before the frame header.
+    pre_frame: Vec<Segment>,
+    header: FrameHeader,
+    components: Vec<Component>,
+    scans: Vec<Scan>,
+}
+
+fn malformed(msg: impl Into<String>) -> CodecError {
+    CodecError::Decode(format!("Malformed JPEG stream: {}", msg.into()))
+}
+
+/// Reads the next marker at `pos`, skipping fill bytes (T.81 B.1.1.2).
+fn next_marker(data: &[u8], mut pos: usize) -> Result<(u8, usize), CodecError> {
+    if data.get(pos) != Some(&0xFF) {
+        return Err(malformed(format!("expected a marker at byte {pos}")));
+    }
+    while data.get(pos) == Some(&0xFF) {
+        pos += 1;
+    }
+    let marker = *data
+        .get(pos)
+        .ok_or_else(|| malformed("stream ends inside a marker"))?;
+    Ok((marker, pos + 1))
+}
+
+/// Reads a marker segment body at `pos` (just after the marker code).
+fn segment_body(data: &[u8], pos: usize) -> Result<(&[u8], usize), CodecError> {
+    let len = data
+        .get(pos..pos + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+        .ok_or_else(|| malformed("stream ends inside a segment length"))?;
+    if len < 2 {
+        return Err(malformed("segment length below 2"));
+    }
+    let body = data
+        .get(pos + 2..pos + len)
+        .ok_or_else(|| malformed("stream ends inside a marker segment"))?;
+    Ok((body, pos + len))
+}
+
+/// The length of the entropy-coded data at the start of `data`: everything up
+/// to the first marker other than a stuffed zero or RSTn (T.81 B.1.1.5).
+fn entropy_len(data: &[u8]) -> usize {
+    let mut i = 0;
+    while i + 1 < data.len() {
+        if data[i] == 0xFF {
+            let next = data[i + 1];
+            if next != 0x00 && !(0xD0..=0xD7).contains(&next) && next != 0xFF {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    data.len()
+}
+
+/// Parses one SOI..EOI stream (leading 0xFF fill allowed). Only the sequential
+/// DCT frames NITF uses (SOF0, SOF1) are accepted.
+fn parse(data: &[u8]) -> Result<Stream, CodecError> {
+    let start = data
+        .iter()
+        .position(|&b| b != 0xFF)
+        .map_or(data.len(), |p| p.saturating_sub(1));
+    let (marker, mut pos) = next_marker(data, start)?;
+    if marker != SOI {
+        return Err(malformed("no SOI marker"));
+    }
+    let mut pending: Vec<Segment> = Vec::new();
+    let mut frame: Option<(FrameHeader, Vec<Component>, Vec<Segment>)> = None;
+    let mut scans = Vec::new();
+    loop {
+        let (marker, after) = next_marker(data, pos)?;
+        if marker == EOI {
+            break;
+        }
+        let (body, end) = segment_body(data, after)?;
+        pos = end;
+        match marker {
+            SOF0 | SOF1 => {
+                if frame.is_some() {
+                    return Err(malformed("more than one frame header"));
+                }
+                if body.len() < 6 {
+                    return Err(malformed("short frame header"));
+                }
+                let nf = body[5] as usize;
+                if body.len() != 6 + 3 * nf {
+                    return Err(malformed("frame header length does not match Nf"));
+                }
+                let components = body[6..]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|&[id, sampling, tq]| Component { id, sampling, tq })
+                    .collect();
+                let header = FrameHeader {
+                    marker,
+                    precision: body[0],
+                    lines: u16::from_be_bytes([body[1], body[2]]),
+                    samples: u16::from_be_bytes([body[3], body[4]]),
+                };
+                frame = Some((header, components, std::mem::take(&mut pending)));
+            }
+            0xC2..=0xCF if marker != DHT && marker != 0xC8 && marker != 0xCC => {
+                return Err(malformed(format!(
+                    "frame type 0x{marker:02X} is not sequential DCT"
+                )));
+            }
+            SOS => {
+                if frame.is_none() {
+                    return Err(malformed("scan before the frame header"));
+                }
+                let len = entropy_len(&data[pos..]);
+                scans.push(Scan {
+                    tables: std::mem::take(&mut pending),
+                    header: Segment {
+                        marker,
+                        body: body.to_vec(),
+                    },
+                    data: data[pos..pos + len].to_vec(),
+                });
+                pos += len;
+            }
+            DQT | DHT | DRI => pending.push(Segment {
+                marker,
+                body: body.to_vec(),
+            }),
+            // Application data and comments carry nothing the pixels need.
+            _ => {}
+        }
+    }
+    let (header, components, pre_frame) = frame.ok_or_else(|| malformed("no frame header"))?;
+    Ok(Stream {
+        pre_frame,
+        header,
+        components,
+        scans,
+    })
+}
+
+/// One quantization table of a DQT segment: its id (`Tq`), precision (`Pq`),
+/// and its 64 (8-bit) or 128 (16-bit) bytes.
+type QuantTable<'a> = (u8, u8, &'a [u8]);
+
+/// The quantization tables a DQT segment defines.
+fn quant_tables(body: &[u8]) -> Result<Vec<QuantTable<'_>>, CodecError> {
+    let mut tables = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let (pq, tq) = (body[i] >> 4, body[i] & 0x0F);
+        let len = if pq == 0 { 64 } else { 128 };
+        let table = body
+            .get(i + 1..i + 1 + len)
+            .ok_or_else(|| malformed("short quantization table"))?;
+        tables.push((tq, pq, table));
+        i += 1 + len;
+    }
+    Ok(tables)
+}
+
+/// Builds one frame whose `n`th component (id `n`) is the only component of
+/// `streams[n]`, each in its own non-interleaved scan (MIL-STD-188-198A
+/// §5.2.3.3.1.3, Tables IV-VII). Every input is a one-component, one-scan
+/// stream of the same size and precision, with its component sampled 1x1.
+///
+/// Component `n` uses quantization table `n` (Table V); the first stream's
+/// Huffman and restart segments precede the frame header, and a later stream's
+/// are repeated before its scan wherever they differ from those in effect, the
+/// previous scan's.
+pub(crate) fn merge_band_streams(streams: &[Vec<u8>]) -> Result<Vec<u8>, CodecError> {
+    let parsed = streams
+        .iter()
+        .map(|s| parse(s))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CodecError::Encode(e.to_string()))?;
+    let first = parsed
+        .first()
+        .ok_or_else(|| CodecError::Encode("no band streams to merge".into()))?;
+    if parsed.len() > 4 {
+        return Err(CodecError::Encode(format!(
+            "a JPEG frame holds at most 4 components, got {}",
+            parsed.len()
+        )));
+    }
+
+    let mut quant = Vec::new();
+    let mut other_tables: Vec<Vec<Segment>> = Vec::new();
+    let mut components = Vec::new();
+    for (n, stream) in parsed.iter().enumerate() {
+        let [component] = stream.components[..] else {
+            return Err(CodecError::Encode(
+                "band stream is not one component".into(),
+            ));
+        };
+        let [ref scan] = stream.scans[..] else {
+            return Err(CodecError::Encode("band stream is not one scan".into()));
+        };
+        if stream.header != first.header || component.sampling != 0x11 {
+            return Err(CodecError::Encode(
+                "band streams differ in frame parameters".into(),
+            ));
+        }
+        let mut tables = Vec::new();
+        let mut table = None;
+        for seg in stream.pre_frame.iter().chain(&scan.tables) {
+            if seg.marker == DQT {
+                for (tq, pq, bytes) in quant_tables(&seg.body)? {
+                    if tq == component.tq {
+                        table = Some((pq, bytes.to_vec()));
+                    }
+                }
+            } else {
+                tables.push(seg.clone());
+            }
+        }
+        let (pq, bytes) = table
+            .ok_or_else(|| CodecError::Encode("band stream has no quantization table".into()))?;
+        quant.push((n as u8, pq, bytes));
+        other_tables.push(tables);
+        components.push(Component {
+            id: n as u8,
+            sampling: 0x11,
+            tq: n as u8,
+        });
+    }
+
+    let mut out = vec![0xFF, SOI];
+    let mut dqt = Vec::new();
+    for (tq, pq, bytes) in &quant {
+        dqt.push((pq << 4) | tq);
+        dqt.extend_from_slice(bytes);
+    }
+    Segment {
+        marker: DQT,
+        body: dqt,
+    }
+    .write(&mut out);
+    for seg in &other_tables[0] {
+        seg.write(&mut out);
+    }
+    first.header.segment(&components).write(&mut out);
+    let mut in_effect = &other_tables[0];
+    for (n, stream) in parsed.iter().enumerate() {
+        let tables = &other_tables[n];
+        if tables != in_effect {
+            let has_dri = |t: &[Segment]| t.iter().any(|seg| seg.marker == DRI);
+            if has_dri(in_effect) && !has_dri(tables) {
+                // A restart interval stays in effect until redefined; 0 disables it.
+                Segment {
+                    marker: DRI,
+                    body: vec![0, 0],
+                }
+                .write(&mut out);
+            }
+            for seg in tables {
+                seg.write(&mut out);
+            }
+            in_effect = tables;
+        }
+        let scan = &stream.scans[0];
+        let mut header = scan.header.body.clone();
+        // Ns = 1, then the component selector and its entropy table selectors.
+        header[1] = n as u8;
+        Segment {
+            marker: SOS,
+            body: header,
+        }
+        .write(&mut out);
+        out.extend_from_slice(&scan.data);
+    }
+    out.extend_from_slice(&[0xFF, EOI]);
+    Ok(out)
+}
+
+/// Splits a frame of one-component scans whose components are all sampled 1x1
+/// into one stream per component, in frame-header order, each decodable as a
+/// one-component image of the frame's size. Returns `None` when the frame has
+/// one component, interleaves components in a scan, subsamples a component,
+/// or does not give each component exactly one scan.
+pub(crate) fn split_component_scans(data: &[u8]) -> Result<Option<Vec<Vec<u8>>>, CodecError> {
+    let stream = parse(data)?;
+    if stream.components.len() < 2
+        || stream.components.iter().any(|c| c.sampling != 0x11)
+        || stream.scans.len() != stream.components.len()
+    {
+        return Ok(None);
+    }
+    let mut by_component: Vec<Option<Vec<u8>>> = vec![None; stream.components.len()];
+    let mut tables: Vec<Segment> = stream.pre_frame.clone();
+    for scan in &stream.scans {
+        tables.extend(scan.tables.iter().cloned());
+        let [selector] = scan.components()[..] else {
+            return Ok(None);
+        };
+        let Some(index) = stream.components.iter().position(|c| c.id == selector) else {
+            return Err(malformed(format!(
+                "scan selects component {selector}, which the frame does not have"
+            )));
+        };
+        if by_component[index].is_some() {
+            return Ok(None);
+        }
+        let mut out = vec![0xFF, SOI];
+        for seg in &tables {
+            seg.write(&mut out);
+        }
+        stream
+            .header
+            .segment(&[stream.components[index]])
+            .write(&mut out);
+        Segment {
+            marker: SOS,
+            body: scan.header.body.clone(),
+        }
+        .write(&mut out);
+        out.extend_from_slice(&scan.data);
+        out.extend_from_slice(&[0xFF, EOI]);
+        by_component[index] = Some(out);
+    }
+    Ok(by_component.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jpeg::ffi::{compress_8bit, decompress_8bit};
+
+    fn plane(seed: u8, w: usize, h: usize) -> Vec<u8> {
+        (0..w * h)
+            .map(|i| ((i % w) as u8).wrapping_mul(3).wrapping_add(seed) ^ ((i / w) as u8))
+            .collect()
+    }
+
+    fn band_streams(w: usize, h: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let planes: Vec<_> = (0..3).map(|b| plane(b * 70, w, h)).collect();
+        let streams = planes
+            .iter()
+            .map(|p| compress_8bit(p, w, h, 1, 90).unwrap())
+            .collect();
+        (planes, streams)
+    }
+
+    #[test]
+    fn merged_frame_has_one_scan_per_component() {
+        let (_, streams) = band_streams(24, 16);
+        let merged = merge_band_streams(&streams).unwrap();
+        let parsed = parse(&merged).unwrap();
+        assert_eq!(parsed.header.marker, SOF0);
+        assert_eq!((parsed.header.samples, parsed.header.lines), (24, 16));
+        assert_eq!(
+            parsed.components,
+            (0..3)
+                .map(|n| Component {
+                    id: n,
+                    sampling: 0x11,
+                    tq: n
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(parsed.scans.len(), 3);
+        for (n, scan) in parsed.scans.iter().enumerate() {
+            assert_eq!(scan.components(), vec![n as u8]);
+        }
+        // No application segments (MIL-STD-188-198A §5.2.3.3.5.5.1 permits APP6 only).
+        assert!(!merged.windows(2).any(|w| w[0] == 0xFF && w[1] == 0xE0));
+    }
+
+    #[test]
+    fn split_recovers_each_band_exactly() {
+        let (w, h) = (24, 16);
+        let (_, streams) = band_streams(w, h);
+        let merged = merge_band_streams(&streams).unwrap();
+        let split = split_component_scans(&merged).unwrap().unwrap();
+        assert_eq!(split.len(), 3);
+        for (part, original) in split.iter().zip(&streams) {
+            let a = decompress_8bit(part, w, h, 1).unwrap().pixels;
+            let b = decompress_8bit(original, w, h, 1).unwrap().pixels;
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn split_ignores_interleaved_and_single_component_frames() {
+        let (w, h) = (16, 16);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| i as u8).collect();
+        let interleaved = compress_8bit(&rgb, w, h, 3, 90).unwrap();
+        assert!(split_component_scans(&interleaved).unwrap().is_none());
+        let gray = compress_8bit(&rgb[..w * h], w, h, 1, 90).unwrap();
+        assert!(split_component_scans(&gray).unwrap().is_none());
+        assert_eq!(parse(&interleaved).unwrap().components.len(), 3);
+        assert_eq!(parse(&gray).unwrap().components.len(), 1);
+    }
+
+    #[test]
+    fn split_orders_scans_by_frame_component() {
+        // Scans may come in any order; components keep frame-header order.
+        let (w, h) = (16, 8);
+        let (_, streams) = band_streams(w, h);
+        let mut parsed = parse(&merge_band_streams(&streams).unwrap()).unwrap();
+        parsed.scans.swap(0, 2);
+        let mut data = vec![0xFF, SOI];
+        for seg in &parsed.pre_frame {
+            seg.write(&mut data);
+        }
+        parsed.header.segment(&parsed.components).write(&mut data);
+        for scan in &parsed.scans {
+            scan.header.write(&mut data);
+            data.extend_from_slice(&scan.data);
+        }
+        data.extend_from_slice(&[0xFF, EOI]);
+        let split = split_component_scans(&data).unwrap().unwrap();
+        for (part, original) in split.iter().zip(&streams) {
+            let a = decompress_8bit(part, w, h, 1).unwrap().pixels;
+            let b = decompress_8bit(original, w, h, 1).unwrap().pixels;
+            assert_eq!(a, b);
+        }
+    }
+
+    /// The Huffman tables of a DHT segment: (`Tc`, `Th`, counts and symbols).
+    fn huffman_tables(body: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+        let mut tables = Vec::new();
+        let mut i = 0;
+        while i < body.len() {
+            let n: usize = body[i + 1..i + 17].iter().map(|&c| c as usize).sum();
+            tables.push((
+                body[i] >> 4,
+                body[i] & 0x0F,
+                body[i + 1..i + 17 + n].to_vec(),
+            ));
+            i += 17 + n;
+        }
+        tables
+    }
+
+    fn dht(tables: &[(u8, u8, Vec<u8>)]) -> Segment {
+        let mut body = Vec::new();
+        for (tc, th, bytes) in tables {
+            body.push((tc << 4) | th);
+            body.extend_from_slice(bytes);
+        }
+        Segment { marker: DHT, body }
+    }
+
+    #[test]
+    fn merge_restores_the_tables_each_scan_was_coded_with() {
+        // Bands with Huffman tables A, B, A: band 1 codes with tables 1 but
+        // redefines tables 0, so band 2's tables 0 must be defined again.
+        let (w, h) = (16, 16);
+        let (_, streams) = band_streams(w, h);
+        let tables_of = |stream: &Stream| {
+            stream
+                .pre_frame
+                .iter()
+                .chain(&stream.scans[0].tables)
+                .filter(|seg| seg.marker == DHT)
+                .flat_map(|seg| huffman_tables(&seg.body))
+                .collect::<Vec<_>>()
+        };
+        let mut b = parse(&streams[1]).unwrap();
+        let own: Vec<_> = tables_of(&b)
+            .into_iter()
+            .map(|(tc, _, bytes)| (tc, 1, bytes))
+            .collect();
+        // Other valid tables for id 0: the chroma tables of a 3-band stream.
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7) as u8).collect();
+        let chroma: Vec<_> = tables_of(&parse(&compress_8bit(&rgb, w, h, 3, 90).unwrap()).unwrap())
+            .into_iter()
+            .filter(|&(_, th, _)| th == 1)
+            .map(|(tc, _, bytes)| (tc, 0, bytes))
+            .collect();
+        assert_eq!(chroma.len(), 2);
+        let keep = |seg: &Segment| seg.marker != DHT;
+        b.pre_frame.retain(keep);
+        b.scans[0].tables.retain(keep);
+        b.pre_frame.push(dht(&[chroma, own].concat()));
+        b.scans[0].header.body[2] = 0x11;
+        let mut b_bytes = vec![0xFF, SOI];
+        for seg in &b.pre_frame {
+            seg.write(&mut b_bytes);
+        }
+        b.header.segment(&b.components).write(&mut b_bytes);
+        for seg in &b.scans[0].tables {
+            seg.write(&mut b_bytes);
+        }
+        b.scans[0].header.write(&mut b_bytes);
+        b_bytes.extend_from_slice(&b.scans[0].data);
+        b_bytes.extend_from_slice(&[0xFF, EOI]);
+        assert_eq!(
+            decompress_8bit(&b_bytes, w, h, 1).unwrap().pixels,
+            decompress_8bit(&streams[1], w, h, 1).unwrap().pixels
+        );
+
+        let inputs = [streams[0].clone(), b_bytes, streams[2].clone()];
+        let merged = merge_band_streams(&inputs).unwrap();
+        let split = split_component_scans(&merged).unwrap().unwrap();
+        for (part, original) in split.iter().zip(&inputs) {
+            assert_eq!(
+                decompress_8bit(part, w, h, 1).unwrap().pixels,
+                decompress_8bit(original, w, h, 1).unwrap().pixels
+            );
+        }
+    }
+
+    #[test]
+    fn merge_rejects_mismatched_sizes() {
+        let a = compress_8bit(&plane(0, 16, 16), 16, 16, 1, 90).unwrap();
+        let b = compress_8bit(&plane(0, 8, 16), 8, 16, 1, 90).unwrap();
+        assert!(merge_band_streams(&[a, b]).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_truncated_streams() {
+        let (_, streams) = band_streams(16, 16);
+        let s = &streams[0];
+        assert!(parse(&s[..20]).is_err());
+        assert!(parse(&[0x00, 0x01]).is_err());
+    }
+}
