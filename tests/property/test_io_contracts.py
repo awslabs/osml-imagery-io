@@ -192,13 +192,60 @@ class TestIOCreate:
         writer = IO.open([str(output_path)], "w", fmt)
         assert writer is not None
 
-    @pytest.mark.parametrize("fmt", ["nsif", "nsif10"])
+    @pytest.mark.parametrize("fmt", ["nsif", "nsif10", "nsif1.0", "nsif11", "nsif1.1"])
     def test_create_with_nsif_format(self, tmp_path, fmt):
         """Test IO.open() with 'w' mode and NSIF format aliases."""
         output_path = tmp_path / "output.nsif"
 
         writer = IO.open([str(output_path)], "w", fmt)
         assert writer is not None
+
+    @staticmethod
+    def _nsif_magic(path, fmt, metadata=None):
+        """Write the NSIF sample's image as `fmt` and return FHDR + FVER."""
+        with IO.open([str(SAMPLE_NSIF10)], "r") as source:
+            writer = IO.open([str(path)], "w", fmt)
+            if metadata is not None:
+                writer.metadata = metadata
+            writer.add_asset("image:0", source.get_asset("image:0"), "", "", ["data"])
+            writer.close()
+        return path.read_bytes()[:9]
+
+    def test_nsif_output_version(self, tmp_path):
+        """Plain "nsif" writes NSIF01.01 unless a copy carries an NSIF source's FVER."""
+        if not SAMPLE_NSIF10.exists():
+            pytest.skip("Test data file not available")
+
+        assert self._nsif_magic(tmp_path / "new.nsif", "nsif") == b"NSIF01.01"
+
+        with IO.open([str(SAMPLE_NSIF10)], "r") as source:
+            copy = self._nsif_magic(tmp_path / "copy.nsif", "nsif", source.metadata)
+        assert copy == b"NSIF01.00"
+
+    @pytest.mark.parametrize(
+        "fmt,fver,magic",
+        [
+            ("nsif10", None, b"NSIF01.00"),
+            ("nsif1.0", None, b"NSIF01.00"),
+            ("nsif10", "01.01", b"NSIF01.00"),
+            ("nsif1.0", "01.01", b"NSIF01.00"),
+            ("nsif11", None, b"NSIF01.01"),
+            ("nsif1.1", None, b"NSIF01.01"),
+            ("nsif11", "01.00", b"NSIF01.01"),
+            ("NSIF1.1", "01.00", b"NSIF01.01"),
+            ("nsif", "01.00", b"NSIF01.00"),
+        ],
+    )
+    def test_nsif_version_aliases(self, tmp_path, fmt, fver, magic):
+        """A version-named NSIF alias writes its version, even over a conflicting FVER."""
+        if not SAMPLE_NSIF10.exists():
+            pytest.skip("Test data file not available")
+
+        metadata = None
+        if fver is not None:
+            metadata = BufferedMetadataProvider()
+            metadata["FVER"] = fver
+        assert self._nsif_magic(tmp_path / "out.nsif", fmt, metadata) == magic
 
     def test_create_rejects_jbp_format(self, tmp_path):
         """Test IO.open() with 'w' mode rejects 'jbp' format (read-only format)."""

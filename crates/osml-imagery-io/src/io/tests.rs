@@ -236,6 +236,29 @@ fn nsif_sniffs_as_nsif_and_opens_through_the_jbp_reader() {
     }
 }
 
+/// NSIF01.01 (JBP §5.11.1.1, §5.11.1.2) has the NITF 02.10 header layout, so the
+/// NSIF fixture with its FVER rewritten is a valid NSIF 01.01 file.
+#[test]
+fn nsif_01_01_sniffs_as_nsif_and_opens_through_the_jbp_reader() {
+    let mut bytes = fixture_bytes("nsif10-8x8-1band-8bit-nc.nsif");
+    assert_eq!(&bytes[..9], b"NSIF01.00");
+    bytes[4..9].copy_from_slice(b"01.01");
+    let (format, _) = ByteSource::bytes(bytes.clone()).resolve(None).unwrap();
+    assert_eq!(format, Format::Nsif);
+    for explicit in [None, Some(Format::Nitf), Some(Format::Nsif)] {
+        let mut opts = OpenOptions::new().source(ByteSource::bytes(bytes.clone()));
+        if let Some(f) = explicit {
+            opts = opts.format(f);
+        }
+        let dataset = opts.open().unwrap();
+        assert_eq!(
+            dataset.metadata().get_value("FVER"),
+            Some(serde_json::json!("01.01"))
+        );
+        first_block(&dataset);
+    }
+}
+
 #[test]
 fn missing_file_is_io() {
     let err = open("/nonexistent/osml/no-such.ntf").unwrap_err();
@@ -406,6 +429,99 @@ fn creates_into_memory_and_reopens() {
         let block = first_block(&open(ByteSource::bytes(file)).unwrap());
         assert_eq!(block.shape(), [1, 8, 16], "{format}");
         assert_eq!(block.as_bytes().unwrap()[..2], [10, 11], "{format}");
+    }
+}
+
+/// Writes an 8x8 image as `format` with optional file metadata, returning the
+/// file's FHDR + FVER.
+fn written_magic(
+    format: Format,
+    metadata: Option<Arc<dyn crate::traits::MetadataProvider>>,
+) -> Vec<u8> {
+    let mut writer = create(ByteSink::memory(), format).unwrap();
+    if let Some(metadata) = metadata {
+        writer.set_metadata(metadata).unwrap();
+    }
+    writer
+        .add_asset(
+            "image:0",
+            AssetProvider::from(u8_image("image:0", 8, 8, 0)),
+            "",
+            "",
+            [Role::DATA],
+        )
+        .unwrap();
+    memory_output(&writer.close().unwrap(), 0)[..9].to_vec()
+}
+
+/// File metadata carrying only `FVER`.
+fn fver_metadata(fver: &str) -> Arc<dyn crate::traits::MetadataProvider> {
+    let metadata = crate::buffered::BufferedMetadataProvider::new();
+    metadata.set("FVER", serde_json::json!(fver));
+    Arc::new(metadata)
+}
+
+/// NSIF output is NSIF01.01 by default; a copy of an NSIF file, which carries the
+/// source's FVER in its file metadata, keeps the source's version.
+#[test]
+fn nsif_output_defaults_to_01_01_and_a_copy_keeps_the_source_version() {
+    assert_eq!(written_magic(Format::Nsif, None), b"NSIF01.01");
+
+    let mut v11 = fixture_bytes("nsif10-8x8-1band-8bit-nc.nsif");
+    v11[4..9].copy_from_slice(b"01.01");
+    for source in [fixture_bytes("nsif10-8x8-1band-8bit-nc.nsif"), v11] {
+        let reader = open(ByteSource::bytes(source.clone())).unwrap();
+        assert_eq!(
+            written_magic(Format::Nsif, Some(reader.metadata())),
+            source[..9]
+        );
+    }
+
+    // A NITF source names no NSIF version, so the copy is the default 01.01.
+    let nitf = open(ByteSource::bytes(fixture_bytes(NITF_8))).unwrap();
+    assert_eq!(
+        written_magic(Format::Nsif, Some(nitf.metadata())),
+        b"NSIF01.01"
+    );
+}
+
+/// Every NSIF format alias writes the version it names, and a named version
+/// wins over a conflicting FVER in the file metadata; plain `nsif` follows FVER.
+#[test]
+fn nsif_format_aliases_write_their_version() {
+    let cases: &[(&str, Option<&str>, &[u8; 9])] = &[
+        ("nsif", None, b"NSIF01.01"),
+        ("nsif", Some("01.00"), b"NSIF01.00"),
+        ("nsif", Some("01.01"), b"NSIF01.01"),
+        ("nsif10", None, b"NSIF01.00"),
+        ("nsif1.0", None, b"NSIF01.00"),
+        ("nsif10", Some("01.01"), b"NSIF01.00"),
+        ("nsif1.0", Some("01.01"), b"NSIF01.00"),
+        ("nsif11", None, b"NSIF01.01"),
+        ("nsif1.1", None, b"NSIF01.01"),
+        ("nsif11", Some("01.00"), b"NSIF01.01"),
+        ("nsif1.1", Some("01.00"), b"NSIF01.01"),
+        ("nitf", Some("01.00"), b"NITF02.10"),
+    ];
+    for &(alias, fver, magic) in cases {
+        let format: Format = alias.parse().unwrap();
+        assert_eq!(
+            written_magic(format, fver.map(fver_metadata)),
+            magic,
+            "{alias} with FVER {fver:?}"
+        );
+    }
+}
+
+/// A version-named NSIF format reads any NITF/NSIF file, as `Nsif` does.
+#[test]
+fn version_named_nsif_formats_read_like_nsif() {
+    let bytes = fixture_bytes("nsif10-8x8-1band-8bit-nc.nsif");
+    for format in [Format::Nsif10, Format::Nsif11] {
+        let opts = OpenOptions::new()
+            .source(ByteSource::bytes(bytes.clone()))
+            .format(format);
+        first_block(&opts.open().unwrap());
     }
 }
 

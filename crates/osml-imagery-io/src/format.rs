@@ -20,6 +20,10 @@ pub(crate) const NITF21_MAGIC: &[u8; 9] = b"NITF02.10";
 /// NSIF 1.0 file header magic (`FHDR` + `FVER`).
 pub(crate) const NSIF10_MAGIC: &[u8; 9] = b"NSIF01.00";
 
+/// NSIF 01.01 file header magic (`FHDR` + `FVER`), the NSIF version JBP-2024.1
+/// profiles alongside NITF 02.10 (JBP §5.11.1.1, §5.11.1.2).
+pub(crate) const NSIF11_MAGIC: &[u8; 9] = b"NSIF01.01";
+
 /// The 8-byte PNG file signature.
 pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -50,8 +54,9 @@ pub(crate) fn tiff_byte_order(head: &[u8]) -> Option<&'static str> {
 ///
 /// [`FromStr`] accepts every format alias the Python `IO.open(format=…)` API
 /// accepts (case-insensitive): `nitf`, `nitf21`, `nitf2.1`, `jbp`, `nsif`,
-/// `nsif10`, `nsif1.0`, `tiff`, `tif`, `gtif`, `gtiff`, `geotiff`, `jpeg2000`,
-/// `j2k`, `jp2`, `jpeg`, `jpg`, `png`, `dted`, `dt0`–`dt5`, `avg`, `min`, `max`.
+/// `nsif10`, `nsif1.0`, `nsif11`, `nsif1.1`, `tiff`, `tif`, `gtif`, `gtiff`,
+/// `geotiff`, `jpeg2000`, `j2k`, `jp2`, `jpeg`, `jpg`, `png`, `dted`,
+/// `dt0`–`dt5`, `avg`, `min`, `max`.
 ///
 /// ```
 /// use osml_imagery_io::Format;
@@ -67,10 +72,20 @@ pub(crate) fn tiff_byte_order(head: &[u8]) -> Option<&'static str> {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
-    /// NITF 2.1. On read, also accepts NSIF 1.0 files.
+    /// NITF 2.1. On read, also accepts NSIF files.
     Nitf,
-    /// NSIF 1.0. Distinct from [`Format::Nitf`] because the writer needs it.
+    /// NSIF (`NSIF01.00` and `NSIF01.01`). Distinct from [`Format::Nitf`]
+    /// because the writer needs it. Written as `NSIF01.01` unless the file
+    /// metadata's `FVER` is `01.00`, so a copy keeps the source's version.
     Nsif,
+    /// NSIF 1.0 (`NSIF01.00`), named explicitly: always written as
+    /// `NSIF01.00`, whatever the file metadata's `FVER`. On read, the same as
+    /// [`Format::Nsif`]; detection never returns it.
+    Nsif10,
+    /// NSIF 01.01 (`NSIF01.01`), named explicitly: always written as
+    /// `NSIF01.01`, whatever the file metadata's `FVER`. On read, the same as
+    /// [`Format::Nsif`]; detection never returns it.
+    Nsif11,
     /// TIFF, GeoTIFF, COG, and BigTIFF.
     Tiff,
     /// JPEG 2000: raw codestreams and JP2 containers alike.
@@ -118,14 +133,14 @@ impl Format {
     /// Identifies a format from the leading bytes of a file.
     ///
     /// Needs at most the first 16 bytes; a shorter `head` recognizes whatever
-    /// its length allows. Distinguishes NITF 2.1 (`NITF02.10`) from NSIF 1.0
-    /// (`NSIF01.00`), and recognizes both a JP2 container (signature box) and a
-    /// raw J2K codestream (SOC marker) as `Jpeg2000`. Returns `None` when no
-    /// signature matches.
+    /// its length allows. Distinguishes NITF 2.1 (`NITF02.10`) from NSIF
+    /// (`NSIF01.00` or `NSIF01.01`), and recognizes both a JP2 container
+    /// (signature box) and a raw J2K codestream (SOC marker) as `Jpeg2000`.
+    /// Returns `None` when no signature matches.
     pub fn sniff(head: &[u8]) -> Option<Self> {
         if head.starts_with(NITF21_MAGIC) {
             Some(Format::Nitf)
-        } else if head.starts_with(NSIF10_MAGIC) {
+        } else if head.starts_with(NSIF10_MAGIC) || head.starts_with(NSIF11_MAGIC) {
             Some(Format::Nsif)
         } else if tiff_byte_order(head).is_some() {
             Some(Format::Tiff)
@@ -148,6 +163,8 @@ impl Format {
         match self {
             Format::Nitf => "nitf",
             Format::Nsif => "nsif",
+            Format::Nsif10 => "nsif10",
+            Format::Nsif11 => "nsif11",
             Format::Tiff => "tiff",
             Format::Jpeg2000 => "jpeg2000",
             Format::Jpeg => "jpeg",
@@ -173,7 +190,9 @@ impl Format {
             #[cfg(not(feature = "dted"))]
             Format::Dted => Some(("DTED", "dted")),
             #[cfg(not(feature = "nitf"))]
-            Format::Nitf | Format::Nsif => Some(("NITF/NSIF", "nitf")),
+            Format::Nitf | Format::Nsif | Format::Nsif10 | Format::Nsif11 => {
+                Some(("NITF/NSIF", "nitf"))
+            }
             #[allow(unreachable_patterns)] // every format compiled out
             _ => None,
         };
@@ -200,7 +219,9 @@ impl FromStr for Format {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s.to_ascii_lowercase().as_str() {
             "nitf" | "nitf21" | "nitf2.1" | "jbp" => Format::Nitf,
-            "nsif" | "nsif10" | "nsif1.0" => Format::Nsif,
+            "nsif" => Format::Nsif,
+            "nsif10" | "nsif1.0" => Format::Nsif10,
+            "nsif11" | "nsif1.1" => Format::Nsif11,
             "tiff" | "tif" | "gtif" | "gtiff" | "geotiff" => Format::Tiff,
             "jpeg2000" | "j2k" | "jp2" => Format::Jpeg2000,
             "jpeg" | "jpg" => Format::Jpeg,
@@ -244,8 +265,10 @@ mod tests {
             ("nitf2.1", Format::Nitf),
             ("jbp", Format::Nitf),
             ("nsif", Format::Nsif),
-            ("nsif10", Format::Nsif),
-            ("nsif1.0", Format::Nsif),
+            ("nsif10", Format::Nsif10),
+            ("nsif1.0", Format::Nsif10),
+            ("nsif11", Format::Nsif11),
+            ("nsif1.1", Format::Nsif11),
             ("tiff", Format::Tiff),
             ("tif", Format::Tiff),
             ("gtif", Format::Tiff),
@@ -288,6 +311,8 @@ mod tests {
         let all = [
             Format::Nitf,
             Format::Nsif,
+            Format::Nsif10,
+            Format::Nsif11,
             Format::Tiff,
             Format::Jpeg2000,
             Format::Jpeg,
@@ -381,6 +406,7 @@ mod tests {
         let cases: &[(&[u8], Format)] = &[
             (b"NITF02.10", Format::Nitf),
             (b"NSIF01.00", Format::Nsif),
+            (b"NSIF01.01", Format::Nsif),
             (&[0x49, 0x49, 0x2A, 0x00], Format::Tiff),
             (&[0x4D, 0x4D, 0x00, 0x2A], Format::Tiff),
             (&[0x49, 0x49, 0x2B, 0x00], Format::Tiff), // BigTIFF LE
@@ -402,9 +428,10 @@ mod tests {
     fn sniff_distinguishes_nitf_from_nsif() {
         assert_eq!(Format::sniff(b"NITF02.10000000"), Some(Format::Nitf));
         assert_eq!(Format::sniff(b"NSIF01.00000000"), Some(Format::Nsif));
+        assert_eq!(Format::sniff(b"NSIF01.01000000"), Some(Format::Nsif));
         // Unsupported versions are not recognized.
         assert_eq!(Format::sniff(b"NITF02.00000000"), None);
-        assert_eq!(Format::sniff(b"NSIF01.01000000"), None);
+        assert_eq!(Format::sniff(b"NSIF01.02000000"), None);
     }
 
     #[test]

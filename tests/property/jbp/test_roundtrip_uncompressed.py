@@ -43,9 +43,9 @@ class TestLosslessRoundtrip:
     @given(random_image(min_size=16, max_size=64, min_bands=1, max_bands=3))
     @pbt_settings
     def test_uncompressed_roundtrip_nsif(self, image_tuple):
-        """Lossless Roundtrip Preservation (IC=NC uncompressed, NSIF 1.0)
+        """Lossless Roundtrip Preservation (IC=NC uncompressed, NSIF 01.01)
 
-        For any valid image written as NSIF 1.0 with IC=NC (uncompressed),
+        For any valid image written as NSIF 01.01 with IC=NC (uncompressed),
         encoding then decoding SHALL produce an image that is exactly equal
         to the original.
         """

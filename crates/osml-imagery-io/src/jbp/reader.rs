@@ -36,12 +36,12 @@ use crate::types::AssetType;
 ///
 /// - Lazy segment parsing: Subheaders are parsed on-demand when assets are accessed
 /// - Offset pre-calculation: Segment offsets are calculated from the file header
-/// - Format abstraction: Handles both NITF 2.1 and NSIF 1.0 formats
+/// - Format abstraction: Handles NITF 2.1 and NSIF (1.0 and 01.01) formats
 /// - Optional validation: File length validation can be enabled/disabled
 pub struct JBPDatasetReader {
     /// File data (owned bytes)
     source_data: OwnedBuffer,
-    /// Detected format (NITF 2.1 or NSIF 1.0)
+    /// Detected format (NITF 2.1, NSIF 1.0 or NSIF 01.01)
     format: NitfFormat,
     /// Pre-calculated segment offsets
     segment_offsets: SegmentOffsets,

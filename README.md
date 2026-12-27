@@ -140,7 +140,7 @@ structural alignment makes it straightforward to publish datasets as STAC Items.
 
 | Capability | Details |
 |------------|---------|
-| Versions | NITF 2.1, NSIF 1.0 |
+| Versions | NITF 2.1, NSIF 1.0 and 01.01 |
 | Compression Options (IC) | NC, NM (uncompressed/masked), C8, M8 (JPEG 2000), CD, MD (HTJ2K), C3, M3, I1 (JPEG DCT) |
 | Interleave (IMODE) | B (band), P (pixel), R (row), S (sequential) |
 | TRE parser | Data-driven with definitions for all publicly available TREs |
