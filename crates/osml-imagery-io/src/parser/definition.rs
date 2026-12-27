@@ -247,7 +247,7 @@ impl DefinitionLoader {
         let encoding = Self::parse_encoding(raw.encoding.as_deref(), &field_context)?;
 
         // Parse padding
-        let pad = Self::parse_pad(&raw)?;
+        let pad = Self::parse_pad(&raw, encoding);
 
         // Parse condition
         let condition = if let Some(ref if_expr) = raw.if_expr {
@@ -446,47 +446,42 @@ impl DefinitionLoader {
     }
 
     /// Parse encoding specification.
+    ///
+    /// An unrecognised spelling loads as no encoding, so a user definition
+    /// written with another tool's encoding names (e.g. Kaitai's `ISO-8859-1`)
+    /// still loads. A registry test checks that the shipped definitions use
+    /// only recognised spellings.
     fn parse_encoding(
         encoding: Option<&str>,
         _context: &str,
     ) -> Result<Option<Encoding>, LoadError> {
-        match encoding {
-            None => Ok(None),
-            Some("ASCII") | Some("ascii") => Ok(Some(Encoding::Ascii)),
-            Some("BCS-A") | Some("bcs-a") | Some("BCS_A") | Some("bcs_a") => {
-                Ok(Some(Encoding::BcsA))
-            }
-            Some("BCS-N") | Some("bcs-n") | Some("BCS_N") | Some("bcs_n") => {
-                Ok(Some(Encoding::BcsN))
-            }
-            Some("BCS-NPI") | Some("bcs-npi") | Some("BCS_NPI") | Some("bcs_npi") => {
-                Ok(Some(Encoding::BcsNPI))
-            }
-            Some("ECS-A") | Some("ecs-a") | Some("ECS_A") | Some("ecs_a") => {
-                Ok(Some(Encoding::EcsA))
-            }
-            Some("UTF-8") | Some("utf-8") | Some("utf8") => Ok(Some(Encoding::Utf8)),
-            Some(_) => Ok(None), // Unknown encodings default to None
+        Ok(encoding.and_then(Self::encoding_from_name))
+    }
+
+    /// The encoding a recognised `encoding:` spelling names, or `None`.
+    pub(crate) fn encoding_from_name(name: &str) -> Option<Encoding> {
+        match name {
+            "ASCII" | "ascii" => Some(Encoding::Ascii),
+            "BCS-A" | "bcs-a" | "BCS_A" | "bcs_a" => Some(Encoding::BcsA),
+            "BCS-N" | "bcs-n" | "BCS_N" | "bcs_n" => Some(Encoding::BcsN),
+            "BCS-NI" | "bcs-ni" | "BCS_NI" | "bcs_ni" => Some(Encoding::BcsNI),
+            "BCS-NPI" | "bcs-npi" | "BCS_NPI" | "bcs_npi" => Some(Encoding::BcsNPI),
+            "ECS-A" | "ecs-a" | "ECS_A" | "ecs_a" => Some(Encoding::EcsA),
+            "UTF-8" | "utf-8" | "UTF8" | "utf8" => Some(Encoding::Utf8),
+            _ => None,
         }
     }
 
-    /// Parse padding character.
-    fn parse_pad(raw: &RawFieldDefinition) -> Result<Option<u8>, LoadError> {
+    /// Parse padding character, defaulting to the encoding's padding (a space
+    /// for an unrecognised encoding spelling).
+    fn parse_pad(raw: &RawFieldDefinition, encoding: Option<Encoding>) -> Option<u8> {
         match &raw.pad {
-            Some(RawPad::Char(c)) => Ok(Some(*c as u8)),
-            Some(RawPad::Byte(b)) => Ok(Some(*b)),
-            None => {
-                // Default padding based on encoding
-                if let Some(enc) = raw.encoding.as_deref() {
-                    match enc {
-                        "BCS-N" | "bcs-n" | "BCS_N" | "bcs_n" | "BCS-NPI" | "bcs-npi"
-                        | "BCS_NPI" | "bcs_npi" => Ok(Some(0x30)), // '0'
-                        _ => Ok(Some(0x20)), // space
-                    }
-                } else {
-                    Ok(None)
-                }
-            }
+            Some(RawPad::Char(c)) => Some(*c as u8),
+            Some(RawPad::Byte(b)) => Some(*b),
+            None => match encoding {
+                Some(e) => Some(e.default_pad()),
+                None => raw.encoding.as_ref().map(|_| 0x20),
+            },
         }
     }
 
@@ -876,11 +871,54 @@ seq:
     type: str
     size: 10
     encoding: utf8
+  - id: utf8_upper_no_dash_field
+    type: str
+    size: 10
+    encoding: UTF8
 "#;
         let def = DefinitionLoader::load_str(yaml).unwrap();
-        assert_eq!(def.fields[0].encoding, Some(Encoding::Utf8));
-        assert_eq!(def.fields[1].encoding, Some(Encoding::Utf8));
-        assert_eq!(def.fields[2].encoding, Some(Encoding::Utf8));
+        for field in &def.fields {
+            assert_eq!(field.encoding, Some(Encoding::Utf8), "{}", field.id);
+        }
+    }
+
+    #[test]
+    fn load_ksy_with_bcs_ni_encoding() {
+        let yaml = r#"
+meta:
+  id: test_struct
+seq:
+  - id: date
+    type: str
+    size: 8
+    encoding: BCS-NI
+  - id: date_underscore
+    type: str
+    size: 8
+    encoding: bcs_ni
+"#;
+        let def = DefinitionLoader::load_str(yaml).unwrap();
+        for field in &def.fields {
+            assert_eq!(field.encoding, Some(Encoding::BcsNI), "{}", field.id);
+            // Numeric fields pad with BCS zeros (JBP-2021.2-018)
+            assert_eq!(field.pad, Some(b'0'), "{}", field.id);
+        }
+    }
+
+    #[test]
+    fn load_ksy_unknown_encoding_loads_as_none() {
+        let yaml = r#"
+meta:
+  id: test_struct
+seq:
+  - id: field1
+    type: str
+    size: 8
+    encoding: ISO-8859-1
+"#;
+        let def = DefinitionLoader::load_str(yaml).unwrap();
+        assert_eq!(def.fields[0].encoding, None);
+        assert_eq!(def.fields[0].pad, Some(b' '));
     }
 
     #[test]
@@ -1523,6 +1561,7 @@ mod proptests {
             Just("ASCII"),
             Just("BCS-A"),
             Just("BCS-N"),
+            Just("BCS-NI"),
             Just("BCS-NPI"),
             Just("ECS-A"),
             Just("UTF-8"),
@@ -1605,6 +1644,7 @@ mod proptests {
                             Encoding::Ascii => "ASCII",
                             Encoding::BcsA => "BCS-A",
                             Encoding::BcsN => "BCS-N",
+                            Encoding::BcsNI => "BCS-NI",
                             Encoding::BcsNPI => "BCS-NPI",
                             Encoding::EcsA => "ECS-A",
                             Encoding::Utf8 => "UTF-8",
@@ -1690,6 +1730,7 @@ mod proptests {
                     "ASCII" => Some(Encoding::Ascii),
                     "BCS-A" => Some(Encoding::BcsA),
                     "BCS-N" => Some(Encoding::BcsN),
+                    "BCS-NI" => Some(Encoding::BcsNI),
                     "BCS-NPI" => Some(Encoding::BcsNPI),
                     "ECS-A" => Some(Encoding::EcsA),
                     "UTF-8" => Some(Encoding::Utf8),

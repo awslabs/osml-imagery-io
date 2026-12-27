@@ -7,7 +7,7 @@ use crate::parser::types::{Encoding, FieldDefinition};
 
 /// Validate bytes against encoding constraints.
 ///
-/// When `strict` is false, numeric fields (BCS-N and BCS-NPI) are validated
+/// When `strict` is false, numeric fields (BCS-N, BCS-NI and BCS-NPI) are validated
 /// against BCS-A (printable ASCII 0x20-0x7E) instead of their declared encoding.
 /// This tolerates real-world data that deviates from the spec (e.g. signed values
 /// in BCS-NPI fields) while still rejecting binary garbage. ECS-A fields are
@@ -32,7 +32,7 @@ pub fn validate_encoding(
 
     let effective_encoding = if !strict {
         match encoding {
-            Encoding::BcsN | Encoding::BcsNPI => Encoding::BcsA,
+            Encoding::BcsN | Encoding::BcsNI | Encoding::BcsNPI => Encoding::BcsA,
             other => other,
         }
     } else {

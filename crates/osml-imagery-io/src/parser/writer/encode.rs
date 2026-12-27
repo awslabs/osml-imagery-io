@@ -94,7 +94,7 @@ pub fn encode_value(
 
 /// Encode a string value with padding and validation.
 ///
-/// For BCS-N and BCS-NPI fields, values that are too short are left-padded
+/// For BCS-N, BCS-NI and BCS-NPI fields, values that are too short are left-padded
 /// with zeros (numeric convention), and values that are too long are
 /// auto-formatted by parsing as a number and reformatting to fit. For other
 /// encodings, short values are right-padded with spaces. ECS-A values encode
@@ -107,7 +107,10 @@ pub fn encode_string(
     path: &str,
     strict: bool,
 ) -> Result<Vec<u8>, WriteError> {
-    let is_numeric = matches!(field.encoding, Some(Encoding::BcsN | Encoding::BcsNPI));
+    let is_numeric = matches!(
+        field.encoding,
+        Some(Encoding::BcsN | Encoding::BcsNI | Encoding::BcsNPI)
+    );
 
     let formatted: String;
     let value = if is_numeric {
@@ -197,7 +200,8 @@ fn format_numeric_to_fit(
         return Ok(formatted);
     }
 
-    // BCS-N: may contain sign, decimal point, digits
+    // BCS-N: may contain sign, decimal point, digits. BCS-NI has no decimal
+    // point, so it only takes the integer path.
     let trimmed = s.trim();
 
     // Detect sign prefix
@@ -208,7 +212,7 @@ fn format_numeric_to_fit(
     };
 
     // Parse as float if it contains a decimal point, otherwise as integer
-    if magnitude.contains('.') {
+    if encoding != Encoding::BcsNI && magnitude.contains('.') {
         let val: f64 = trimmed.parse().map_err(|_| WriteError::ValidationError {
             path: path.to_string(),
             message: format!(

@@ -858,6 +858,105 @@ mod ksy_integration_tests {
             .is_some_and(|name| KNOWN_TYPE_REF_ISSUES.contains(&name))
     }
 
+    /// Find a field by id in a definition or any of its nested types.
+    fn find_field<'a>(
+        def: &'a StructureDefinition,
+        id: &str,
+    ) -> Option<&'a crate::parser::types::FieldDefinition> {
+        def.fields
+            .iter()
+            .find(|f| f.id == id)
+            .or_else(|| def.types.values().find_map(|t| find_field(t, id)))
+    }
+
+    /// Collect every `encoding:` value in a parsed YAML document, at any depth.
+    fn collect_encodings(node: &serde_json::Value, out: &mut Vec<String>) {
+        match node {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    if key == "encoding" {
+                        out.push(match value {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        });
+                    }
+                    collect_encodings(value, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|v| collect_encodings(v, out));
+            }
+            _ => {}
+        }
+    }
+
+    /// The loader treats an unrecognised `encoding:` spelling as no encoding,
+    /// so user definitions written for other tools still load. Shipped
+    /// definitions must not rely on that: a misspelling silently drops the
+    /// field's character set (write validation and numeric zero padding).
+    #[test]
+    fn all_ksy_files_use_recognised_encoding_spellings() {
+        let files = collect_ksy_files(&structures_dir());
+        assert!(!files.is_empty());
+
+        let mut unrecognised = Vec::new();
+        let mut seen = 0usize;
+        for file in &files {
+            let yaml = fs::read_to_string(file).unwrap();
+            let doc: serde_json::Value =
+                serde_saphyr::from_str(&yaml).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let mut encodings = Vec::new();
+            collect_encodings(&doc, &mut encodings);
+            seen += encodings.len();
+            for name in encodings {
+                if DefinitionLoader::encoding_from_name(&name).is_none() {
+                    unrecognised.push(format!("  {}: {name}", file.display()));
+                }
+            }
+        }
+
+        assert!(seen > 0, "no encoding: values found under structures/");
+        assert!(
+            unrecognised.is_empty(),
+            "unrecognised encoding: spellings:\n{}",
+            unrecognised.join("\n")
+        );
+    }
+
+    #[test]
+    fn shipped_ksy_encoding_spellings_load_as_declared() {
+        use crate::parser::types::Encoding;
+
+        let dir = structures_dir().join("tre");
+        let relcca = DefinitionLoader::load_file(&dir.join("tre_relcca.ksy")).unwrap();
+        for id in [
+            "RELSOURS",
+            "RELCCSTD",
+            "RCOLSTD",
+            "RORGSTD",
+            "COALID",
+            "COALCC",
+            "RELCCODES",
+            "RELORG",
+        ] {
+            let field = find_field(&relcca, id).unwrap_or_else(|| panic!("RELCCA {id}"));
+            assert_eq!(field.encoding, Some(Encoding::Utf8), "RELCCA {id}");
+        }
+
+        // STDI-0002 Vol 1 App Z, Table Z.3-1: the SENSRB dates are BCS-NI
+        let sensrb = DefinitionLoader::load_file(&dir.join("tre_sensrb.ksy")).unwrap();
+        for id in [
+            "START_DATE",
+            "END_DATE",
+            "GENERATION_DATE",
+            "CALIBRATION_DATE",
+        ] {
+            let field = find_field(&sensrb, id).unwrap_or_else(|| panic!("SENSRB {id}"));
+            assert_eq!(field.encoding, Some(Encoding::BcsNI), "SENSRB {id}");
+            assert_eq!(field.pad, Some(b'0'), "SENSRB {id}");
+        }
+    }
+
     #[test]
     fn all_ksy_files_parse_into_structure_definitions() {
         let dir = structures_dir();
