@@ -276,6 +276,43 @@ fn bcs_n_uses_zero_padding() {
     assert_eq!(&buffer[13..15], b"12");
 }
 
+fn bcs_ni_definition() -> Arc<StructureDefinition> {
+    Arc::new(
+        StructureDefinition::new("date_snippet").with_field(
+            FieldDefinition::new("DATE", FieldType::String)
+                .with_size(SizeSpec::fixed(8))
+                .with_encoding(Encoding::BcsNI),
+        ),
+    )
+}
+
+#[test]
+fn bcs_ni_uses_zero_padding() {
+    let mut writer = StructureWriter::new(bcs_ni_definition());
+    writer.set("DATE", "42").unwrap();
+    assert_eq!(writer.buffer(), b"00000042");
+}
+
+#[test]
+fn bcs_ni_rejects_decimal_point_in_strict_mode() {
+    let mut writer = StructureWriter::new(bcs_ni_definition());
+    writer.set_strict_encoding(true);
+    assert!(writer.set("DATE", "2024.5").is_err());
+}
+
+#[test]
+fn bcs_ni_auto_formats_overlong_integer() {
+    let mut writer = StructureWriter::new(bcs_ni_definition());
+    writer.set("DATE", "+00000042").unwrap();
+    assert_eq!(writer.buffer(), b"+0000042");
+}
+
+#[test]
+fn bcs_ni_overlong_decimal_is_not_reformatted_as_float() {
+    let mut writer = StructureWriter::new(bcs_ni_definition());
+    assert!(writer.set("DATE", "20240405.5").is_err());
+}
+
 // ==================== Repeated field tests ====================
 
 #[test]

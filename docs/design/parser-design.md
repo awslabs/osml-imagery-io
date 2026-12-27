@@ -17,7 +17,7 @@ Key differences from Kaitai Struct:
 | `consts:` (String-keyed map) | Not supported | Our extension — file-level named scalar/map literals |
 | Array indexing `arr[0]` | `arr[0]` bracket syntax (native) | `arr[i]` bracket syntax in expressions (native); repeated fields surface internally as `Value::Array` and decode to Python lists |
 | Map lookup `map[key]` | Not supported | Our extension — String-keyed subscript over a `consts:` map |
-| NITF encodings | Not built-in | BCS-A, BCS-N, BCS-NPI, ECS-A support |
+| NITF encodings | Not built-in | BCS-A, BCS-N, BCS-NI, BCS-NPI, ECS-A support |
 | Writing support | Limited | Full bidirectional read/write |
 
 The `[]` subscript operator and typed `params:` are **Kaitai-native** features we now
@@ -172,7 +172,7 @@ let def = DefinitionLoader::load_str(yaml_string)?;
 | Field types: `u1-u8`, `s1-s8`, `str` | ✓ | Integer and string types |
 | Endian-specific types: `u2be`, `u4le` | ✓ | Parsed but endian from meta |
 | `size` (fixed and expression) | ✓ | Fixed integer or expression |
-| `encoding` | ✓ | ASCII, BCS-A, BCS-N, BCS-NPI, ECS-A |
+| `encoding` | ✓ | ASCII, BCS-A, BCS-N, BCS-NI, BCS-NPI, ECS-A, UTF-8; any other value loads as no encoding |
 | `pad-right` | ✓ | Padding character |
 | `if` (conditional) | ✓ | Expression-based conditions |
 | `repeat: expr` | ✓ | Expression-based count |
@@ -446,6 +446,7 @@ The `encoding` module validates NITF-specific character sets:
 |----------|-------------|-------------|
 | BCS-A | Basic Character Set - Alphanumeric | `0x20`–`0x7E` |
 | BCS-N | Basic Character Set - Numeric | `0x20`, `0x2B`–`0x2F`, `0x30`–`0x39` |
+| BCS-NI | Basic Character Set - Numeric Integer | `0x20`, `0x2B`, `0x2D`, `0x30`–`0x39` |
 | BCS-NPI | Basic Character Set - Numeric Positive Integer | `0x20`, `0x30`–`0x39` |
 | ECS-A | Extended Character Set - Alphanumeric | `0x20`+ |
 
