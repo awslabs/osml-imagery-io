@@ -1177,6 +1177,10 @@ extern "C" {
         max_lines: JDIMENSION,
     ) -> JDIMENSION;
 }
+pub const TJINIT_COMPRESS: TJINIT = 0;
+pub const TJINIT_DECOMPRESS: TJINIT = 1;
+pub const TJINIT_TRANSFORM: TJINIT = 2;
+pub type TJINIT = ::core::ffi::c_uint;
 pub const TJSAMP_444: TJSAMP = 0;
 pub const TJSAMP_422: TJSAMP = 1;
 pub const TJSAMP_420: TJSAMP = 2;
@@ -1206,21 +1210,58 @@ pub const TJCS_GRAY: TJCS = 2;
 pub const TJCS_CMYK: TJCS = 3;
 pub const TJCS_YCCK: TJCS = 4;
 pub type TJCS = ::core::ffi::c_uint;
+pub const TJPARAM_STOPONWARNING: TJPARAM = 0;
+pub const TJPARAM_BOTTOMUP: TJPARAM = 1;
+pub const TJPARAM_NOREALLOC: TJPARAM = 2;
+pub const TJPARAM_QUALITY: TJPARAM = 3;
+pub const TJPARAM_SUBSAMP: TJPARAM = 4;
+pub const TJPARAM_JPEGWIDTH: TJPARAM = 5;
+pub const TJPARAM_JPEGHEIGHT: TJPARAM = 6;
+pub const TJPARAM_PRECISION: TJPARAM = 7;
+pub const TJPARAM_COLORSPACE: TJPARAM = 8;
+pub const TJPARAM_FASTUPSAMPLE: TJPARAM = 9;
+pub const TJPARAM_FASTDCT: TJPARAM = 10;
+pub const TJPARAM_OPTIMIZE: TJPARAM = 11;
+pub const TJPARAM_PROGRESSIVE: TJPARAM = 12;
+pub const TJPARAM_SCANLIMIT: TJPARAM = 13;
+pub const TJPARAM_ARITHMETIC: TJPARAM = 14;
+pub const TJPARAM_LOSSLESS: TJPARAM = 15;
+pub const TJPARAM_LOSSLESSPSV: TJPARAM = 16;
+pub const TJPARAM_LOSSLESSPT: TJPARAM = 17;
+pub const TJPARAM_RESTARTBLOCKS: TJPARAM = 18;
+pub const TJPARAM_RESTARTROWS: TJPARAM = 19;
+pub const TJPARAM_XDENSITY: TJPARAM = 20;
+pub const TJPARAM_YDENSITY: TJPARAM = 21;
+pub const TJPARAM_DENSITYUNITS: TJPARAM = 22;
+pub const TJPARAM_MAXMEMORY: TJPARAM = 23;
+pub const TJPARAM_MAXPIXELS: TJPARAM = 24;
+pub const TJPARAM_SAVEMARKERS: TJPARAM = 25;
+pub type TJPARAM = ::core::ffi::c_uint;
 pub const TJERR_WARNING: TJERR = 0;
 pub const TJERR_FATAL: TJERR = 1;
 pub type TJERR = ::core::ffi::c_uint;
 pub type tjhandle = *mut ::core::ffi::c_void;
 extern "C" {
-    pub fn tjDestroy(handle: tjhandle) -> ::core::ffi::c_int;
+    pub fn tj3Init(initType: ::core::ffi::c_int) -> tjhandle;
 }
 extern "C" {
-    pub fn tjInitCompress() -> tjhandle;
+    pub fn tj3Destroy(handle: tjhandle);
 }
 extern "C" {
-    pub fn tjInitDecompress() -> tjhandle;
+    pub fn tj3GetErrorStr(handle: tjhandle) -> *mut ::core::ffi::c_char;
 }
 extern "C" {
-    pub fn tjCompress2(
+    pub fn tj3Set(
+        handle: tjhandle,
+        param: ::core::ffi::c_int,
+        value: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+}
+extern "C" {
+    pub fn tj3Free(buffer: *mut ::core::ffi::c_void);
+}
+extern "C" {
+    pub fn tj3Compress8(
         handle: tjhandle,
         srcBuf: *const ::core::ffi::c_uchar,
         width: ::core::ffi::c_int,
@@ -1228,11 +1269,14 @@ extern "C" {
         height: ::core::ffi::c_int,
         pixelFormat: ::core::ffi::c_int,
         jpegBuf: *mut *mut ::core::ffi::c_uchar,
-        jpegSize: *mut ::core::ffi::c_ulong,
-        jpegSubsamp: ::core::ffi::c_int,
-        jpegQual: ::core::ffi::c_int,
-        flags: ::core::ffi::c_int,
+        jpegSize: *mut usize,
     ) -> ::core::ffi::c_int;
+}
+extern "C" {
+    pub fn tjDestroy(handle: tjhandle) -> ::core::ffi::c_int;
+}
+extern "C" {
+    pub fn tjInitDecompress() -> tjhandle;
 }
 extern "C" {
     pub fn tjDecompress2(
@@ -1246,9 +1290,6 @@ extern "C" {
         pixelFormat: ::core::ffi::c_int,
         flags: ::core::ffi::c_int,
     ) -> ::core::ffi::c_int;
-}
-extern "C" {
-    pub fn tjFree(buffer: *mut ::core::ffi::c_uchar);
 }
 extern "C" {
     pub fn tjDecompressHeader3(

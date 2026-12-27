@@ -561,6 +561,12 @@ frame holds one or three components, so the IMODE limits the band count:
 | 3 | `B` | One stream per block: one frame, one scan per band, the bands coded directly (no colour transform) |
 | 2 or more | `S` | One single-band stream per block per band: every block of the first band, then every block of the next. The image must have more than one block |
 
+Every JPEG stream starts with the NITF application data segment (APP6, MIL-STD-188-198A
+§5.2.3.3.5.5.1, Table XV), which records the IMODE, the block grid, and the original and
+coded colour space and precision, and carries no other application segment (no JFIF APP0).
+Each stream has a restart interval of one MCU row, with RSTn markers between intervals
+(§5.2.3.3.1.4).
+
 Other combinations (for example 2 or 4 bands with `IMODE=B` or `P`, or `IMODE=S` with a
 single band or a single block) raise an error when the image is written. Use `IMODE=S` with more than one
 block for band counts other than 1 or 3, or another compression such as `C8`.

@@ -7,6 +7,9 @@
 //! of a component sampled 1x1 is coded exactly like the only scan of a
 //! one-component frame of the same size, so a frame is built by merging
 //! one-band streams, and decoded by splitting it back into them.
+//!
+//! Also writes the NITF application data segment (APP6) that every JPEG stream
+//! in a NITF image starts with (§5.2.3.3.5.5.1).
 
 use crate::error::CodecError;
 
@@ -18,6 +21,9 @@ const DHT: u8 = 0xC4;
 const DRI: u8 = 0xDD;
 const SOF0: u8 = 0xC0;
 const SOF1: u8 = 0xC1;
+const APP0: u8 = 0xE0;
+const APP6: u8 = 0xE6;
+const APP15: u8 = 0xEF;
 
 /// One marker segment: the marker code and the bytes after the length field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +235,83 @@ fn parse(data: &[u8]) -> Result<Stream, CodecError> {
     })
 }
 
+/// The NITF application data segment (MIL-STD-188-198A §5.2.3.3.5.5.1, Table XV).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NitfApp6 {
+    /// The image subheader's IMODE: `b'B'`, `b'P'`, or `b'S'`.
+    pub imode: u8,
+    /// Image blocks per row (NBPR).
+    pub blocks_per_row: u16,
+    /// Image blocks per column (NBPC).
+    pub blocks_per_column: u16,
+    /// Original image colour: 0 monochrome, 1 RGB.
+    pub image_color: u8,
+    /// Original image sample precision, 1-16.
+    pub image_bits: u8,
+    /// Compressed colour: 0 monochrome, 1 RGB, 2 YCbCr601.
+    pub stream_color: u8,
+    /// Compressed sample precision, 8 or 12.
+    pub stream_bits: u8,
+}
+
+impl NitfApp6 {
+    fn segment(&self) -> Segment {
+        let mut body = b"NITF\0".to_vec();
+        body.extend_from_slice(&0x0200u16.to_be_bytes()); // Version 2.00
+        body.push(self.imode);
+        body.extend_from_slice(&self.blocks_per_row.to_be_bytes());
+        body.extend_from_slice(&self.blocks_per_column.to_be_bytes());
+        body.push(self.image_color);
+        body.push(self.image_bits);
+        body.push(0); // Image class: general purpose
+                      // JPEG process: 1 baseline (8-bit), 4 extended (12-bit) sequential DCT.
+        body.push(if self.stream_bits == 12 { 4 } else { 1 });
+        // Quality 0: no default tables; every stream carries its own DQT.
+        body.push(0);
+        body.push(self.stream_color);
+        body.push(self.stream_bits);
+        // Horizontal and vertical filtering: 1, centred samples (the only value).
+        body.extend_from_slice(&[1, 1]);
+        body.extend_from_slice(&[0, 0]); // Flags, reserved
+        Segment { marker: APP6, body }
+    }
+}
+
+/// Rewrites `stream` so the NITF application data segment `app6` immediately
+/// follows SOI and no other application segment remains (MIL-STD-188-198A
+/// §5.2.3.3.5.5.1). The segments up to the first scan header are copied in
+/// order without their APPn segments; the rest of the stream is copied as is,
+/// so `stream` must hold no APPn after its first scan header, as every stream
+/// the encoder builds does (TurboJPEG writes them before the frame header, and
+/// [`merge_band_streams`] drops them).
+pub(crate) fn with_nitf_app6(stream: &[u8], app6: &NitfApp6) -> Result<Vec<u8>, CodecError> {
+    let encode_err = |e: CodecError| CodecError::Encode(e.to_string());
+    let start = stream
+        .iter()
+        .position(|&b| b != 0xFF)
+        .map_or(stream.len(), |p| p.saturating_sub(1));
+    let (marker, mut pos) = next_marker(stream, start).map_err(encode_err)?;
+    if marker != SOI {
+        return Err(CodecError::Encode("JPEG stream has no SOI marker".into()));
+    }
+    let mut out = Vec::with_capacity(stream.len() + 27);
+    out.extend_from_slice(&[0xFF, SOI]);
+    app6.segment().write(&mut out);
+    loop {
+        let at = pos;
+        let (marker, after) = next_marker(stream, pos).map_err(encode_err)?;
+        if marker == SOS || marker == EOI {
+            out.extend_from_slice(&stream[at..]);
+            return Ok(out);
+        }
+        let (_, end) = segment_body(stream, after).map_err(encode_err)?;
+        if !(APP0..=APP15).contains(&marker) {
+            out.extend_from_slice(&stream[at..end]);
+        }
+        pos = end;
+    }
+}
+
 /// One quantization table of a DQT segment: its id (`Tq`), precision (`Pq`),
 /// and its 64 (8-bit) or 128 (16-bit) bytes.
 type QuantTable<'a> = (u8, u8, &'a [u8]);
@@ -411,9 +494,68 @@ pub(crate) fn split_component_scans(data: &[u8]) -> Result<Option<Vec<Vec<u8>>>,
     Ok(by_component.into_iter().collect())
 }
 
+/// The marker sequence of one stream, for tests: every marker in order with its
+/// segment body (empty for SOI and EOI), and the RSTn markers in each scan's
+/// entropy-coded data.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct MarkerLayout {
+    pub segments: Vec<(u8, Vec<u8>)>,
+    pub restarts_per_scan: Vec<usize>,
+}
+
+#[cfg(test)]
+impl MarkerLayout {
+    pub(crate) fn of(data: &[u8]) -> Self {
+        let mut layout = Self::default();
+        let (marker, mut pos) = next_marker(data, 0).unwrap();
+        assert_eq!(marker, SOI, "stream does not start with SOI");
+        layout.segments.push((SOI, Vec::new()));
+        loop {
+            let (marker, after) = next_marker(data, pos).unwrap();
+            if marker == EOI {
+                layout.segments.push((EOI, Vec::new()));
+                return layout;
+            }
+            let (body, end) = segment_body(data, after).unwrap();
+            layout.segments.push((marker, body.to_vec()));
+            pos = end;
+            if marker == SOS {
+                let len = entropy_len(&data[pos..]);
+                let scan = &data[pos..pos + len];
+                let restarts = scan
+                    .windows(2)
+                    .filter(|w| w[0] == 0xFF && (0xD0..=0xD7).contains(&w[1]))
+                    .count();
+                layout.restarts_per_scan.push(restarts);
+                pos += len;
+            }
+        }
+    }
+
+    /// The markers, in order.
+    pub(crate) fn markers(&self) -> Vec<u8> {
+        self.segments.iter().map(|(m, _)| *m).collect()
+    }
+
+    /// The body of the first segment with `marker`.
+    pub(crate) fn body(&self, marker: u8) -> Option<&[u8]> {
+        self.segments
+            .iter()
+            .find(|(m, _)| *m == marker)
+            .map(|(_, b)| b.as_slice())
+    }
+
+    /// The restart interval Ri of the stream's DRI segment.
+    pub(crate) fn restart_interval(&self) -> Option<u16> {
+        self.body(DRI).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jpeg::ffi::compress_8bit_with_restarts;
     use crate::jpeg::ffi::{compress_8bit, decompress_8bit};
 
     fn plane(seed: u8, w: usize, h: usize) -> Vec<u8> {
@@ -605,5 +747,125 @@ mod tests {
         let s = &streams[0];
         assert!(parse(&s[..20]).is_err());
         assert!(parse(&[0x00, 0x01]).is_err());
+    }
+
+    fn app6() -> NitfApp6 {
+        NitfApp6 {
+            imode: b'P',
+            blocks_per_row: 300,
+            blocks_per_column: 2,
+            image_color: 1,
+            image_bits: 7,
+            stream_color: 2,
+            stream_bits: 8,
+        }
+    }
+
+    #[test]
+    fn app6_segment_has_the_table_xv_layout() {
+        // MIL-STD-188-198A Table XV: Lp = 25, then 23 bytes of fields.
+        let mut seg = Vec::new();
+        app6().segment().write(&mut seg);
+        assert_eq!(
+            seg,
+            [
+                0xFF, 0xE6, 0, 25, // APP6, Lp
+                b'N', b'I', b'T', b'F', 0, // Identifier
+                0x02, 0x00, // Version 2.00
+                b'P', // IMODE
+                0x01, 0x2C, // H = 300 blocks per row
+                0x00, 0x02, // V = 2 blocks per column
+                1,    // Image colour: RGB
+                7,    // Image bits
+                0,    // Image class: general purpose
+                1,    // JPEG process: baseline sequential DCT, 8-bit
+                0,    // Quality: no default tables
+                2,    // Stream colour: YCbCr601
+                8,    // Stream bits
+                1, 1, // Horizontal and vertical filtering
+                0, 0, // Flags
+            ]
+        );
+        let twelve = NitfApp6 {
+            stream_bits: 12,
+            ..app6()
+        };
+        let body = twelve.segment().body;
+        assert_eq!((body[15], body[18]), (4, 12), "extended process, 12 bits");
+    }
+
+    #[test]
+    fn with_nitf_app6_replaces_every_application_segment() {
+        let (w, h) = (16, 16);
+        let jfif = compress_8bit(&plane(3, w, h), w, h, 1, 90).unwrap();
+        assert_eq!(MarkerLayout::of(&jfif).markers()[1], APP0);
+        // Add an APP1 and a COM before the frame header; only the APPn go.
+        let mut extra = jfif[..2].to_vec();
+        Segment {
+            marker: 0xE1,
+            body: b"Exif\0\0".to_vec(),
+        }
+        .write(&mut extra);
+        Segment {
+            marker: 0xFE,
+            body: b"note".to_vec(),
+        }
+        .write(&mut extra);
+        extra.extend_from_slice(&jfif[2..]);
+
+        let out = with_nitf_app6(&extra, &app6()).unwrap();
+        let layout = MarkerLayout::of(&out);
+        let markers = layout.markers();
+        assert_eq!(&markers[..2], &[SOI, APP6]);
+        assert_eq!(
+            markers
+                .iter()
+                .filter(|m| (APP0..=APP15).contains(m))
+                .count(),
+            1
+        );
+        assert!(markers.contains(&0xFE), "comments are kept");
+        assert_eq!(layout.body(APP6).unwrap().len(), 23);
+        assert_eq!(
+            decompress_8bit(&out, w, h, 1).unwrap().pixels,
+            decompress_8bit(&jfif, w, h, 1).unwrap().pixels
+        );
+        // Fill bytes before SOI are dropped; no SOI is an error.
+        let mut filled = vec![0xFF, 0xFF];
+        filled.extend_from_slice(&jfif);
+        assert_eq!(
+            with_nitf_app6(&filled, &app6()).unwrap(),
+            with_nitf_app6(&jfif, &app6()).unwrap()
+        );
+        assert!(with_nitf_app6(&jfif[2..], &app6()).is_err());
+    }
+
+    #[test]
+    fn merge_and_split_keep_restart_intervals() {
+        // Band streams with a restart interval of one MCU row merge into one
+        // frame whose DRI applies to every scan, and split back exactly.
+        let (w, h) = (40, 32);
+        let planes: Vec<_> = (0..3).map(|b| plane(b * 70, w, h)).collect();
+        let streams: Vec<_> = planes
+            .iter()
+            .map(|p| compress_8bit_with_restarts(p, w, h, 1, 90, 1).unwrap())
+            .collect();
+        let merged = merge_band_streams(&streams).unwrap();
+        let layout = MarkerLayout::of(&merged);
+        assert_eq!(layout.restart_interval(), Some(5)); // 40 / 8 MCUs per row
+        assert_eq!(layout.markers().iter().filter(|&&m| m == DRI).count(), 1);
+        assert_eq!(layout.restarts_per_scan, vec![3, 3, 3]); // 4 rows, 3 RSTn
+        let split = split_component_scans(&merged).unwrap().unwrap();
+        for (part, p) in split.iter().zip(&planes) {
+            let a = decompress_8bit(part, w, h, 1).unwrap().pixels;
+            let b = decompress_8bit(&compress_8bit(p, w, h, 1, 90).unwrap(), w, h, 1)
+                .unwrap()
+                .pixels;
+            assert_eq!(a, b);
+        }
+        // An APP6 segment ahead of the frame does not get in the way.
+        let with_app6 = with_nitf_app6(&merged, &app6()).unwrap();
+        let split_app6 = split_component_scans(&with_app6).unwrap().unwrap();
+        assert_eq!(split, split_app6);
     }
 }
