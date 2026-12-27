@@ -504,10 +504,62 @@ impl UncompressedBlockDecoder {
         (actual_rows, actual_cols)
     }
 
+    /// Reads one band plane of a stored block at `offset` and appends its top-left
+    /// `actual_rows × actual_cols` pixels (big-endian containers) to `output`.
+    ///
+    /// A stored band plane is always NPPBH × NPPBV pixels: an edge block is filled
+    /// on the right and at the bottom (JBP-2021.2-063, JBP-2021.2-064). Bit-packed
+    /// planes are one continuous bitstream zero-filled to the next byte
+    /// (JBP-2021.2-067); byte-aligned planes are rows of NPPBH pixels.
+    fn read_band_at(
+        &self,
+        offset: usize,
+        actual_rows: u32,
+        actual_cols: u32,
+        output: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        let plane_size = self.packed_band_size_bytes();
+        let end = offset.saturating_add(plane_size);
+        if self.is_bit_packed() {
+            if end > self.image_data.len() {
+                return Err(CodecError::Decode(format!(
+                    "Block data out of bounds: offset {} + {} > {}",
+                    offset,
+                    plane_size,
+                    self.image_data.len()
+                )));
+            }
+            let packed = self.image_data.try_slice(offset..end)?;
+            self.unpack_band_into(packed.as_bytes(), actual_rows, actual_cols, output);
+            return Ok(());
+        }
+
+        let bpp = self.bytes_per_pixel();
+        let stride = (self.nppbh as usize) * bpp;
+        let row_bytes = (actual_cols as usize) * bpp;
+        for row in 0..actual_rows as usize {
+            let row_offset = offset.saturating_add(row * stride);
+            if row_offset.saturating_add(row_bytes) > self.image_data.len() {
+                return Err(CodecError::Decode(format!(
+                    "Block data out of bounds at row {}: offset {} + {} > {}",
+                    row,
+                    row_offset,
+                    row_bytes,
+                    self.image_data.len()
+                )));
+            }
+            let row_slice = self
+                .image_data
+                .try_slice(row_offset..row_offset + row_bytes)?;
+            output.extend_from_slice(row_slice.as_bytes());
+        }
+        Ok(())
+    }
+
     /// Read a block for IMODE S (band sequential).
     ///
-    /// In band sequential mode, each band's blocks are stored separately.
-    /// We need to read from multiple locations and combine them.
+    /// In band sequential mode, each band's blocks are stored separately: every
+    /// block of band 0, then every block of band 1, and so on.
     fn read_block_mode_s(
         &self,
         block_row: u32,
@@ -519,108 +571,55 @@ impl UncompressedBlockDecoder {
         let single_band_block_size = self.packed_band_size_bytes();
         let block_index = (block_row as usize) * (self.nbpr as usize) + (block_col as usize);
         let num_pixels = (actual_rows as usize) * (actual_cols as usize);
-
-        if self.is_bit_packed() {
-            let bpp = self.bytes_per_pixel();
-            let mut output = Vec::with_capacity(num_pixels * (self.nbands as usize) * bpp);
-
-            for band in 0..self.nbands {
-                let band_offset = (band as usize) * blocks_per_band * single_band_block_size;
-                let block_offset = band_offset + block_index * single_band_block_size;
-                let end = block_offset + single_band_block_size;
-
-                if end > self.image_data.len() {
-                    return Err(CodecError::Decode(format!(
-                        "Block data out of bounds: offset {} + {} > {}",
-                        block_offset,
-                        single_band_block_size,
-                        self.image_data.len()
-                    )));
-                }
-
-                let packed = self.image_data.try_slice(block_offset..end)?;
-                self.unpack_band_into(packed.as_bytes(), actual_rows, actual_cols, &mut output);
-            }
-
-            Ok(output)
-        } else {
-            let bpp = self.bytes_per_pixel();
-            let mut output = Vec::with_capacity(num_pixels * (self.nbands as usize) * bpp);
-
-            for band in 0..self.nbands {
-                let band_offset = (band as usize) * blocks_per_band * single_band_block_size;
-                let block_offset = band_offset + block_index * single_band_block_size;
-
-                for row in 0..actual_rows {
-                    let row_offset = block_offset + (row as usize) * (self.nppbh as usize) * bpp;
-                    let row_bytes = (actual_cols as usize) * bpp;
-
-                    if row_offset + row_bytes > self.image_data.len() {
-                        return Err(CodecError::Decode(format!(
-                            "Block data out of bounds: offset {} + {} > {}",
-                            row_offset,
-                            row_bytes,
-                            self.image_data.len()
-                        )));
-                    }
-
-                    let row_slice = self
-                        .image_data
-                        .try_slice(row_offset..row_offset + row_bytes)?;
-                    output.extend_from_slice(row_slice.as_bytes());
-                }
-            }
-
-            Ok(output)
+        let mut output =
+            Vec::with_capacity(num_pixels * (self.nbands as usize) * self.bytes_per_pixel());
+        for band in 0..self.nbands as usize {
+            let offset = (band * blocks_per_band + block_index) * single_band_block_size;
+            self.read_band_at(offset, actual_rows, actual_cols, &mut output)?;
         }
+        Ok(output)
     }
 
-    /// Read a block for IMODE B, P, or R.
+    /// Read a stored block whose bands are kept together, starting at `offset`.
     ///
-    /// In these modes, all bands for a block are stored together.
-    fn read_block_mode_bpr(
+    /// This is the layout of an IMODE B, P or R block, and of a masked IMODE=S
+    /// block whose bands this library stores as consecutive planes (the B
+    /// layout). Every stored block is a full NPPBH × NPPBV block whatever its
+    /// position (JBP-2021.2-063/064), so an unmasked block at its computed offset
+    /// and a masked (IC=NM) block at its mask offset are read the same way.
+    fn read_block_at(
         &self,
-        block_row: u32,
-        block_col: u32,
+        offset: usize,
         actual_rows: u32,
         actual_cols: u32,
     ) -> Result<BlockBytes, CodecError> {
-        let offset = self.block_offset(block_row, block_col) as usize;
         let nominal_block_size = self.block_size_bytes();
+        let bpp = self.bytes_per_pixel();
+        let num_pixels = (actual_rows as usize) * (actual_cols as usize);
 
-        // Bit-packed path: unpack bitstream bands into container-sized pixels
-        if self.is_bit_packed() {
-            if offset + nominal_block_size > self.image_data.len() {
-                return Err(CodecError::Decode(format!(
-                    "Block data out of bounds: offset {} + {} > {}",
-                    offset,
-                    nominal_block_size,
-                    self.image_data.len()
-                )));
-            }
-
-            let bpp = self.bytes_per_pixel();
-            let num_pixels = (actual_rows as usize) * (actual_cols as usize);
+        // Bit-packed blocks store each band as its own bitstream (bit-packed
+        // IMODE P/R is read like B), and so do IMODE B/S edge blocks.
+        if self.is_bit_packed()
+            || matches!(self.imode, InterleaveMode::B | InterleaveMode::S)
+                && (actual_rows != self.nppbv || actual_cols != self.nppbh)
+        {
             let packed_band_size = self.packed_band_size_bytes();
             let mut output = Vec::with_capacity(num_pixels * (self.nbands as usize) * bpp);
-
-            // IMODE=B for bit-packed: each band is packed contiguously
             for band in 0..self.nbands as usize {
-                let band_start = offset + band * packed_band_size;
-                let band_end = band_start + packed_band_size;
-                let packed = self.image_data.try_slice(band_start..band_end)?;
-                self.unpack_band_into(packed.as_bytes(), actual_rows, actual_cols, &mut output);
+                self.read_band_at(
+                    offset + band * packed_band_size,
+                    actual_rows,
+                    actual_cols,
+                    &mut output,
+                )?;
             }
-
             return Ok(BlockBytes::Owned(output));
         }
-
-        let bpp = self.bytes_per_pixel();
 
         // For full blocks, slice the buffer directly — zero-copy for resident
         // backings, one fetch for a `Remote` backing (which returns owned bytes).
         if actual_rows == self.nppbv && actual_cols == self.nppbh {
-            if offset + nominal_block_size > self.image_data.len() {
+            if offset.saturating_add(nominal_block_size) > self.image_data.len() {
                 return Err(CodecError::Decode(format!(
                     "Block data out of bounds: offset {} + {} > {}",
                     offset,
@@ -635,34 +634,9 @@ impl UncompressedBlockDecoder {
         }
 
         // For edge blocks, we need to extract only the valid pixels
-        let actual_pixels = (actual_rows as usize) * (actual_cols as usize);
-        let mut output = Vec::with_capacity(actual_pixels * (self.nbands as usize) * bpp);
+        let mut output = Vec::with_capacity(num_pixels * (self.nbands as usize) * bpp);
 
         match self.imode {
-            InterleaveMode::B => {
-                // Band interleaved by block: all pixels of band 0, then band 1, etc.
-                let pixels_per_band = (self.nppbh as usize) * (self.nppbv as usize);
-                for band in 0..self.nbands {
-                    let band_offset = offset + (band as usize) * pixels_per_band * bpp;
-                    for row in 0..actual_rows {
-                        let row_offset = band_offset + (row as usize) * (self.nppbh as usize) * bpp;
-                        let row_bytes = (actual_cols as usize) * bpp;
-                        if row_offset + row_bytes > self.image_data.len() {
-                            return Err(CodecError::Decode(format!(
-                                "Block data out of bounds at row {}: offset {} + {} > {}",
-                                row,
-                                row_offset,
-                                row_bytes,
-                                self.image_data.len()
-                            )));
-                        }
-                        let row_slice = self
-                            .image_data
-                            .try_slice(row_offset..row_offset + row_bytes)?;
-                        output.extend_from_slice(row_slice.as_bytes());
-                    }
-                }
-            }
             InterleaveMode::P => {
                 // Band interleaved by pixel: R0G0B0, R1G1B1, ...
                 let pixel_size = (self.nbands as usize) * bpp;
@@ -714,7 +688,9 @@ impl UncompressedBlockDecoder {
                     }
                 }
             }
-            InterleaveMode::S => unreachable!("IMODE S handled separately"),
+            InterleaveMode::B | InterleaveMode::S => {
+                unreachable!("IMODE B/S edge blocks are read band by band above")
+            }
         }
 
         Ok(BlockBytes::Owned(output))
@@ -752,7 +728,11 @@ impl BlockDecoder for UncompressedBlockDecoder {
                 actual_rows,
                 actual_cols,
             )?),
-            _ => self.read_block_mode_bpr(block_row, block_col, actual_rows, actual_cols)?,
+            _ => self.read_block_at(
+                self.block_offset(block_row, block_col) as usize,
+                actual_rows,
+                actual_cols,
+            )?,
         };
         self.decode_raw_block(raw_data.as_slice(), actual_rows, actual_cols, bands)
     }
@@ -788,33 +768,12 @@ impl BlockDecoder for UncompressedBlockDecoder {
             return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
         }
 
-        // Calculate actual block dimensions (handle edge blocks)
+        // Once the mask gives a block's offset, an NM block is stored exactly like
+        // an NC block: full NPPBH x NPPBV with fill, bit-packed for sub-byte NBPP.
         let (actual_rows, actual_cols) = self.actual_block_dimensions(block_row, block_col);
-
-        // Calculate expected block size
-        let bpp = self.bytes_per_pixel();
-        let block_pixels = (actual_rows as usize) * (actual_cols as usize);
-        let block_size = block_pixels * (self.nbands as usize) * bpp;
-
-        // Validate offset is within bounds
-        let offset_usize = offset as usize;
-        if offset_usize + block_size > self.image_data.len() {
-            return Err(CodecError::Decode(format!(
-                "Block offset {} + size {} exceeds image data length {}",
-                offset,
-                block_size,
-                self.image_data.len()
-            )));
-        }
-
-        // Slice the block bytes — zero-copy for resident backings, one fetch for
-        // a `Remote` backing (which returns owned bytes). Held so `raw_data`
-        // (borrowed below) outlives the imode branches.
-        let raw_buffer = self
-            .image_data
-            .try_slice(offset_usize..offset_usize + block_size)?;
-        let raw_data: &[u8] = raw_buffer.as_bytes();
-        self.decode_raw_block(raw_data, actual_rows, actual_cols, bands)
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        let raw_data = self.read_block_at(offset, actual_rows, actual_cols)?;
+        self.decode_raw_block(raw_data.as_slice(), actual_rows, actual_cols, bands)
     }
 
     fn decode_band_at_offset(
@@ -835,25 +794,15 @@ impl BlockDecoder for UncompressedBlockDecoder {
             return Err(CodecError::InvalidBlockCoordinates(block_row, block_col, 0));
         }
 
-        // One band of the block, sized like `decode_block_at_offset`'s planes.
+        // One full NPPBH x NPPBV band plane, laid out like a band of an NC block.
         let (actual_rows, actual_cols) = self.actual_block_dimensions(block_row, block_col);
         let bpp = self.bytes_per_pixel();
-        let band_size = (actual_rows as usize) * (actual_cols as usize) * bpp;
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        let end = start.saturating_add(band_size);
-        if end > self.image_data.len() {
-            return Err(CodecError::Decode(format!(
-                "Band offset {} + size {} exceeds image data length {}",
-                offset,
-                band_size,
-                self.image_data.len()
-            )));
-        }
-
-        let raw = self.image_data.try_slice(start..end)?;
+        let mut raw = Vec::with_capacity((actual_rows as usize) * (actual_cols as usize) * bpp);
+        self.read_band_at(start, actual_rows, actual_cols, &mut raw)?;
         let mut tensor = DlTensor::for_block([1, actual_rows, actual_cols], self.pixel_type())?;
         let dst = tensor.as_mut_bytes()?;
-        swap_be_to_ne_into(raw.as_bytes(), dst, swap_width(self.pvtype, bpp));
+        swap_be_to_ne_into(&raw, dst, swap_width(self.pvtype, bpp));
         self.justify_byte_aligned(dst);
         Ok(tensor)
     }
@@ -2546,6 +2495,183 @@ mod tests {
             assert_eq!(rs, ms);
             assert_eq!(r, m);
             assert!(m.iter().all(|&b| b == 1));
+        }
+    }
+
+    /// Masked (IC=NM) blocks at mask offsets: once the mask gives a block's
+    /// offset, the block is stored like an NC block, full NPPBH × NPPBV with fill
+    /// (JBP-2021.2-063/064) and bit-packed for sub-byte NBPP (JBP-2021.2-067).
+    mod masked_block_layout_tests {
+        use super::bit_packed_edge_block_tests::{decoded_values, pack};
+        use super::*;
+        use crate::jbp::image::encoder::BlockEncoder;
+        use crate::jbp::image::nc_encoder::UncompressedBlockEncoder;
+
+        /// The 1-bit reproduction from the bit-packed edge block bug, behind a
+        /// mask offset: a 3 × 2 image in one 4 × 2 block, rows `[1,0,1,fill]` and
+        /// `[0,1,1,fill]` packed to `0b1010_0110`, after one byte of other data.
+        #[test]
+        fn one_bit_edge_block_at_offset() {
+            for imode in [InterleaveMode::B, InterleaveMode::S] {
+                let decoder =
+                    create_test_decoder(2, 3, 1, 1, 4, 2, 1, 1, imode, vec![0xFF, 0b1010_0110]);
+                let (data, shape) = decoder
+                    .decode_block_at_offset(1, 0, 0, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                assert_eq!(shape, [1, 2, 3], "IMODE {imode:?}");
+                assert_eq!(data, vec![1, 0, 1, 0, 1, 1], "IMODE {imode:?}");
+                let (data, _) = decoder
+                    .decode_band_at_offset(1, 0, 0, 0)
+                    .unwrap()
+                    .into_test_parts();
+                assert_eq!(data, vec![1, 0, 1, 0, 1, 1], "IMODE {imode:?} band");
+            }
+        }
+
+        /// A byte-aligned 3 × 2 image in one 4 × 3 block: each row is read at the
+        /// NPPBH stride and the fill (0xEE here) is skipped.
+        #[test]
+        fn byte_aligned_edge_block_at_offset() {
+            let mut data = vec![0x55, 0x55];
+            data.extend([1, 2, 3, 0xEE, 4, 5, 6, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE]);
+            for imode in [InterleaveMode::B, InterleaveMode::S] {
+                let decoder = create_test_decoder(2, 3, 1, 1, 4, 3, 1, 8, imode, data.clone());
+                let (block, shape) = decoder
+                    .decode_block_at_offset(2, 0, 0, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                assert_eq!(shape, [1, 2, 3]);
+                assert_eq!(block, vec![1, 2, 3, 4, 5, 6], "IMODE {imode:?}");
+            }
+        }
+
+        /// Source pixel value for (band, row, col), below `max`.
+        fn value(band: u32, row: u32, col: u32, max: u32) -> u32 {
+            (band * 7 + row * 5 + col * 3 + 1) % max
+        }
+
+        /// Native-endian BSQ container bytes for one image tile.
+        fn tile(nbpp: u8, nbands: u32, r0: u32, c0: u32, rows: u32, cols: u32) -> Vec<u8> {
+            let max = if nbpp >= 16 {
+                u16::MAX as u32
+            } else {
+                1u32 << nbpp
+            };
+            let mut out = Vec::new();
+            for band in 0..nbands {
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let v = value(band, r0 + r, c0 + c, max);
+                        if nbpp <= 8 {
+                            out.push(v as u8);
+                        } else {
+                            out.extend_from_slice(&(v as u16).to_ne_bytes());
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// Every block of a 7 × 5 image in 4 × 3 blocks (both edges partial), for
+        /// every IMODE and byte-aligned and bit-packed NBPP, stored NC-style in
+        /// reverse block order behind a 3-byte prefix and read at its offset.
+        /// Each block reads back as the unmasked decoder reads it from an NC image.
+        #[test]
+        fn masked_blocks_read_like_nc_blocks() {
+            let (nrows, ncols, nppbh, nppbv, nbands) = (5u32, 7u32, 4u32, 3u32, 2u32);
+            let (nbpr, nbpc) = (ncols.div_ceil(nppbh), nrows.div_ceil(nppbv));
+            for nbpp in [1u8, 2, 4, 8, 12, 16] {
+                for imode in [
+                    InterleaveMode::B,
+                    InterleaveMode::P,
+                    InterleaveMode::R,
+                    InterleaveMode::S,
+                ] {
+                    // The NC image, and each block written on its own (one-block
+                    // image, nominal block size), as the NM writer stores it.
+                    let mut nc = UncompressedBlockEncoder::new(
+                        nrows, ncols, nbands, nbpp, imode, nppbh, nppbv,
+                    );
+                    let mut blocks = Vec::new();
+                    for br in 0..nbpc {
+                        for bc in 0..nbpr {
+                            let rows = nppbv.min(nrows - br * nppbv);
+                            let cols = nppbh.min(ncols - bc * nppbh);
+                            let t = tile(nbpp, nbands, br * nppbv, bc * nppbh, rows, cols);
+                            let shape = [nbands, rows, cols];
+                            nc.encode_block(br, bc, &t, shape).unwrap();
+                            let mut one = UncompressedBlockEncoder::new(
+                                rows, cols, nbands, nbpp, imode, nppbh, nppbv,
+                            );
+                            one.encode_block(0, 0, &t, shape).unwrap();
+                            blocks.push(((br, bc), Box::new(one).finalize().unwrap()));
+                        }
+                    }
+                    let nc_data = Box::new(nc).finalize().unwrap();
+                    let nc_decoder = create_test_decoder(
+                        nrows, ncols, nbpr, nbpc, nppbh, nppbv, nbands, nbpp, imode, nc_data,
+                    );
+
+                    let mut nm_data = vec![0xA5; 3];
+                    let mut offsets = Vec::new();
+                    for (pos, block) in blocks.iter().rev() {
+                        offsets.push((*pos, nm_data.len() as u64, block.len()));
+                        nm_data.extend_from_slice(block);
+                    }
+                    let nm_decoder = create_test_decoder(
+                        nrows, ncols, nbpr, nbpc, nppbh, nppbv, nbands, nbpp, imode, nm_data,
+                    );
+                    let band_bytes = ((nppbh * nppbv) as usize * nbpp as usize).div_ceil(8);
+                    for ((br, bc), offset, len) in offsets {
+                        let ctx = format!("NBPP {nbpp}, IMODE {imode:?}, block ({br}, {bc})");
+                        assert_eq!(len, band_bytes * nbands as usize, "{ctx}: stored size");
+                        let want = nc_decoder.decode_block(br, bc, 0, None).unwrap();
+                        let got = nm_decoder
+                            .decode_block_at_offset(offset, br, bc, 0, None)
+                            .unwrap();
+                        assert_eq!(got.block_shape(), want.block_shape(), "{ctx}");
+                        let want = want.as_bytes().unwrap().to_vec();
+                        assert_eq!(got.as_bytes().unwrap(), &want[..], "{ctx}");
+                        if imode == InterleaveMode::S {
+                            // Per-band records step by one full band plane.
+                            let plane = want.len() / nbands as usize;
+                            for band in 0..nbands as usize {
+                                let got = nm_decoder
+                                    .decode_band_at_offset(
+                                        offset + (band * band_bytes) as u64,
+                                        br,
+                                        bc,
+                                        0,
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    got.as_bytes().unwrap(),
+                                    &want[band * plane..(band + 1) * plane],
+                                    "{ctx}, band {band}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Bit-packed edge block written by hand (independent of the encoder):
+        /// a 12-bit 3 × 2 image in one 4 × 2 block, fill at the maximum value.
+        #[test]
+        fn twelve_bit_edge_block_at_offset() {
+            let values = [1u32, 2, 3, 4095, 4, 5, 6, 4095];
+            let mut data = vec![0u8; 5];
+            data.extend(pack(&values, 12));
+            let decoder = create_test_decoder(2, 3, 1, 1, 4, 2, 1, 12, InterleaveMode::B, data);
+            let (block, shape) = decoder
+                .decode_block_at_offset(5, 0, 0, 0, None)
+                .unwrap()
+                .into_test_parts();
+            assert_eq!(shape, [1, 2, 3]);
+            assert_eq!(decoded_values(&block, 12), vec![1, 2, 3, 4, 5, 6]);
         }
     }
 

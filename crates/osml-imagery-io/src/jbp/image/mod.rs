@@ -37,8 +37,6 @@ pub mod nc_encoder;
 pub mod types;
 
 #[cfg(feature = "nitf")]
-pub use encoder::swap_ne_to_be;
-#[cfg(feature = "nitf")]
 pub use mask::ImageDataMask;
 
 #[cfg(feature = "nitf")]
