@@ -208,7 +208,7 @@ impl UncompressedBlockDecoder {
         }
     }
 
-    /// Number of significant bits in each bit-packed pixel value.
+    /// Number of significant bits in each pixel value.
     ///
     /// ABPP adjacent bits within each NBPP-bit field represent the value
     /// (JBP §5.13.2.14). A malformed ABPP (0, or not below NBPP) is read as NBPP,
@@ -313,35 +313,42 @@ impl UncompressedBlockDecoder {
         }
     }
 
-    /// Right-justifies byte-aligned pixel values in place.
+    /// Right-justifies and sign-extends byte-aligned pixel values in place.
     ///
     /// `pixels` holds native-endian values of `ceil(NBPP / 8)` bytes each. With
     /// PJUST=L and ABPP < NBPP the significant bits are the high bits of each value
-    /// (JBP §5.13.2.15), so each value is shifted down by NBPP − ABPP, as
-    /// [`Self::unpack_bitstream`] does for bit-packed NBPP. Only PVTYPE INT and SI
-    /// are integer values; bit-packed NBPP was already handled while unpacking.
+    /// (JBP §5.13.2.15), so each value is shifted down by NBPP − ABPP. PVTYPE=SI
+    /// values are then sign-extended from bit ABPP−1, the top significant bit for
+    /// either justification (the nonsignificant bits are 0). This matches what
+    /// [`Self::unpack_bitstream`] does for bit-packed NBPP, which was already
+    /// handled while unpacking. Only PVTYPE INT and SI are integer values.
     fn justify_byte_aligned(&self, pixels: &mut [u8]) {
-        let shift = self.left_justified_shift();
-        if shift == 0
-            || self.is_bit_packed()
-            || !matches!(
-                self.pvtype,
-                PixelValueType::UnsignedInt | PixelValueType::SignedInt
-            )
-        {
+        if self.is_bit_packed() {
             return;
         }
-        macro_rules! shift_values {
-            ($u:ty) => {
+        let shift = self.left_justified_shift();
+        // Left shift that puts the sign bit of an SI value at the container's top
+        // bit, so an arithmetic right shift by the same amount sign-extends it.
+        let sign_shift = match self.pvtype {
+            PixelValueType::SignedInt => u32::from(self.nbpp) - self.significant_bits(),
+            PixelValueType::UnsignedInt => 0,
+            _ => return,
+        };
+        if shift == 0 && sign_shift == 0 {
+            return;
+        }
+        macro_rules! justify_values {
+            ($u:ty, $i:ty) => {
                 for c in pixels.as_chunks_mut::<{ size_of::<$u>() }>().0 {
-                    *c = (<$u>::from_ne_bytes(*c) >> shift).to_ne_bytes();
+                    let v = <$u>::from_ne_bytes(*c) >> shift;
+                    *c = (((v << sign_shift) as $i) >> sign_shift).to_ne_bytes();
                 }
             };
         }
         match self.bytes_per_pixel() {
-            1 => shift_values!(u8),
-            2 => shift_values!(u16),
-            4 => shift_values!(u32),
+            1 => justify_values!(u8, i8),
+            2 => justify_values!(u16, i16),
+            4 => justify_values!(u32, i32),
             _ => {}
         }
     }
@@ -1942,7 +1949,7 @@ mod tests {
         use super::*;
 
         /// Stores `values` big-endian in `ceil(nbpp / 8)` bytes each.
-        fn store(values: &[u64], nbpp: u8) -> Vec<u8> {
+        pub(super) fn store(values: &[u64], nbpp: u8) -> Vec<u8> {
             let bpp = (nbpp as usize).div_ceil(8);
             values
                 .iter()
@@ -1951,7 +1958,7 @@ mod tests {
         }
 
         /// Reads decoded native-endian values of `ceil(nbpp / 8)` bytes each.
-        fn values(data: &[u8], nbpp: u8) -> Vec<u64> {
+        pub(super) fn values(data: &[u8], nbpp: u8) -> Vec<u64> {
             let bpp = (nbpp as usize).div_ceil(8);
             data.chunks_exact(bpp)
                 .map(|c| match bpp {
@@ -1963,7 +1970,7 @@ mod tests {
         }
 
         /// A one-band, one-row, one-block IMODE=B decoder.
-        fn row_decoder(
+        pub(super) fn row_decoder(
             nbpp: u8,
             abpp: u8,
             pvtype: PixelValueType,
@@ -1990,7 +1997,7 @@ mod tests {
             }
         }
 
-        fn decode(decoder: &UncompressedBlockDecoder) -> Vec<u64> {
+        pub(super) fn decode(decoder: &UncompressedBlockDecoder) -> Vec<u64> {
             let (data, _) = decoder
                 .decode_block(0, 0, 0, None)
                 .unwrap()
@@ -2102,6 +2109,182 @@ mod tests {
                 &stored,
             );
             assert_eq!(decode(&d), stored, "PVTYPE=R");
+        }
+    }
+
+    /// PVTYPE=SI with ABPP < NBPP on byte-aligned NBPP: the value is the ABPP
+    /// significant bits in two's complement, sign-extended to the container.
+    mod byte_aligned_signed_tests {
+        use super::byte_aligned_justification_tests::{decode, row_decoder, store, values};
+        use super::*;
+
+        /// `v` read as a two's complement `bits`-bit value.
+        fn signed(v: u64, bits: u8) -> i64 {
+            let s = 64 - u32::from(bits);
+            ((v << s) as i64) >> s
+        }
+
+        /// The stored two's complement field of `v` in `bits` bits.
+        fn field(v: i64, bits: u8) -> u64 {
+            (v as u64) & ((1u64 << bits) - 1)
+        }
+
+        fn decode_signed(d: &UncompressedBlockDecoder) -> Vec<i64> {
+            decode(d).into_iter().map(|v| signed(v, d.nbpp)).collect()
+        }
+
+        /// The bug report: NBPP 16, ABPP 12, PJUST=R stores −1 as `0x0FFF`.
+        #[test]
+        fn twelve_of_sixteen_bits_negative_values() {
+            let d = row_decoder(
+                16,
+                12,
+                PixelValueType::SignedInt,
+                PixelJustification::Right,
+                &[0x0FFF, 0x0800, 0x07FF, 0x0000],
+            );
+            assert_eq!(decode_signed(&d), vec![-1, -2048, 2047, 0]);
+        }
+
+        /// The sign bit is ABPP−1 whether the significant bits sit high (PJUST=L)
+        /// or low (PJUST=R); the nonsignificant bits are 0 (JBP §5.13.2.14,
+        /// §5.13.2.15).
+        #[test]
+        fn sign_bit_is_top_significant_bit() {
+            for (nbpp, abpp) in [(8u8, 5u8), (8, 1), (16, 11), (16, 12), (32, 24), (32, 31)] {
+                let (min, max) = (-(1i64 << (abpp - 1)), (1i64 << (abpp - 1)) - 1);
+                let expected: Vec<i64> = [min, min + 1, -1, 0, 1, max - 1, max]
+                    .into_iter()
+                    .filter(|v| (min..=max).contains(v))
+                    .collect();
+                for pjust in [PixelJustification::Left, PixelJustification::Right] {
+                    let shift = if pjust == PixelJustification::Left {
+                        nbpp - abpp
+                    } else {
+                        0
+                    };
+                    let stored: Vec<u64> =
+                        expected.iter().map(|&v| field(v, abpp) << shift).collect();
+                    let d = row_decoder(nbpp, abpp, PixelValueType::SignedInt, pjust, &stored);
+                    assert_eq!(
+                        decode_signed(&d),
+                        expected,
+                        "NBPP {nbpp}, ABPP {abpp}, {pjust:?}"
+                    );
+                }
+            }
+        }
+
+        /// A malformed ABPP (0, or not below NBPP) sign-extends from bit NBPP−1,
+        /// which the container type already does.
+        #[test]
+        fn malformed_abpp_sign_extends_from_nbpp() {
+            for abpp in [0u8, 16, 17, 99] {
+                let d = row_decoder(
+                    16,
+                    abpp,
+                    PixelValueType::SignedInt,
+                    PixelJustification::Left,
+                    &[0x8000, 0xFFFF, 0x7FFF, 0x0FFF],
+                );
+                assert_eq!(
+                    decode_signed(&d),
+                    vec![-32768, -1, 32767, 4095],
+                    "ABPP {abpp}"
+                );
+            }
+        }
+
+        /// PVTYPE=INT is not sign-extended.
+        #[test]
+        fn unsigned_values_not_sign_extended() {
+            let d = row_decoder(
+                16,
+                12,
+                PixelValueType::UnsignedInt,
+                PixelJustification::Right,
+                &[0x0FFF, 0x0800],
+            );
+            assert_eq!(decode(&d), vec![0x0FFF, 0x0800]);
+        }
+
+        /// Every IMODE, full and edge blocks, band selection, and the masked
+        /// (`decode_block_at_offset`, `decode_band_at_offset`) paths sign-extend.
+        #[test]
+        fn every_read_path_sign_extends() {
+            let (nbpp, abpp) = (16u8, 12u8);
+            for pjust in [PixelJustification::Left, PixelJustification::Right] {
+                let shift = if pjust == PixelJustification::Left {
+                    nbpp - abpp
+                } else {
+                    0
+                };
+                // 3 × 3 image in 2 × 2 blocks, 2 bands: four blocks of 2·2·2
+                // values, half of them negative.
+                let stored: Vec<u64> = (0..32u64).map(|i| (i * 263 % 4096) << shift).collect();
+                for imode in [
+                    InterleaveMode::B,
+                    InterleaveMode::P,
+                    InterleaveMode::R,
+                    InterleaveMode::S,
+                ] {
+                    let make = |pvtype, pjust| UncompressedBlockDecoder {
+                        abpp,
+                        pvtype,
+                        pjust,
+                        ..create_test_decoder(
+                            3,
+                            3,
+                            2,
+                            2,
+                            2,
+                            2,
+                            2,
+                            nbpp,
+                            imode,
+                            store(&stored, nbpp),
+                        )
+                    };
+                    let si = make(PixelValueType::SignedInt, pjust);
+                    // The same bytes read as raw unsigned containers.
+                    let raw = make(PixelValueType::UnsignedInt, PixelJustification::Right);
+                    let got = |t: DlTensor| -> Vec<i64> {
+                        values(&t.into_test_parts().0, nbpp)
+                            .into_iter()
+                            .map(|v| signed(v, nbpp))
+                            .collect()
+                    };
+                    let want = |t: DlTensor| -> Vec<i64> {
+                        values(&t.into_test_parts().0, nbpp)
+                            .into_iter()
+                            .map(|v| signed(v >> shift, abpp))
+                            .collect()
+                    };
+                    let mut negatives = 0;
+                    for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        for bands in [None, Some(&[1u32][..])] {
+                            let decoded = got(si.decode_block(row, col, 0, bands).unwrap());
+                            negatives += decoded.iter().filter(|&&v| v < 0).count();
+                            assert_eq!(
+                                decoded,
+                                want(raw.decode_block(row, col, 0, bands).unwrap()),
+                                "{imode:?} {pjust:?} block ({row}, {col}) bands {bands:?}"
+                            );
+                        }
+                    }
+                    assert!(negatives > 0, "{imode:?} {pjust:?} covers negative values");
+                    assert_eq!(
+                        got(si.decode_block_at_offset(16, 1, 1, 0, None).unwrap()),
+                        want(raw.decode_block_at_offset(16, 1, 1, 0, None).unwrap()),
+                        "{imode:?} {pjust:?} decode_block_at_offset"
+                    );
+                    assert_eq!(
+                        got(si.decode_band_at_offset(8, 0, 0, 0).unwrap()),
+                        want(raw.decode_band_at_offset(8, 0, 0, 0).unwrap()),
+                        "{imode:?} {pjust:?} decode_band_at_offset"
+                    );
+                }
+            }
         }
     }
 
