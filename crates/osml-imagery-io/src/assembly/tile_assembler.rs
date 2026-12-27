@@ -95,7 +95,7 @@ impl<'a> TileAssembler<'a> {
         let window = Window::new(start_x, start_y, end_x - start_x, end_y - start_y);
 
         let zero = vec![0u8; self.pixel_type.bytes_per_pixel()];
-        assemble_window(self.source, window, 0, None, &zero, false)
+        assemble_window(self.source, window, 0, None, &zero, false, (0, 0))
     }
 }
 
@@ -120,6 +120,21 @@ pub(crate) fn read_window_default<P: ImageAssetProvider + ?Sized>(
     bands: Option<&[u32]>,
     fill: Option<f64>,
 ) -> Result<DlTensor, CodecError> {
+    read_window_at_origin(source, window, resolution_level, bands, fill, (0, 0))
+}
+
+/// [`read_window_default`] for a provider whose image area starts at `origin`, in
+/// level-0 pixels of an absolute grid (JPEG 2000: the codestream's image origin on
+/// the output grid). Only the reduced level sizes depend on it
+/// ([`LevelGeometry::at_origin`]).
+pub(crate) fn read_window_at_origin<P: ImageAssetProvider + ?Sized>(
+    source: &P,
+    window: Window,
+    resolution_level: u32,
+    bands: Option<&[u32]>,
+    fill: Option<f64>,
+    origin: (u32, u32),
+) -> Result<DlTensor, CodecError> {
     let available = source.num_resolution_levels();
     if resolution_level >= available {
         return Err(CodecError::InvalidResolutionLevelRange {
@@ -130,17 +145,21 @@ pub(crate) fn read_window_default<P: ImageAssetProvider + ?Sized>(
     }
     let fill = fill.unwrap_or_else(|| source.pad_pixel_value());
     let fill = pad_pixel_bytes(fill, source.pixel_value_type());
-    assemble_window(source, window, resolution_level, bands, &fill, true)
+    assemble_window(source, window, resolution_level, bands, &fill, true, origin)
 }
 
 /// A provider's pixel and block geometry at one resolution level.
 ///
-/// Reduced levels halve each dimension per level, rounding up. That matches JPEG
-/// 2000's reduced-resolution tile geometry exactly for power-of-two tile sizes with
-/// zero image and tile origins; other tilings make interior tiles alternate in size
-/// at deeper levels, which this does not model. A block size of 0 means the whole
-/// image is one block. The block grid is the provider's
-/// `block_grid_size()`, the same at every level.
+/// Reduced levels follow JPEG 2000's coordinate reduction: a level-0 coordinate
+/// `c` on the image's absolute grid maps to `ceil(c / 2^level)`, so an image area
+/// `[o, o + w)` is `ceil((o + w) / 2^level) - ceil(o / 2^level)` wide. That is
+/// what OpenJPEG returns for a reduced decode (`opj_decompress -r`); with the
+/// origin at 0 (every other format) it is `ceil(w / 2^level)`. Block sizes halve
+/// per level, rounding up, and blocks sit at multiples of that size from the image
+/// origin: exact for JPEG 2000 when the tile size is a multiple of `2^level`;
+/// other tilings make interior tiles alternate in size at deeper levels, which
+/// this does not model. A block size of 0 means the whole image is one block. The
+/// block grid is the provider's `block_grid_size()`, the same at every level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LevelGeometry {
     pub width: u64,
@@ -152,14 +171,24 @@ pub(crate) struct LevelGeometry {
 }
 
 impl LevelGeometry {
+    /// Geometry at `level` for an image area starting at the grid origin.
+    #[cfg(test)]
     pub(crate) fn of<P: ImageAssetProvider + ?Sized>(source: &P, level: u32) -> Self {
-        let reduce = |d: u32| -> u64 {
-            let d = u64::from(d);
-            if level >= 32 {
-                d.min(1)
-            } else {
-                d.div_ceil(1u64 << level)
-            }
+        Self::at_origin(source, level, (0, 0))
+    }
+
+    /// Geometry at `level` for an image area starting at `origin` (level-0 pixels
+    /// on the image's absolute grid).
+    pub(crate) fn at_origin<P: ImageAssetProvider + ?Sized>(
+        source: &P,
+        level: u32,
+        (x0, y0): (u32, u32),
+    ) -> Self {
+        // ceil(c / 2^level); c < 2^33, so a shift of 63 already leaves 0 or 1.
+        let reduce = |c: u64| -> u64 { c.div_ceil(1u64 << level.min(63)) };
+        let extent = |o: u32, d: u32| -> u64 {
+            let o = u64::from(o);
+            reduce(o + u64::from(d)) - reduce(o)
         };
         let (width, height) = (source.num_columns(), source.num_rows());
         let bw = match source.num_pixels_per_block_horizontal() {
@@ -172,10 +201,10 @@ impl LevelGeometry {
         };
         let (grid_rows, grid_cols) = source.block_grid_size();
         Self {
-            width: reduce(width),
-            height: reduce(height),
-            block_width: reduce(bw).max(1),
-            block_height: reduce(bh).max(1),
+            width: extent(x0, width),
+            height: extent(y0, height),
+            block_width: reduce(u64::from(bw)).max(1),
+            block_height: reduce(u64::from(bh)).max(1),
             grid_rows,
             grid_cols,
         }
@@ -190,7 +219,8 @@ impl LevelGeometry {
 /// `skip_missing`, blocks whose `has_block` is false are left as fill. Each block's
 /// pixels are placed at its nominal grid origin and clipped by the shape `get_block`
 /// returned, so a provider whose edge blocks are smaller than predicted never reads
-/// out of bounds.
+/// out of bounds. `origin` is the image area's origin for
+/// [`LevelGeometry::at_origin`].
 pub(crate) fn assemble_window<P: ImageAssetProvider + ?Sized>(
     source: &P,
     window: Window,
@@ -198,6 +228,7 @@ pub(crate) fn assemble_window<P: ImageAssetProvider + ?Sized>(
     bands: Option<&[u32]>,
     fill: &[u8],
     skip_missing: bool,
+    origin: (u32, u32),
 ) -> Result<DlTensor, CodecError> {
     if window.is_empty() {
         return Err(CodecError::InvalidInput(format!(
@@ -209,7 +240,7 @@ pub(crate) fn assemble_window<P: ImageAssetProvider + ?Sized>(
     let num_bands = resolve_bands(bands, source.num_bands())?.len() as u32;
     let mut out = DlTensor::filled_block([num_bands, window.height, window.width], ty, fill)?;
 
-    let g = LevelGeometry::of(source, level);
+    let g = LevelGeometry::at_origin(source, level, origin);
     let dst_rect = Rect::from(window);
     let x_end = dst_rect.x_end().min(g.width);
     let y_end = dst_rect.y_end().min(g.height);
@@ -1003,5 +1034,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    // =========================================================================
+    // LevelGeometry
+    // =========================================================================
+
+    #[test]
+    fn level_geometry_at_zero_origin_halves_rounding_up() {
+        // At origin 0 (every provider but a J2K one with an offset image) a level is ceil(d / 2^level).
+        for (w, h, bw, bh) in [
+            (61, 99, 64, 64),
+            (40, 37, 16, 16),
+            (1, 1, 1, 1),
+            (513, 7, 0, 0),
+        ] {
+            let provider = MockProvider::new(w, h, bw, bh);
+            for level in [0, 1, 2, 5, 31, 32, 40] {
+                let g = LevelGeometry::of(&provider, level);
+                assert_eq!(g, LevelGeometry::at_origin(&provider, level, (0, 0)));
+                let halve = |d: u32| u64::from(d).div_ceil(1u64 << level.min(63));
+                assert_eq!(
+                    (g.width, g.height),
+                    (halve(w), halve(h)),
+                    "{w}x{h} L{level}"
+                );
+                let (bw, bh) = (if bw == 0 { w } else { bw }, if bh == 0 { h } else { bh });
+                assert_eq!(
+                    (g.block_width, g.block_height),
+                    (halve(bw).max(1), halve(bh).max(1))
+                );
+                assert_eq!((g.grid_rows, g.grid_cols), provider.block_grid_size());
+            }
+        }
+    }
+
+    #[test]
+    fn level_geometry_uses_image_origin() {
+        // [o, o + d) at level L spans ceil((o + d) / 2^L) - ceil(o / 2^L).
+        let provider = MockProvider::new(39, 37, 16, 16);
+        // Image area [5, 44) x [3, 40): one fewer than ceil(d / 2^L) on both axes.
+        let g = LevelGeometry::at_origin(&provider, 1, (5, 3));
+        assert_eq!((g.width, g.height), (19, 18));
+        let g = LevelGeometry::at_origin(&provider, 2, (5, 3));
+        assert_eq!((g.width, g.height), (9, 9));
+        // Block size and grid do not depend on the origin.
+        assert_eq!((g.block_width, g.block_height), (4, 4));
+        assert_eq!((g.grid_rows, g.grid_cols), (3, 3));
+        // Origins that are multiples of 2^L change nothing.
+        assert_eq!(
+            LevelGeometry::at_origin(&provider, 2, (8, 4)),
+            LevelGeometry::of(&provider, 2)
+        );
+        // Level 0 is the image size whatever the origin.
+        let g = LevelGeometry::at_origin(&provider, 0, (5, 3));
+        assert_eq!((g.width, g.height), (39, 37));
+        // No overflow at the largest coordinates: ceil((2^33 - 2) / 2) - ceil((2^32 - 1) / 2).
+        let provider = MockProvider::new(u32::MAX, u32::MAX, 0, 0);
+        let g = LevelGeometry::at_origin(&provider, 1, (u32::MAX, u32::MAX));
+        assert_eq!((g.width, g.height), ((1u64 << 31) - 1, (1u64 << 31) - 1));
     }
 }

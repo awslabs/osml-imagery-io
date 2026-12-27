@@ -181,7 +181,10 @@ with IO.open("image.ntf", "r") as dataset:
 Pixels outside the image, and pixels in masked blocks (where `has_block()` is `False`),
 take `fill_value`. It defaults to the image's `pad_pixel_value` and is cast to the pixel
 type, saturating. At a reduced resolution level the window is in that level's pixels:
-image and block dimensions halve per level, rounding up.
+image and block dimensions halve per level, rounding up. A JPEG 2000 codestream whose
+image origin `x0` is not a multiple of `2**level` is instead
+`ceil((x0 + width) / 2**level) - ceil(x0 / 2**level)` columns wide (likewise for rows),
+which can be one fewer.
 
 `imread(window=...)` is built on `read_window()`, with `fill_value=0`. Use
 `read_window()` directly when you already have the dataset open, need a fill value other

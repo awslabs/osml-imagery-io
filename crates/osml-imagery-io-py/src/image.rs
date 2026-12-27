@@ -303,7 +303,10 @@ impl PyImageAssetProvider {
     /// *fill_value*.
     ///
     /// At a reduced resolution level the window is in that level's pixels; image
-    /// and block dimensions halve per level, rounding up.
+    /// and block dimensions halve per level, rounding up. A JPEG 2000 codestream
+    /// whose image origin ``x0`` is not a multiple of ``2**level`` is instead
+    /// ``ceil((x0 + width) / 2**level) - ceil(x0 / 2**level)`` columns wide
+    /// (likewise for rows), which can be one fewer.
     ///
     /// :param window: The region as ``(x, y, width, height)``, where *x* and *y*
     ///     are the column and row of the top-left pixel. It may extend past the

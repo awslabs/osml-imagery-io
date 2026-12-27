@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::assembly::read_window_at_origin;
 use crate::codec::{CodecConfig, J2kParams, Params, TileIndex};
 use crate::error::CodecError;
 use crate::j2k::codec::{J2KCodec, J2KDecodeParams};
@@ -20,6 +21,7 @@ use crate::traits::asset::AssetMetadata;
 use crate::traits::image::ImageAssetProvider;
 use crate::traits::metadata::MetadataProvider;
 use crate::types::PixelType;
+use crate::window::Window;
 
 /// Image asset provider for a standalone JPEG 2000 image.
 ///
@@ -269,6 +271,28 @@ impl ImageAssetProvider for J2KImageAssetProvider {
         )
     }
 
+    /// Reduced levels are sized from the codestream's image origin
+    /// (`ceil((x0 + w) / 2^level) - ceil(x0 / 2^level)`), as OpenJPEG decodes them.
+    fn read_window(
+        &self,
+        window: Window,
+        resolution_level: u32,
+        bands: Option<&[u32]>,
+        fill: Option<f64>,
+    ) -> crate::Result<DlTensor> {
+        let origin = SizGeometry::parse(&self.decode_header)
+            .map(|g| g.output_origin())
+            .unwrap_or((0, 0));
+        Ok(read_window_at_origin(
+            self,
+            window,
+            resolution_level,
+            bands,
+            fill,
+            origin,
+        )?)
+    }
+
     fn num_resolution_levels(&self) -> u32 {
         self.num_resolution_levels
     }
@@ -321,4 +345,26 @@ impl ImageAssetProvider for J2KImageAssetProvider {
             pixel_type: Some(self.pixel_type),
         })))
     }
+}
+
+/// Test check for an image holding `encode_with_empty_reduced_tiles`'s codestream:
+/// a 3x3 level-1 window is block (0, 0) (2x2) with fill around it, and the empty
+/// tile (0, 1) is not decoded.
+#[cfg(test)]
+pub(crate) fn assert_reduced_window_is_first_tile_plus_fill(image: &dyn ImageAssetProvider) {
+    assert_eq!((image.num_columns(), image.num_rows()), (5, 5));
+    assert_eq!(image.block_grid_size(), (2, 2));
+    let (block, shape) = image.get_block(0, 0, 1, None).unwrap().into_test_parts();
+    assert_eq!(shape, [1, 2, 2]);
+    // Tile (0, 1) has no samples at level 1, and OpenJPEG cannot decode it.
+    assert!(image.get_block(0, 1, 1, None).is_err());
+    let (data, shape) = image
+        .read_window(Window::new(0, 0, 3, 3), 1, None, Some(255.0))
+        .unwrap()
+        .into_test_parts();
+    assert_eq!(shape, [1, 3, 3]);
+    let expected = vec![
+        block[0], block[1], 255, block[2], block[3], 255, 255, 255, 255,
+    ];
+    assert_eq!(data, expected);
 }

@@ -717,6 +717,16 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
             pixel_type: Some(self.pvtype.to_pixel_type(self.nbpp)),
         })))
     }
+
+    /// The codestream's image origin on the output grid (`ceil(XOsiz / XRsiz)`,
+    /// finest component). Masked images (one codestream per block, a single
+    /// resolution level) and unparseable headers report `(0, 0)`.
+    fn level_origin(&self) -> (u32, u32) {
+        self.decode_header
+            .as_deref()
+            .and_then(|h| SizGeometry::parse(h).ok())
+            .map_or((0, 0), |g| g.output_origin())
+    }
 }
 
 // Safety: Jpeg2000BlockDecoder is thread-safe
@@ -1549,6 +1559,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_level_origin_and_reduced_block_sizes() {
+        use crate::j2k::ffi::encode_with_geometry;
+        // Image area [5, 44) x [3, 40), 16x16 tiles: at level L the blocks cover
+        // ceil(x1 / 2^L) - ceil(x0 / 2^L) columns (19 x 18 at level 1, 9 x 9 at
+        // level 2), not ceil(39 / 2^L) x ceil(37 / 2^L).
+        let cs = encode_with_geometry(
+            (5, 3),
+            (44, 40),
+            (5, 3),
+            (16, 16),
+            &[(1, 1)],
+            3,
+            origin_pattern,
+        );
+        let decoder = real_decoder(cs, 37, 39, (16, 16));
+        assert_eq!(decoder.level_origin(), (5, 3));
+        for (level, (w, h)) in [(1u32, (19usize, 18usize)), (2, (9, 9))] {
+            let width: usize = (0..3)
+                .map(|c| decoder.decode_block(0, c, level, None).unwrap().shape()[2])
+                .sum();
+            let height: usize = (0..3)
+                .map(|r| decoder.decode_block(r, 0, level, None).unwrap().shape()[1])
+                .sum();
+            assert_eq!((width, height), (w, h), "level {level}");
+        }
+        // Zero origin, and masked images (no decode header), report (0, 0).
+        let cs = encode_with_geometry(
+            (0, 0),
+            (39, 37),
+            (0, 0),
+            (16, 16),
+            &[(1, 1)],
+            3,
+            origin_pattern,
+        );
+        let mut decoder = real_decoder(cs, 37, 39, (16, 16));
+        assert_eq!(decoder.level_origin(), (0, 0));
+        decoder.decode_header = None;
+        assert_eq!(decoder.level_origin(), (0, 0));
     }
 
     #[test]

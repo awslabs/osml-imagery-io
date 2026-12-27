@@ -588,13 +588,19 @@ impl SizGeometry {
         (dx, dy)
     }
 
+    /// Image origin `(x, y)` on the output grid (see [`Self::output_sampling`]):
+    /// `ceil(XOsiz / gx)`, `ceil(YOsiz / gy)`. Reduced resolution sizes depend on it
+    /// (see `LevelGeometry::at_origin`).
+    pub fn output_origin(&self) -> (u32, u32) {
+        let (gx, gy) = self.output_sampling();
+        (self.xosiz.div_ceil(gx), self.yosiz.div_ceil(gy))
+    }
+
     /// Image size `(width, height)` on the output grid (see [`Self::output_sampling`]).
     pub fn output_size(&self) -> (u32, u32) {
         let (gx, gy) = self.output_sampling();
-        (
-            self.xsiz.div_ceil(gx) - self.xosiz.div_ceil(gx),
-            self.ysiz.div_ceil(gy) - self.yosiz.div_ceil(gy),
-        )
+        let (x0, y0) = self.output_origin();
+        (self.xsiz.div_ceil(gx) - x0, self.ysiz.div_ceil(gy) - y0)
     }
 
     /// Nominal tile size `(width, height)` on the output grid.

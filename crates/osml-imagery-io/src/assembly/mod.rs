@@ -34,10 +34,12 @@ mod pad;
 mod tile_assembler;
 
 pub use pad::pad_pixel_bytes;
-pub(crate) use tile_assembler::read_window_default;
 #[cfg(any(feature = "jpeg", feature = "png", feature = "dted"))]
 pub(crate) use tile_assembler::reassemble_full_image;
+#[cfg(test)]
+pub(crate) use tile_assembler::LevelGeometry;
 pub use tile_assembler::TileAssembler;
+pub(crate) use tile_assembler::{read_window_at_origin, read_window_default};
 
 #[cfg(all(test, feature = "nitf", feature = "png", feature = "dted"))]
 // fixtures span these formats

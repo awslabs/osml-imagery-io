@@ -255,6 +255,13 @@ pub trait BlockDecoder: Send + Sync {
     fn codec_config(&self) -> Option<CodecConfig> {
         None
     }
+
+    /// Origin `(x, y)` of the image area on the grid reduced resolution levels are
+    /// computed on, in level-0 pixels (see `LevelGeometry::at_origin`). `(0, 0)`
+    /// except for a JPEG 2000 codestream with a non-zero image origin.
+    fn level_origin(&self) -> (u32, u32) {
+        (0, 0)
+    }
 }
 
 /// Factory function to create the appropriate block decoder based on IC field.

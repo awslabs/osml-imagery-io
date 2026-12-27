@@ -24,6 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::assembly::read_window_at_origin;
 use crate::codec::{CodecConfig, TileIndex};
 use crate::error::CodecError;
 use crate::jbp::image::decoder::{create_block_decoder, BlockDecoder};
@@ -42,6 +43,7 @@ use crate::traits::{
     TextAssetProvider,
 };
 use crate::types::PixelType;
+use crate::window::Window;
 
 /// Generate an asset key from segment type and index.
 ///
@@ -587,6 +589,29 @@ impl ImageAssetProvider for JBPImageAssetProvider {
         decoder
             .decode_block(block_row, block_col, resolution_level, bands)
             .map_err(Into::into)
+    }
+
+    /// Reduced levels are sized from the decoder's level origin (a JPEG 2000
+    /// codestream's image origin), as OpenJPEG decodes them.
+    fn read_window(
+        &self,
+        window: Window,
+        resolution_level: u32,
+        bands: Option<&[u32]>,
+        fill: Option<f64>,
+    ) -> crate::Result<DlTensor> {
+        let origin = match resolution_level {
+            0 => (0, 0),
+            _ => self.decoder().map_or((0, 0), |d| d.level_origin()),
+        };
+        Ok(read_window_at_origin(
+            self,
+            window,
+            resolution_level,
+            bands,
+            fill,
+            origin,
+        )?)
     }
 
     fn num_resolution_levels(&self) -> u32 {
@@ -2537,6 +2562,73 @@ mod tests {
 
         let result = provider.raw_asset();
         assert!(result.is_err());
+    }
+
+    /// The NITF provider's `read_window` sizes reduced levels from the J2K
+    /// codestream's image origin, so it skips a tile that is empty at that level.
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn test_j2k_read_window_skips_tiles_empty_at_reduced_level() {
+        use crate::buffered::MemoryImageConfig;
+        use crate::buffered::{BufferedImageAssetProvider, BufferedMetadataProvider};
+        use crate::j2k::ffi::encode_with_empty_reduced_tiles;
+        use crate::j2k::image::assert_reduced_window_is_first_tile_plus_fill;
+        use crate::jbp::{JBPDatasetReader, JBPDatasetWriter, NitfFormat};
+        use crate::traits::{AssetProvider, DatasetReaderImpl, DatasetWriterImpl};
+
+        // Write a 5x5 IC=C8 NITF with 4x4 blocks, then swap its codestream for one
+        // whose image area starts at (1, 1). The writer's own codestream has a
+        // zero origin, so splice in the image segment and patch LI and FL.
+        let meta = BufferedMetadataProvider::new();
+        meta.set("IC", serde_json::json!("C8"));
+        meta.set("J2K_DECOMPOSITION_LEVELS", serde_json::json!(1));
+        let config = MemoryImageConfig::new(5, 5).with_block_size(4, 4);
+        let provider =
+            BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(meta));
+        provider.set_full_image_bytes(&[0u8; 25]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(provider)),
+                "Image",
+                "",
+                &[crate::Role::DATA],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let mut file = std::fs::read(&path).unwrap();
+
+        // NITF 2.1 file header (MIL-STD-2500C Table A-1): FL at 342 (12), HL at 354
+        // (6), NUMI at 360 (3), then LISH001 (6) and LI001 (10).
+        assert_eq!(&file[..9], b"NITF02.10");
+        assert_eq!(&file[360..363], b"001");
+        let li: usize = std::str::from_utf8(&file[369..379])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let soc = file
+            .windows(4)
+            .position(|w| w == [0xFF, 0x4F, 0xFF, 0x51])
+            .unwrap();
+        assert!(soc + li <= file.len());
+        let cs = encode_with_empty_reduced_tiles();
+        file.splice(soc..soc + li, cs.iter().copied());
+        file[369..379].copy_from_slice(format!("{:010}", cs.len()).as_bytes());
+        let fl = file.len();
+        file[342..354].copy_from_slice(format!("{fl:012}").as_bytes());
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(file)).unwrap();
+        let image = reader
+            .get_asset("image:0")
+            .unwrap()
+            .as_image()
+            .unwrap()
+            .clone();
+        assert_eq!(image.num_resolution_levels(), 2);
+        assert_reduced_window_is_first_tile_plus_fill(image.as_ref());
     }
 }
 

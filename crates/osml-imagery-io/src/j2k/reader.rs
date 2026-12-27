@@ -1191,6 +1191,83 @@ mod tests {
         }
     }
 
+    /// At a reduced level, an image area whose origin is not a multiple of 2^level
+    /// spans `ceil(x1 / 2^L) - ceil(x0 / 2^L)` samples, the size OpenJPEG decodes,
+    /// which is one fewer than `ceil(width / 2^L)` here. The level geometry
+    /// `read_window` assembles from matches it, so its blocks cover the level
+    /// with no fill row or column.
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn test_nonzero_origin_reduced_level_size() {
+        use crate::assembly::LevelGeometry;
+        use crate::j2k::ffi::encode_with_geometry;
+        use crate::window::Window;
+        // Image area [5, 44) x [3, 40), 39 x 37, three resolutions.
+        let open = |tile: (u32, u32)| {
+            let cs =
+                encode_with_geometry((5, 3), (44, 40), (5, 3), tile, &[(1, 1)], 3, origin_pattern);
+            let origin = SizGeometry::parse(&cs).unwrap().output_origin();
+            let reader = J2KDatasetReader::from_buffer(OwnedBuffer::from_vec(cs)).unwrap();
+            let image = reader
+                .get_asset("image:0")
+                .unwrap()
+                .as_image()
+                .unwrap()
+                .clone();
+            (image, origin)
+        };
+        // One tile: its decode is OpenJPEG's whole-image decode at that level.
+        let (whole, origin) = open((39, 37));
+        let (tiled, _) = open((16, 16));
+        assert_eq!(origin, (5, 3));
+        for (level, (w, h)) in [(1u32, (19u32, 18u32)), (2, (9, 9))] {
+            let [_, rows, cols] = whole.get_block(0, 0, level, None).unwrap().shape();
+            assert_eq!(
+                (cols, rows),
+                (w as usize, h as usize),
+                "OpenJPEG at L{level}"
+            );
+            for image in [&whole, &tiled] {
+                let g = LevelGeometry::at_origin(image.as_ref(), level, origin);
+                assert_eq!(
+                    (g.width, g.height),
+                    (u64::from(w), u64::from(h)),
+                    "L{level}"
+                );
+                let mut covered = 0u64;
+                for r in 0..g.grid_rows {
+                    for c in 0..g.grid_cols {
+                        let [_, rows, cols] = image.get_block(r, c, level, None).unwrap().shape();
+                        let (x0, y0) =
+                            (u64::from(c) * g.block_width, u64::from(r) * g.block_height);
+                        assert_eq!(cols as u64, g.block_width.min(g.width - x0), "L{level}");
+                        assert_eq!(rows as u64, g.block_height.min(g.height - y0), "L{level}");
+                        covered += (rows * cols) as u64;
+                    }
+                }
+                assert_eq!(covered, u64::from(w) * u64::from(h), "L{level}");
+                let t = image
+                    .read_window(Window::new(0, 0, w, h), level, None, None)
+                    .unwrap();
+                assert_eq!(t.shape(), [1, h as usize, w as usize]);
+            }
+        }
+    }
+
+    /// `read_window` at a reduced level skips tiles that are empty there: they lie
+    /// past the level's edge once it is sized from the image origin.
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn test_read_window_skips_tiles_empty_at_reduced_level() {
+        use crate::j2k::ffi::encode_with_empty_reduced_tiles;
+        use crate::j2k::image::assert_reduced_window_is_first_tile_plus_fill;
+        let cs = encode_with_empty_reduced_tiles();
+        let reader = J2KDatasetReader::from_buffer(OwnedBuffer::from_vec(cs)).unwrap();
+        let asset = reader.get_asset("image:0").unwrap();
+        let image = asset.as_image().unwrap();
+        assert_reduced_window_is_first_tile_plus_fill(image.as_ref());
+    }
+
     #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_tile_grid_offset_from_image_origin_is_unsupported() {
