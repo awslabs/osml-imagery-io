@@ -584,6 +584,45 @@ fn nitf_nc_bit_packed_signed_round_trip() {
     assert_eq!(block.as_slice::<i16>().unwrap(), &values);
 }
 
+/// A byte-aligned PVTYPE=SI chunk with ABPP 12 of NBPP 16 decodes sign-extended
+/// from bit 11: the stored values `0x0FFF` and `0x0800` are −1 and −2048.
+#[test]
+fn nitf_nc_byte_aligned_signed() {
+    let p = JbpRawParams {
+        nbpp: 16,
+        abpp: 12,
+        pvtype: PixelValueType::SignedInt,
+        imode: InterleaveMode::B,
+        nbands: 1,
+        pjust: PixelJustification::Right,
+        block_width: 2,
+        block_height: 1,
+        band_separated: false,
+    };
+    let config = CodecConfig::new(Params::JbpRaw(p));
+    let t = decode_tile(&config, &[0x0F, 0xFF, 0x08, 0x00]).unwrap();
+    assert_eq!(t.shape(), [1, 1, 2]);
+    assert_eq!(t.as_slice::<i16>().unwrap(), &[-1, -2048]);
+}
+
+/// Int16 pixels written at NBPP 16 with ABPP 12 read back unchanged across the
+/// 12-bit signed range.
+#[test]
+fn nitf_nc_byte_aligned_signed_round_trip() {
+    let values: [i16; 8] = [-2048, -2047, -1, 0, 1, 1000, -1000, 2047];
+    let config = MemoryImageConfig::new(4, 2)
+        .with_block_size(4, 2)
+        .with_pixel_type(PixelType::Int16)
+        .with_actual_bits_per_pixel(12);
+    let pixels: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let file = write_nitf_pixels(config, 'B', &pixels);
+    let image = nitf_image(&file);
+    assert_eq!(image.num_bits_per_pixel(), 16);
+    assert_eq!(image.actual_bits_per_pixel(), 12);
+    let block = image.get_block(0, 0, 0, None).unwrap();
+    assert_eq!(block.as_slice::<i16>().unwrap(), &values);
+}
+
 // ── decode_tile == get_block: TIFF ──────────────────────────────────────────────
 
 #[cfg(feature = "tiff")]
