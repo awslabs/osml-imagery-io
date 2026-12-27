@@ -35,7 +35,54 @@ use crate::jbp::image::jpeg_decoder::JpegColorSpace;
 use crate::jpeg::JpegComrat;
 
 #[cfg(feature = "jpeg")]
-use super::jpeg_scans::merge_band_streams;
+use super::jpeg_scans::{merge_band_streams, with_nitf_app6, NitfApp6};
+
+/// What the NITF application data segment of every JPEG stream records about
+/// the image as a whole (MIL-STD-188-198A Table XV), which a block encoder
+/// cannot see: masked images are encoded with one one-block encoder per block,
+/// or per block and band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JpegImageInfo {
+    /// The image subheader's IMODE.
+    pub imode: InterleaveMode,
+    /// Image blocks per row (NBPR).
+    pub blocks_per_row: u32,
+    /// Image blocks per column (NBPC).
+    pub blocks_per_column: u32,
+    /// Whether the image is RGB rather than monochrome.
+    pub rgb: bool,
+    /// Actual bits per pixel (ABPP), the original sample precision.
+    pub abpp: u8,
+}
+
+impl JpegImageInfo {
+    /// The information for an image of `nbands` bands with the given IREP and
+    /// ABPP. Under IMODE B and P a three-band frame is RGB (MIL-STD-188-198A
+    /// Tables VI, VII); under S each band is its own frame, so the image is RGB
+    /// only when its IREP says so.
+    pub fn new(
+        imode: InterleaveMode,
+        nbands: u32,
+        irep: &str,
+        abpp: u32,
+        blocks_per_row: u32,
+        blocks_per_column: u32,
+    ) -> Self {
+        Self {
+            imode,
+            blocks_per_row,
+            blocks_per_column,
+            rgb: nbands == 3 && (imode != InterleaveMode::S || irep.trim() == "RGB"),
+            abpp: abpp.clamp(1, 16) as u8,
+        }
+    }
+}
+
+/// MCU rows per restart interval. MIL-STD-188-198A §5.2.3.3.1.4 and §5.2.3.3.5.3
+/// require restart markers with an interval of at most the MCUs in a block-row,
+/// for every IMODE, precision, and component count; one MCU row is that bound.
+#[cfg(feature = "jpeg")]
+const RESTART_ROWS: u16 = 1;
 
 /// Block encoder for JPEG DCT compressed imagery.
 ///
@@ -56,6 +103,8 @@ pub struct JpegBlockEncoder {
     color_space: JpegColorSpace,
     /// JPEG quality (1-100)
     quality: u8,
+    /// The image the blocks belong to, for each stream's APP6 segment
+    image: JpegImageInfo,
 }
 
 impl JpegBlockEncoder {
@@ -170,7 +219,36 @@ impl JpegBlockEncoder {
             imode,
             color_space,
             quality,
+            image: JpegImageInfo {
+                imode,
+                blocks_per_row: 1,
+                blocks_per_column: 1,
+                rgb: num_bands == 3 && imode != InterleaveMode::S,
+                abpp: bits_per_pixel,
+            },
         })
+    }
+
+    /// Sets the image the encoded blocks belong to (by default a one-block
+    /// image of this encoder's IMODE and band count).
+    pub fn with_image(mut self, image: JpegImageInfo) -> Self {
+        self.image = image;
+        self
+    }
+
+    /// The APP6 segment for a stream coded in `stream_color` (Table XV).
+    #[cfg(feature = "jpeg")]
+    fn app6(&self, stream_color: u8) -> NitfApp6 {
+        let clamp = |n: u32| n.min(u16::MAX as u32) as u16;
+        NitfApp6 {
+            imode: self.image.imode.to_char() as u8,
+            blocks_per_row: clamp(self.image.blocks_per_row),
+            blocks_per_column: clamp(self.image.blocks_per_column),
+            image_color: u8::from(self.image.rgb),
+            image_bits: self.image.abpp,
+            stream_color,
+            stream_bits: self.bits_per_pixel,
+        }
     }
 
     /// Encode a block to JPEG format.
@@ -215,7 +293,9 @@ impl JpegBlockEncoder {
             ));
         }
 
-        // 8-bit encoding
+        // 8-bit encoding. Every stream has restart markers and starts with the
+        // APP6 segment, in place of TurboJPEG's JFIF APP0 (MIL-STD-188-198A
+        // §5.2.3.3.1.4, §5.2.3.3.5.5.1).
         match self.color_space {
             JpegColorSpace::Grayscale if self.num_bands == 1 => self.encode_band(pixel_data),
             JpegColorSpace::Grayscale => Err(CodecError::Encode(format!(
@@ -225,14 +305,16 @@ impl JpegBlockEncoder {
             JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 if self.imode == InterleaveMode::P => {
                 // RGB/YCbCr - need to convert from BSQ to pixel-interleaved
                 let interleaved = self.band_sequential_to_pixel(pixel_data);
-                // turbojpeg handles YCbCr conversion internally
-                ffi::compress_8bit(
+                // turbojpeg converts to YCbCr601 internally
+                let stream = ffi::compress_8bit_with_restarts(
                     &interleaved,
                     self.block_width,
                     self.block_height,
                     3,
                     self.quality,
-                )
+                    RESTART_ROWS,
+                )?;
+                with_nitf_app6(&stream, &self.app6(2))
             }
             JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 => {
                 // IMODE=B: one frame with one scan per band, coding the bands
@@ -240,17 +322,27 @@ impl JpegBlockEncoder {
                 let plane = self.block_width * self.block_height;
                 let streams = pixel_data
                     .chunks_exact(plane)
-                    .map(|band| self.encode_band(band))
+                    .map(|band| self.compress_band(band))
                     .collect::<Result<Vec<_>, _>>()?;
-                merge_band_streams(&streams)
+                with_nitf_app6(&merge_band_streams(&streams)?, &self.app6(1))
             }
         }
     }
 
     /// Encode one band of a block (`block_width x block_height` samples) as a
     /// one-component JPEG stream.
+    ///
+    /// The stream's APP6 segment records the image's colour as the stream's:
+    /// the band is coded as it is, with no colour transform.
     #[cfg(feature = "jpeg")]
     pub fn encode_band(&self, band: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let stream = self.compress_band(band)?;
+        with_nitf_app6(&stream, &self.app6(u8::from(self.image.rgb)))
+    }
+
+    /// One band of a block as TurboJPEG writes it, with restart markers.
+    #[cfg(feature = "jpeg")]
+    fn compress_band(&self, band: &[u8]) -> Result<Vec<u8>, CodecError> {
         if self.bits_per_pixel == 12 {
             return Err(CodecError::Unsupported(
                 "12-bit JPEG encoding is not supported. \
@@ -258,7 +350,14 @@ impl JpegBlockEncoder {
                     .into(),
             ));
         }
-        crate::jpeg::ffi::compress_8bit(band, self.block_width, self.block_height, 1, self.quality)
+        crate::jpeg::ffi::compress_8bit_with_restarts(
+            band,
+            self.block_width,
+            self.block_height,
+            1,
+            self.quality,
+            RESTART_ROWS,
+        )
     }
 
     /// Encode a block to JPEG format (stub when libjpeg-turbo is not available).
@@ -365,6 +464,8 @@ impl JpegNitfBlockEncoder {
     /// * `nppbh` - Block width in pixels
     /// * `nppbv` - Block height in pixels
     /// * `comrat` - Optional COMRAT string for quality
+    /// * `image` - The image the blocks belong to; by default this encoder's
+    ///   own image, IMODE, and block grid
     ///
     /// # Returns
     /// A new `JpegNitfBlockEncoder` or an error if parameters are invalid.
@@ -383,6 +484,7 @@ impl JpegNitfBlockEncoder {
         nppbh: u32,
         nppbv: u32,
         comrat: Option<&str>,
+        image: Option<&JpegImageInfo>,
     ) -> Result<Self, CodecError> {
         let ic_trimmed = ic.trim().to_string();
 
@@ -402,6 +504,10 @@ impl JpegNitfBlockEncoder {
 
         let color_space = layout_color_space(nbands, imode)?;
 
+        // Calculate block grid
+        let nbpr = ncols.div_ceil(nppbh);
+        let nbpc = nrows.div_ceil(nppbv);
+
         // Create the underlying JPEG encoder
         let jpeg_encoder = JpegBlockEncoder::new(
             nbpp,
@@ -412,10 +518,12 @@ impl JpegNitfBlockEncoder {
             color_space,
             quality,
         )?;
-
-        // Calculate block grid
-        let nbpr = ncols.div_ceil(nppbh);
-        let nbpc = nrows.div_ceil(nppbv);
+        let image = image.copied().unwrap_or(JpegImageInfo {
+            blocks_per_row: nbpr,
+            blocks_per_column: nbpc,
+            ..jpeg_encoder.image
+        });
+        let jpeg_encoder = jpeg_encoder.with_image(image);
 
         // Calculate bytes per pixel
         let bytes_per_pixel = (nbpp as usize).div_ceil(8);
@@ -1158,6 +1266,7 @@ mod tests {
                 block,
                 block,
                 Some("90.0"),
+                None,
             )
             .unwrap();
             let plane = (block * block) as usize;
@@ -1184,10 +1293,133 @@ mod tests {
             }
         }
 
+        /// A block of `bands` bands, `w` x `h`, band-sequential.
+        fn ramp(bands: usize, w: usize, h: usize) -> Vec<u8> {
+            (0..bands * w * h)
+                .map(|i| ((i % w) * 5 + (i / w) * 3 + (i / (w * h)) * 60) as u8)
+                .collect()
+        }
+
+        /// Checks a NITF JPEG stream's marker sequence (MIL-STD-188-198A
+        /// §5.2.3.3.5.5.1, §5.2.3.3.1.4): SOI, then the APP6 segment and no
+        /// other APPn, a DRI of at most `mcus_per_row`, and RSTn in every scan.
+        /// Returns the APP6 body.
+        fn check_markers(stream: &[u8], mcus_per_row: u16, scans: usize) -> Vec<u8> {
+            use crate::jbp::image::jpeg_scans::MarkerLayout;
+            let layout = MarkerLayout::of(stream);
+            let markers = layout.markers();
+            assert_eq!(&markers[..2], &[0xD8, 0xE6], "SOI then APP6");
+            assert_eq!(
+                markers
+                    .iter()
+                    .filter(|m| (0xE0..=0xEF).contains(*m))
+                    .count(),
+                1,
+                "APP6 is the only application segment: {markers:02X?}"
+            );
+            let ri = layout.restart_interval().expect("DRI segment");
+            assert!(ri >= 1 && ri <= mcus_per_row, "Ri {ri} > {mcus_per_row}");
+            assert_eq!(layout.restarts_per_scan.len(), scans);
+            assert!(layout.restarts_per_scan.iter().all(|&n| n > 0));
+            let app6 = layout.body(0xE6).unwrap().to_vec();
+            assert_eq!(app6.len(), 23);
+            assert_eq!(&app6[..7], b"NITF\0\x02\x00");
+            app6
+        }
+
+        /// (IMODE, H, V, image colour, image bits, process, quality, stream
+        /// colour, stream bits) from an APP6 body.
+        fn app6_fields(app6: &[u8]) -> (u8, u16, u16, u8, u8, u8, u8, u8, u8) {
+            let h = u16::from_be_bytes([app6[8], app6[9]]);
+            let v = u16::from_be_bytes([app6[10], app6[11]]);
+            assert_eq!(&app6[19..], &[1, 1, 0, 0], "filtering 1, 1; flags 0");
+            assert_eq!(app6[14], 0, "image class");
+            (
+                app6[7], h, v, app6[12], app6[13], app6[15], app6[16], app6[17], app6[18],
+            )
+        }
+
+        fn nitf_encoder(nbands: u32, imode: InterleaveMode) -> JpegNitfBlockEncoder {
+            // 80 x 48 in 40 x 24 blocks: a 2 x 2 grid.
+            JpegNitfBlockEncoder::new("C3", 48, 80, nbands, 8, imode, 40, 24, None, None).unwrap()
+        }
+
+        /// Every stream of a 2 x 2 grid of 40 x 24 blocks.
+        fn encode_grid(nbands: u32, imode: InterleaveMode) -> Vec<u8> {
+            let mut encoder = nitf_encoder(nbands, imode);
+            let data = ramp(nbands as usize, 40, 24);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let shape = [nbands, 24, 40];
+                    encoder.encode_block(row, col, &data, shape).unwrap();
+                }
+            }
+            Box::new(encoder).finalize().unwrap()
+        }
+
+        #[test]
+        fn test_streams_carry_app6_and_restart_markers() {
+            use InterleaveMode::*;
+            // (bands, IMODE, streams, MCUs per row, scans per stream, IMODE byte,
+            // image colour, stream colour)
+            let cases = [
+                (1, B, 4, 5, 1, b'B', 0, 0),  // 8 x 8 MCUs
+                (3, P, 4, 3, 1, b'P', 1, 2),  // 16 x 16 MCUs (4:2:0), YCbCr
+                (3, B, 4, 5, 3, b'B', 1, 1),  // a scan per band, coded as RGB
+                (4, S, 16, 5, 1, b'S', 0, 0), // a stream per block per band
+            ];
+            for (nbands, imode, count, mcus, scans, byte, image_color, stream_color) in cases {
+                let data = encode_grid(nbands, imode);
+                let parts = streams(&data);
+                assert_eq!(parts.len(), count, "{nbands} bands IMODE={byte}");
+                for part in parts {
+                    let app6 = check_markers(part, mcus, scans);
+                    assert_eq!(
+                        app6_fields(&app6),
+                        (byte, 2, 2, image_color, 8, 1, 0, stream_color, 8),
+                        "{nbands} bands IMODE={}",
+                        byte as char
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn test_streams_record_the_image_not_the_encoder() {
+            // Masked images are encoded one block (and band) at a time; the
+            // APP6 segment still describes the whole image.
+            let image = JpegImageInfo::new(InterleaveMode::S, 3, "RGB", 7, 12, 34);
+            assert!(image.rgb);
+            let mut encoder = JpegNitfBlockEncoder::new(
+                "C3",
+                24,
+                40,
+                1,
+                8,
+                InterleaveMode::B,
+                40,
+                24,
+                None,
+                Some(&image),
+            )
+            .unwrap();
+            encoder
+                .encode_block(0, 0, &ramp(1, 40, 24), [1, 24, 40])
+                .unwrap();
+            let data = Box::new(encoder).finalize().unwrap();
+            let app6 = check_markers(&data, 5, 1);
+            // Bands of an RGB image coded as they are: RGB in, RGB out.
+            assert_eq!(app6_fields(&app6), (b'S', 12, 34, 1, 7, 1, 0, 1, 8));
+            assert!(!JpegImageInfo::new(InterleaveMode::S, 3, "MULTI", 8, 1, 1).rgb);
+            assert!(JpegImageInfo::new(InterleaveMode::B, 3, "MULTI", 8, 1, 1).rgb);
+            assert!(!JpegImageInfo::new(InterleaveMode::B, 1, "MONO", 8, 1, 1).rgb);
+        }
+
         #[test]
         fn test_nitf_encoder_rejects_undefined_layouts() {
             for (nbands, imode) in [(2, InterleaveMode::B), (4, InterleaveMode::P)] {
-                let result = JpegNitfBlockEncoder::new("C3", 16, 16, nbands, 8, imode, 8, 8, None);
+                let result =
+                    JpegNitfBlockEncoder::new("C3", 16, 16, nbands, 8, imode, 8, 8, None, None);
                 assert!(matches!(result, Err(CodecError::Unsupported(_))));
             }
         }

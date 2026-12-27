@@ -1258,6 +1258,73 @@ mod tests {
         }
 
         #[test]
+        fn test_decode_accepts_streams_with_and_without_app6_and_restarts() {
+            // The encoder's streams carry APP6 and restart markers
+            // (MIL-STD-188-198A §5.2.3.3.5.5.1, §5.2.3.3.1.4); other writers'
+            // may carry JFIF and no restart interval. Both decode the same.
+            use crate::jbp::image::jpeg_encoder::JpegBlockEncoder;
+            use crate::jbp::image::jpeg_scans::{merge_band_streams, MarkerLayout};
+            let (w, h) = (40, 32);
+            let src: Vec<u8> = (0..3 * w * h)
+                .map(|i| ((i % w) * 4 + (i / w) * 2) as u8)
+                .collect();
+            let interleave = |bsq: &[u8]| -> Vec<u8> {
+                (0..w * h)
+                    .flat_map(|p| (0..3).map(move |b| bsq[b * w * h + p]))
+                    .collect()
+            };
+            let plain_bands = || {
+                src.chunks_exact(w * h)
+                    .map(|b| compress_8bit(b, w, h, 1, 90).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            use InterleaveMode::*;
+            let cases = [
+                (
+                    1,
+                    B,
+                    JpegColorSpace::Grayscale,
+                    compress_8bit(&src[..w * h], w, h, 1, 90).unwrap(),
+                ),
+                (
+                    3,
+                    P,
+                    JpegColorSpace::Rgb,
+                    compress_8bit(&interleave(&src), w, h, 3, 90).unwrap(),
+                ),
+                (
+                    3,
+                    B,
+                    JpegColorSpace::Rgb,
+                    merge_band_streams(&plain_bands()).unwrap(),
+                ),
+            ];
+            for (bands, imode, color, plain) in cases {
+                let encoder = JpegBlockEncoder::new(8, bands, w, h, imode, color, 90).unwrap();
+                let nitf = encoder.encode_block(&src[..bands * w * h]).unwrap();
+                assert!(MarkerLayout::of(&nitf).restart_interval().is_some());
+                assert!(MarkerLayout::of(&plain).restart_interval().is_none());
+                let decoder = JpegBlockDecoder::new(8, bands, w, h, imode, color).unwrap();
+                assert_eq!(
+                    decoder.decode_block(&nitf).unwrap(),
+                    decoder.decode_block(&plain).unwrap(),
+                    "{bands} bands IMODE={}",
+                    imode.to_char()
+                );
+            }
+            let encoder =
+                JpegBlockEncoder::new(8, 3, w, h, S, JpegColorSpace::Grayscale, 90).unwrap();
+            let decoder = JpegBlockDecoder::new(8, 3, w, h, S, JpegColorSpace::Grayscale).unwrap();
+            for (band, plain) in src.chunks_exact(w * h).zip(plain_bands()) {
+                let nitf = encoder.encode_band(band).unwrap();
+                assert_eq!(
+                    decoder.decode_band_stream(&nitf).unwrap(),
+                    decoder.decode_band_stream(&plain).unwrap()
+                );
+            }
+        }
+
+        #[test]
         fn test_decode_rgb_imode_p_stream() {
             // RGB with IMODE=P is a single interleaved stream
             let width = 8;

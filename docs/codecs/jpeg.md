@@ -22,9 +22,11 @@ The value of the `name` member in the codec metadata MUST be
 
 ## Encoded Representation
 
-The encoded representation MUST be a valid JPEG interchange format (JFIF) byte
-sequence conforming to ITU-T T.81. The stream begins with an SOI marker (`0xFFD8`)
-and ends with an EOI marker (`0xFFD9`).
+The encoded representation MUST be a valid JPEG interchange format byte sequence
+conforming to ITU-T T.81. The stream begins with an SOI marker (`0xFFD8`) and ends
+with an EOI marker (`0xFFD9`). It MAY carry application segments (a JFIF APP0, or
+the NITF APP6 segment of MIL-STD-188-198A §5.2.3.3.5.5.1) and a restart interval
+(DRI with RSTn markers); decoders MUST accept streams with or without them.
 
 The JPEG data MAY use 8-bit or 12-bit sample precision as indicated by the
 `bits_per_pixel` configuration parameter.

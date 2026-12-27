@@ -11,8 +11,12 @@ use std::ptr;
 
 use crate::error::CodecError;
 
+use std::os::raw::c_int;
+
 use osml_libjpeg_turbo_sys::{
-    self as sys, tjhandle, TJERR_WARNING, TJPF_GRAY, TJPF_RGB, TJSAMP_420, TJSAMP_444, TJSAMP_GRAY,
+    self as sys, tjhandle, TJERR_WARNING, TJINIT_COMPRESS, TJPARAM, TJPARAM_FASTDCT,
+    TJPARAM_QUALITY, TJPARAM_RESTARTROWS, TJPARAM_SUBSAMP, TJPF_GRAY, TJPF_RGB, TJSAMP_420,
+    TJSAMP_444, TJSAMP_GRAY,
 };
 
 // =============================================================================
@@ -75,7 +79,7 @@ fn is_warning_only(handle: tjhandle, message: &str) -> bool {
 // TurboJPEG Handle Wrapper
 // =============================================================================
 
-/// Safe wrapper for TurboJPEG compressor handle.
+/// Safe wrapper for a TurboJPEG 3 compressor handle.
 pub struct TjCompressor {
     handle: tjhandle,
 }
@@ -83,13 +87,36 @@ pub struct TjCompressor {
 impl TjCompressor {
     /// Create a new TurboJPEG compressor.
     pub fn new() -> Result<Self, CodecError> {
-        let handle = unsafe { sys::tjInitCompress() };
+        let handle = unsafe { sys::tj3Init(TJINIT_COMPRESS as c_int) };
         if handle.is_null() {
             return Err(CodecError::Encode(
                 "Failed to initialize TurboJPEG compressor".into(),
             ));
         }
         Ok(Self { handle })
+    }
+
+    /// The error message of the last failed call on this handle.
+    fn error(&self) -> String {
+        unsafe {
+            let err_ptr = sys::tj3GetErrorStr(self.handle);
+            if err_ptr.is_null() {
+                "Unknown TurboJPEG error".to_string()
+            } else {
+                CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    /// Sets one compression parameter.
+    fn set(&self, param: TJPARAM, value: c_int) -> Result<(), CodecError> {
+        if unsafe { sys::tj3Set(self.handle, param as c_int, value) } != 0 {
+            return Err(CodecError::Encode(format!(
+                "JPEG compression setup failed: {}",
+                self.error()
+            )));
+        }
+        Ok(())
     }
 
     /// Compress an image to JPEG format.
@@ -100,6 +127,8 @@ impl TjCompressor {
     /// * `height` - Image height in pixels
     /// * `num_bands` - Number of color bands (1 for grayscale, 3 for RGB)
     /// * `quality` - JPEG quality (1-100)
+    /// * `restart_rows` - MCU rows per restart interval; 0 writes no DRI
+    ///   segment and no restart markers
     ///
     /// # Returns
     /// The compressed JPEG data.
@@ -110,6 +139,7 @@ impl TjCompressor {
         height: usize,
         num_bands: usize,
         quality: u8,
+        restart_rows: u16,
     ) -> Result<Vec<u8>, CodecError> {
         let pixel_format = match num_bands {
             1 => TJPF_GRAY,
@@ -137,29 +167,34 @@ impl TjCompressor {
             )));
         }
 
+        // The fast integer DCT: the TurboJPEG 2 API's default for compression,
+        // which this encoder has always used (the TurboJPEG 3 default is the
+        // accurate one).
+        self.set(TJPARAM_FASTDCT, 1)?;
+        self.set(TJPARAM_QUALITY, quality as c_int)?;
+        self.set(TJPARAM_SUBSAMP, subsamp as c_int)?;
+        self.set(TJPARAM_RESTARTROWS, restart_rows as c_int)?;
+
         let mut jpeg_buf: *mut u8 = ptr::null_mut();
-        let mut jpeg_size: std::os::raw::c_ulong = 0;
+        let mut jpeg_size: usize = 0;
 
         let result = unsafe {
-            sys::tjCompress2(
+            sys::tj3Compress8(
                 self.handle,
                 src.as_ptr(),
-                width as i32,
+                width as c_int,
                 0, // pitch (0 = width * pixel_size)
-                height as i32,
-                pixel_format,
+                height as c_int,
+                pixel_format as c_int,
                 &mut jpeg_buf,
                 &mut jpeg_size,
-                subsamp,
-                quality as i32,
-                0, // flags
             )
         };
 
         if result != 0 {
-            let err = get_tj_error(self.handle);
+            let err = self.error();
             if !jpeg_buf.is_null() {
-                unsafe { sys::tjFree(jpeg_buf) };
+                unsafe { sys::tj3Free(jpeg_buf.cast()) };
             }
             return Err(CodecError::Encode(format!(
                 "JPEG compression failed: {}",
@@ -169,9 +204,9 @@ impl TjCompressor {
 
         // Copy the data to a Vec and free the TurboJPEG buffer
         let jpeg_data = unsafe {
-            let slice = std::slice::from_raw_parts(jpeg_buf, jpeg_size as usize);
+            let slice = std::slice::from_raw_parts(jpeg_buf, jpeg_size);
             let vec = slice.to_vec();
-            sys::tjFree(jpeg_buf);
+            sys::tj3Free(jpeg_buf.cast());
             vec
         };
 
@@ -183,7 +218,7 @@ impl Drop for TjCompressor {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             unsafe {
-                sys::tjDestroy(self.handle);
+                sys::tj3Destroy(self.handle);
             }
         }
     }
@@ -418,8 +453,25 @@ pub fn compress_8bit(
     num_bands: usize,
     quality: u8,
 ) -> Result<Vec<u8>, CodecError> {
+    compress_8bit_with_restarts(src, width, height, num_bands, quality, 0)
+}
+
+/// Compress 8-bit image data to JPEG format with a restart interval of
+/// `restart_rows` MCU rows (0: no restart interval), as [`compress_8bit`]
+/// otherwise.
+///
+/// With a restart interval the stream carries a DRI segment, and an RSTn marker
+/// ends every interval but the last (ITU-T T.81 B.2.4.4, B.1.1.5).
+pub fn compress_8bit_with_restarts(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    num_bands: usize,
+    quality: u8,
+    restart_rows: u16,
+) -> Result<Vec<u8>, CodecError> {
     let compressor = TjCompressor::new()?;
-    compressor.compress(src, width, height, num_bands, quality)
+    compressor.compress(src, width, height, num_bands, quality, restart_rows)
 }
 
 /// Decompress 8-bit JPEG data.

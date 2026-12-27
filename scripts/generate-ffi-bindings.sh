@@ -178,13 +178,16 @@ gen_turbojpeg() {
     [[ "$got" == "$LIBJPEG_TURBO_VERSION" ]] \
         || die "$header is version $got, but the pin is $LIBJPEG_TURBO_VERSION; rebuild target/deps"
 
-    # TurboJPEG: what core's jpeg/ffi.rs calls. libjpeg: the object lifecycle,
-    # memory source/destination, and scanline entry points the 12-bit path needs,
-    # plus every 12-bit entry point (jpeg12_*), which live in the same library.
+    # TurboJPEG: what core's jpeg/ffi.rs calls (compression through the TurboJPEG 3
+    # API, whose parameters include the restart interval). libjpeg: the object
+    # lifecycle, memory source/destination, and scanline entry points the 12-bit
+    # path needs, plus every 12-bit entry point (jpeg12_*), which live in the same
+    # library.
     local functions=(
-        tjInitCompress tjInitDecompress tjDestroy
-        tjCompress2 tjDecompressHeader3 tjDecompress2
-        tjFree tjGetErrorStr2 tjGetErrorCode
+        tjInitDecompress tjDestroy
+        tjDecompressHeader3 tjDecompress2
+        tjGetErrorStr2 tjGetErrorCode
+        tj3Init tj3Destroy tj3Set tj3Compress8 tj3Free tj3GetErrorStr
         jpeg_std_error
         jpeg_CreateCompress jpeg_destroy_compress
         jpeg_set_defaults jpeg_set_quality jpeg_set_colorspace
@@ -202,7 +205,7 @@ gen_turbojpeg() {
     # The TurboJPEG functions take these enums as plain `int`, so bindgen would
     # not reach them through the functions; name them. (J_COLOR_SPACE and
     # J_DCT_METHOD come in through the libjpeg structs.)
-    local types=(TJPF TJSAMP TJCS TJERR)
+    local types=(TJPF TJSAMP TJCS TJERR TJINIT TJPARAM)
 
     local args=()
     local f v t

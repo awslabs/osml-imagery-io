@@ -1676,6 +1676,24 @@ impl JBPDatasetWriter {
         }
     }
 
+    /// What each JPEG stream's APP6 segment records about the image
+    /// (MIL-STD-188-198A Table XV).
+    #[cfg(feature = "jpeg")]
+    fn jpeg_image_info(
+        props: &ImageProperties,
+        hints: &EncodingHints,
+        imode: InterleaveMode,
+    ) -> crate::jbp::image::jpeg_encoder::JpegImageInfo {
+        crate::jbp::image::jpeg_encoder::JpegImageInfo::new(
+            imode,
+            props.nbands,
+            &props.irep,
+            props.abpp,
+            props.ncols.div_ceil(hints.nppbh),
+            props.nrows.div_ceil(hints.nppbv),
+        )
+    }
+
     /// Convert PixelType to PVTYPE string.
     fn pixel_type_to_pvtype(pixel_type: crate::types::PixelType) -> String {
         use crate::types::PixelType;
@@ -1714,6 +1732,7 @@ impl JBPDatasetWriter {
             let nbands = props.nbands as usize;
             let blocks_per_band = (grid_rows * grid_cols) as usize;
             let mut band_streams: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); nbands];
+            let jpeg_image = Self::jpeg_image_info(props, hints, InterleaveMode::S);
 
             for block_row in 0..grid_rows {
                 for block_col in 0..grid_cols {
@@ -1743,6 +1762,7 @@ impl JBPDatasetWriter {
                             hints.nppbv,
                             None, // No J2K hints for JPEG
                             hints.comrat.as_deref(),
+                            Some(&jpeg_image),
                         )?;
                         block_encoder.encode_block(
                             0,
@@ -1838,6 +1858,12 @@ impl JBPDatasetWriter {
                 || encoding_ic == "CD"
                 || encoding_ic == "C3");
 
+        // What each JPEG stream's APP6 segment records about the image.
+        #[cfg(feature = "jpeg")]
+        let jpeg_image = Some(Self::jpeg_image_info(props, hints, imode));
+        #[cfg(not(feature = "jpeg"))]
+        let jpeg_image: Option<()> = None;
+
         // Create the block encoder based on IC code (use underlying compression for masked)
         // Skip for masked images encoded per block - we'll create per-block encoders later
         #[cfg(feature = "jpeg2000")]
@@ -1857,6 +1883,7 @@ impl JBPDatasetWriter {
                     hints.nppbv,
                     hints.j2k_hints.as_ref(),
                     hints.comrat.as_deref(),
+                    jpeg_image.as_ref(),
                 )?)
             };
 
@@ -1877,6 +1904,7 @@ impl JBPDatasetWriter {
                     hints.nppbv,
                     None,
                     hints.comrat.as_deref(),
+                    jpeg_image.as_ref(),
                 )?)
             };
 
@@ -2023,6 +2051,7 @@ impl JBPDatasetWriter {
                                 hints.nppbv,
                                 None, // No J2K hints for JPEG
                                 hints.comrat.as_deref(),
+                                jpeg_image.as_ref(),
                             )?;
 
                             #[cfg(not(feature = "jpeg"))]
@@ -2133,6 +2162,7 @@ impl JBPDatasetWriter {
                                 block_height,
                                 block_hints.as_ref(),
                                 hints.comrat.as_deref(),
+                                None,
                             )?;
 
                             #[cfg(not(feature = "jpeg2000"))]
@@ -2148,6 +2178,7 @@ impl JBPDatasetWriter {
                                 block_height,
                                 None,
                                 hints.comrat.as_deref(),
+                                None,
                             )?;
 
                             // Encode the single block (tile 0,0 in this single-tile image)
@@ -8446,6 +8477,59 @@ mod jpeg_edge_block_tests {
             blocks += 1;
         }
         assert_eq!(blocks, GRID.0 * GRID.1);
+    }
+
+    #[test]
+    fn jpeg_streams_carry_the_image_app6_and_restart_markers() {
+        // MIL-STD-188-198A §5.2.3.3.5.5.1, Table XV: every stream starts SOI,
+        // APP6 (with the image's IMODE and block grid, also when masked images
+        // are encoded block by block), and has no other APPn; §5.2.3.3.1.4: a
+        // restart interval of at most one MCU row (one MCU in an 8 x 8 block).
+        use crate::jbp::image::jpeg_scans::MarkerLayout;
+        type Case<'a> = (&'a str, u32, &'a str, &'a [(u32, u32)]);
+        let cases: [Case; 7] = [
+            ("C3", 1, "B", &[]),
+            ("C3", 3, "P", &[]),
+            ("C3", 3, "B", &[]),
+            ("C3", 4, "S", &[]),
+            ("M3", 1, "B", &[(0, 1)]),
+            ("M3", 3, "P", &[(0, 1)]),
+            ("M3", 3, "S", &[(1, 2)]),
+        ];
+        for (ic, bands, imode, skip) in cases {
+            let encoded = encode(&image(bands, ic, imode, skip), ic, imode);
+            let mut data = &encoded[..];
+            if ic == "M3" {
+                let imode = InterleaveMode::from_char(imode.chars().next().unwrap()).unwrap();
+                let (mask, _) =
+                    ImageDataMask::parse(&encoded, GRID.0 * GRID.1, bands, imode).unwrap();
+                data = &encoded[mask.image_data_offset as usize..];
+            }
+            let present = (GRID.0 * GRID.1) as usize - skip.len();
+            let per_block = if imode == "S" { bands as usize } else { 1 };
+            let mut streams = 0;
+            while !data.is_empty() {
+                let (_, len) = jpeg_stream(data);
+                let layout = MarkerLayout::of(&data[..len]);
+                let markers = layout.markers();
+                let what = format!("{ic} {bands}-band IMODE={imode} stream {streams}");
+                assert_eq!(&markers[..2], &[0xD8, 0xE6], "{what}");
+                let apps = markers.iter().filter(|m| (0xE0..=0xEF).contains(*m));
+                assert_eq!(apps.count(), 1, "{what}");
+                assert_eq!(layout.restart_interval(), Some(1), "{what}");
+                let app6 = layout.body(0xE6).unwrap();
+                assert_eq!(&app6[..5], b"NITF\0", "{what}");
+                assert_eq!(app6[7], imode.as_bytes()[0], "{what}");
+                assert_eq!(&app6[8..12], &[0, GRID.1 as u8, 0, GRID.0 as u8], "{what}");
+                data = &data[len..];
+                streams += 1;
+            }
+            assert_eq!(
+                streams,
+                present * per_block,
+                "{ic} {bands}-band IMODE={imode}"
+            );
+        }
     }
 
     #[test]

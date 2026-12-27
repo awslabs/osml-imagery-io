@@ -25,7 +25,7 @@ use crate::j2k::J2KEncodingHints;
 use crate::jbp::image::j2k_encoder::Jpeg2000BlockEncoder;
 
 #[cfg(feature = "jpeg")]
-use crate::jbp::image::jpeg_encoder::JpegNitfBlockEncoder;
+use crate::jbp::image::jpeg_encoder::{JpegImageInfo, JpegNitfBlockEncoder};
 
 /// Convert a byte buffer from native-endian to big-endian.
 ///
@@ -131,6 +131,8 @@ pub trait BlockEncoder: Send + Sync {
 /// * `nppbv` - Block height in pixels
 /// * `j2k_hints` - Optional JPEG 2000 encoding hints (required for C8/CD)
 /// * `jpeg_comrat` - Optional JPEG COMRAT string for quality (for C3/M3/I1)
+/// * `jpeg_image` - The image the JPEG blocks belong to, recorded in each
+///   stream's APP6 segment (for C3/M3/I1; by default the encoder's own image)
 ///
 /// # Returns
 /// A boxed `BlockEncoder` implementation appropriate for the compression type.
@@ -161,6 +163,8 @@ pub fn create_block_encoder(
     #[cfg(not(feature = "jpeg2000"))] _j2k_hints: Option<&()>,
     #[cfg(feature = "jpeg")] jpeg_comrat: Option<&str>,
     #[cfg(not(feature = "jpeg"))] _jpeg_comrat: Option<&str>,
+    #[cfg(feature = "jpeg")] jpeg_image: Option<&JpegImageInfo>,
+    #[cfg(not(feature = "jpeg"))] _jpeg_image: Option<&()>,
 ) -> Result<Box<dyn BlockEncoder>, CodecError> {
     match ic.trim() {
         "NC" => Ok(Box::new(UncompressedBlockEncoder::new(
@@ -178,6 +182,7 @@ pub fn create_block_encoder(
                 nppbh,
                 nppbv,
                 jpeg_comrat,
+                jpeg_image,
             )?;
             Ok(Box::new(encoder))
         }
@@ -194,6 +199,7 @@ pub fn create_block_encoder(
                 nppbh,
                 nppbv,
                 jpeg_comrat,
+                jpeg_image,
             )?;
             Ok(Box::new(encoder))
         }
@@ -286,6 +292,7 @@ mod tests {
                 32,
                 None,
                 None,
+                None,
             );
             assert!(result.is_ok());
             let _encoder = result.unwrap();
@@ -304,6 +311,7 @@ mod tests {
                 InterleaveMode::B,
                 32,
                 32,
+                None,
                 None,
                 None,
             );
@@ -331,6 +339,7 @@ mod tests {
                 32,
                 None,
                 None,
+                None,
             );
             #[cfg(not(feature = "jpeg2000"))]
             let result = create_block_encoder(
@@ -343,6 +352,7 @@ mod tests {
                 InterleaveMode::B,
                 32,
                 32,
+                None,
                 None,
                 None,
             );
@@ -365,6 +375,7 @@ mod tests {
                 InterleaveMode::B,
                 32,
                 32,
+                None,
                 None,
                 None,
             );
@@ -394,6 +405,7 @@ mod tests {
                 32,
                 None,
                 None,
+                None,
             );
             #[cfg(not(feature = "jpeg2000"))]
             let result = create_block_encoder(
@@ -406,6 +418,7 @@ mod tests {
                 InterleaveMode::B,
                 32,
                 32,
+                None,
                 None,
                 None,
             );
@@ -433,6 +446,7 @@ mod tests {
                 32,
                 None,
                 None,
+                None,
             );
             #[cfg(not(feature = "jpeg2000"))]
             let result = create_block_encoder(
@@ -445,6 +459,7 @@ mod tests {
                 InterleaveMode::B,
                 32,
                 32,
+                None,
                 None,
                 None,
             );
@@ -466,6 +481,7 @@ mod tests {
                 32,
                 None,
                 Some("75.0"),
+                None,
             );
             assert!(result.is_ok());
             let _encoder = result.unwrap();
@@ -486,6 +502,7 @@ mod tests {
                 32,
                 None,
                 None, // Default quality
+                None,
             );
             assert!(result.is_ok());
             let _encoder = result.unwrap();
@@ -504,6 +521,7 @@ mod tests {
                 InterleaveMode::B,
                 1024,
                 1024,
+                None,
                 None,
                 None,
             );
@@ -525,6 +543,7 @@ mod tests {
                 InterleaveMode::B,
                 4096,
                 4096,
+                None,
                 None,
                 None,
             );
@@ -550,6 +569,7 @@ mod tests {
                 InterleaveMode::B,
                 32,
                 32,
+                None,
                 None,
                 None,
             );
