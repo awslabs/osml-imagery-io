@@ -557,13 +557,29 @@ frame holds one or three components, so the IMODE limits the band count:
 | Bands | IMODE | Layout |
 |-------|-------|--------|
 | 1 | `B` (or `P`) | One JPEG stream per block |
-| 3 | `P` | One stream per block: one frame, the three bands in one interleaved scan |
+| 3 | `P` | One stream per block: one frame, the three bands in one interleaved scan, coded in YCbCr601 or directly in RGB (below) |
 | 3 | `B` | One stream per block: one frame, one scan per band, the bands coded directly (no colour transform) |
 | 2 or more | `S` | One single-band stream per block per band: every block of the first band, then every block of the next. The image must have more than one block |
+
+Three bands with `IMODE=P` can be coded in either colour space MIL-STD-188-198A
+§5.1.1.2.1 allows, and `IREP` records which:
+
+| Metadata `IREP` | Coded as | Written `IREP` / `IREPBANDn` |
+|-----------------|----------|------------------------------|
+| not set, or anything but `RGB` | YCbCr601, Cb and Cr subsampled 2×2 (4:2:0) | `YCbCr601` / `Y`, `Cb`, `Cr` |
+| `RGB` | R, G, B as they are, at full resolution, no colour transform | `RGB` / `R`, `G`, `B` |
+
+The pixels you pass are RGB in both cases, and reading the file returns RGB (see
+[JPEG Color Space Handling in NITF](working-with-pixels.md#jpeg-color-space-handling-in-nitf)).
+YCbCr601 gives smaller files; direct RGB avoids the chroma subsampling. Copying a NITF
+image keeps its metadata, so a copy of an `IREP=RGB` image stays RGB-coded. With
+`IMODE=B` the three bands are always coded directly as RGB (Table VII), and `IREP` is
+`RGB`.
 
 Every JPEG stream starts with the NITF application data segment (APP6, MIL-STD-188-198A
 §5.2.3.3.5.5.1, Table XV), which records the IMODE, the block grid, and the original and
 coded colour space and precision, and carries no other application segment (no JFIF APP0).
+The frame components are numbered 0, 1, 2 and use the quantization tables of Table V.
 Each stream has a restart interval of one MCU row, with RSTn markers between intervals
 (§5.2.3.3.1.4).
 

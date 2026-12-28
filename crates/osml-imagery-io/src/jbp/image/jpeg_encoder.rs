@@ -11,7 +11,7 @@
 //! |--------------|-------|-------|--------|
 //! | Mono 8-bit | 1 | B, P, S | One one-component frame per block |
 //! | Mono 12-bit | 1 | B | Not supported (returns error) |
-//! | RGB 24-bit | 3 | P | One frame per block, one interleaved scan |
+//! | RGB 24-bit | 3 | P | One frame per block, one interleaved scan: YCbCr601 4:2:0 (IREP=YCbCr601), or RGB at full resolution (IREP=RGB) |
 //! | RGB 24-bit | 3 | B | One frame per block, one scan per band, no colour transform |
 //! | Multiband 8-bit | 2-999 | S | One one-band frame per block per band, band-major |
 //!
@@ -51,6 +51,9 @@ pub struct JpegImageInfo {
     pub blocks_per_column: u32,
     /// Whether the image is RGB rather than monochrome.
     pub rgb: bool,
+    /// Whether a three-band IMODE=P frame is coded in YCbCr601 rather than
+    /// directly in RGB (MIL-STD-188-198A §5.1.1.2.1): its IREP is YCbCr601.
+    pub ycbcr: bool,
     /// Actual bits per pixel (ABPP), the original sample precision.
     pub abpp: u8,
 }
@@ -59,7 +62,9 @@ impl JpegImageInfo {
     /// The information for an image of `nbands` bands with the given IREP and
     /// ABPP. Under IMODE B and P a three-band frame is RGB (MIL-STD-188-198A
     /// Tables VI, VII); under S each band is its own frame, so the image is RGB
-    /// only when its IREP says so.
+    /// only when its IREP says so. A three-band IMODE=P frame is coded in
+    /// YCbCr601 when the IREP is YCbCr601, and directly in RGB otherwise; an
+    /// IMODE=B frame always codes the bands directly (Table VII).
     pub fn new(
         imode: InterleaveMode,
         nbands: u32,
@@ -73,6 +78,7 @@ impl JpegImageInfo {
             blocks_per_row,
             blocks_per_column,
             rgb: nbands == 3 && (imode != InterleaveMode::S || irep.trim() == "RGB"),
+            ycbcr: nbands == 3 && imode == InterleaveMode::P && irep.trim() == "YCbCr601",
             abpp: abpp.clamp(1, 16) as u8,
         }
     }
@@ -224,6 +230,7 @@ impl JpegBlockEncoder {
                 blocks_per_row: 1,
                 blocks_per_column: 1,
                 rgb: num_bands == 3 && imode != InterleaveMode::S,
+                ycbcr: color_space == JpegColorSpace::YCbCr601,
                 abpp: bits_per_pixel,
             },
         })
@@ -302,10 +309,10 @@ impl JpegBlockEncoder {
                 "a {}-band block has no single grayscale JPEG stream; encode each band",
                 self.num_bands
             ))),
-            JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 if self.imode == InterleaveMode::P => {
-                // RGB/YCbCr - need to convert from BSQ to pixel-interleaved
+            JpegColorSpace::YCbCr601 if self.imode == InterleaveMode::P => {
+                // TurboJPEG converts the RGB samples to YCbCr601 and subsamples
+                // the chrominance 4:2:0 (MIL-STD-188-198A §5.1.1.2.1.2-.4).
                 let interleaved = self.band_sequential_to_pixel(pixel_data);
-                // turbojpeg converts to YCbCr601 internally
                 let stream = ffi::compress_8bit_with_restarts(
                     &interleaved,
                     self.block_width,
@@ -315,6 +322,19 @@ impl JpegBlockEncoder {
                     RESTART_ROWS,
                 )?;
                 with_nitf_app6(&stream, &self.app6(2))
+            }
+            JpegColorSpace::Rgb if self.imode == InterleaveMode::P => {
+                // The R, G, B components as they are, at full resolution
+                // (MIL-STD-188-198A §5.1.1.2.1.1).
+                let interleaved = self.band_sequential_to_pixel(pixel_data);
+                let stream = ffi::compress_8bit_rgb_with_restarts(
+                    &interleaved,
+                    self.block_width,
+                    self.block_height,
+                    self.quality,
+                    RESTART_ROWS,
+                )?;
+                with_nitf_app6(&stream, &self.app6(1))
             }
             JpegColorSpace::Rgb | JpegColorSpace::YCbCr601 => {
                 // IMODE=B: one frame with one scan per band, coding the bands
@@ -502,7 +522,7 @@ impl JpegNitfBlockEncoder {
             None => JpegComrat::default().quality(),
         };
 
-        let color_space = layout_color_space(nbands, imode)?;
+        let color_space = layout_color_space(nbands, imode, image)?;
 
         // Calculate block grid
         let nbpr = ncols.div_ceil(nppbh);
@@ -683,9 +703,15 @@ impl BlockEncoder for JpegNitfBlockEncoder {
 /// block holds one band, or three as one frame: one interleaved scan for P, one
 /// scan per band for B (§5.2.3.3.1.3). Under S each band of a block is its own
 /// one-component frame, for two or more bands (§5.2.3.3.2.2). JBP §5.13.2.32 gives
-/// JPEG DCT no IMODE=R layout.
+/// JPEG DCT no IMODE=R layout. Three bands under P are coded in YCbCr601 unless
+/// `image` says the image is coded directly in RGB; under B they are always
+/// coded directly (Table VII).
 #[cfg(feature = "jpeg")]
-fn layout_color_space(nbands: u32, imode: InterleaveMode) -> Result<JpegColorSpace, CodecError> {
+fn layout_color_space(
+    nbands: u32,
+    imode: InterleaveMode,
+    image: Option<&JpegImageInfo>,
+) -> Result<JpegColorSpace, CodecError> {
     match (imode, nbands) {
         (InterleaveMode::R, _) => Err(CodecError::Unsupported(
             "JPEG DCT has no IMODE=R layout (JBP §5.13.2.32); use B, P, or S".into(),
@@ -696,6 +722,9 @@ fn layout_color_space(nbands: u32, imode: InterleaveMode) -> Result<JpegColorSpa
                 .into(),
         )),
         (_, 1) | (InterleaveMode::S, _) => Ok(JpegColorSpace::Grayscale),
+        // Three interleaved components are YCbCr601 unless the image is
+        // coded directly in RGB (MIL-STD-188-198A §5.1.1.2.1).
+        (InterleaveMode::P, 3) if image.is_none_or(|i| i.ycbcr) => Ok(JpegColorSpace::YCbCr601),
         (InterleaveMode::B | InterleaveMode::P, 3) => Ok(JpegColorSpace::Rgb),
         (_, n) => Err(CodecError::Unsupported(format!(
             "JPEG DCT with IMODE={} holds 1 or 3 bands in a frame (MIL-STD-188-198A \
@@ -1230,19 +1259,40 @@ mod tests {
             use InterleaveMode::*;
             for imode in [B, P] {
                 assert_eq!(
-                    layout_color_space(1, imode).unwrap(),
+                    layout_color_space(1, imode, None).unwrap(),
                     JpegColorSpace::Grayscale
                 );
             }
-            assert_eq!(layout_color_space(3, B).unwrap(), JpegColorSpace::Rgb);
-            assert_eq!(layout_color_space(3, P).unwrap(), JpegColorSpace::Rgb);
+            // MIL-STD-188-198A §5.1.1.2.1: three bands under P are YCbCr601
+            // unless the image is RGB-coded; under B they are coded directly.
+            let image = |irep: &str, imode| JpegImageInfo::new(imode, 3, irep, 8, 1, 1);
+            assert_eq!(layout_color_space(3, B, None).unwrap(), JpegColorSpace::Rgb);
+            assert_eq!(
+                layout_color_space(3, B, Some(&image("YCbCr601", B))).unwrap(),
+                JpegColorSpace::Rgb
+            );
+            assert_eq!(
+                layout_color_space(3, P, None).unwrap(),
+                JpegColorSpace::YCbCr601
+            );
+            assert_eq!(
+                layout_color_space(3, P, Some(&image("YCbCr601", P))).unwrap(),
+                JpegColorSpace::YCbCr601
+            );
+            assert_eq!(
+                layout_color_space(3, P, Some(&image("RGB", P))).unwrap(),
+                JpegColorSpace::Rgb
+            );
             for n in [2, 3, 4, 12] {
-                assert_eq!(layout_color_space(n, S).unwrap(), JpegColorSpace::Grayscale);
+                assert_eq!(
+                    layout_color_space(n, S, None).unwrap(),
+                    JpegColorSpace::Grayscale
+                );
             }
             for (n, imode) in [(1, S), (2, B), (4, B), (2, P), (4, P), (1, R), (3, R)] {
                 assert!(
                     matches!(
-                        layout_color_space(n, imode),
+                        layout_color_space(n, imode, None),
                         Err(CodecError::Unsupported(_))
                     ),
                     "{n} bands, IMODE={}",
@@ -1413,6 +1463,94 @@ mod tests {
             assert!(!JpegImageInfo::new(InterleaveMode::S, 3, "MULTI", 8, 1, 1).rgb);
             assert!(JpegImageInfo::new(InterleaveMode::B, 3, "MULTI", 8, 1, 1).rgb);
             assert!(!JpegImageInfo::new(InterleaveMode::B, 1, "MONO", 8, 1, 1).rgb);
+        }
+
+        /// The frame components (Ci, HiVi, Tqi) and every scan's component
+        /// selectors of a stream.
+        fn components_and_selectors(stream: &[u8]) -> (Vec<[u8; 3]>, Vec<Vec<u8>>) {
+            use crate::jbp::image::jpeg_scans::MarkerLayout;
+            let layout = MarkerLayout::of(stream);
+            let sof = layout.body(0xC0).expect("SOF0");
+            let components = sof[6..].as_chunks::<3>().0.to_vec();
+            let selectors = layout
+                .segments
+                .iter()
+                .filter(|(m, _)| *m == 0xDA)
+                .map(|(_, b)| (0..b[0] as usize).map(|k| b[1 + 2 * k]).collect())
+                .collect();
+            (components, selectors)
+        }
+
+        #[test]
+        fn test_frames_follow_table_v() {
+            // MIL-STD-188-198A Table V: C1 = 0 for gray; R, G, B or Y, Cb, Cr
+            // = 0, 1, 2. RGB is coded at full resolution with Tq 0, 1, 2
+            // (§5.1.1.2.1.1); YCbCr601 may subsample Cb, Cr and uses Tq 0, 1, 1.
+            use InterleaveMode::*;
+            let rgb_p = JpegImageInfo::new(P, 3, "RGB", 8, 2, 2);
+            let ycc_p = JpegImageInfo::new(P, 3, "YCbCr601", 8, 2, 2);
+            assert!(rgb_p.rgb && !rgb_p.ycbcr && ycc_p.rgb && ycc_p.ycbcr);
+            let gray = vec![[0, 0x11, 0]];
+            let ycc = vec![[0, 0x22, 0], [1, 0x11, 1], [2, 0x11, 1]];
+            let rgb = vec![[0, 0x11, 0], [1, 0x11, 1], [2, 0x11, 2]];
+            // (bands, IMODE, image, frame components, scan selectors, stream colour)
+            let cases = [
+                (1, B, None, gray.clone(), vec![vec![0]], 0),
+                (3, P, None, ycc.clone(), vec![vec![0, 1, 2]], 2),
+                (3, P, Some(ycc_p), ycc, vec![vec![0, 1, 2]], 2),
+                (3, P, Some(rgb_p), rgb.clone(), vec![vec![0, 1, 2]], 1),
+                (3, B, None, rgb, vec![vec![0], vec![1], vec![2]], 1),
+                (2, S, None, gray, vec![vec![0]], 0),
+            ];
+            for (nbands, imode, image, components, selectors, stream_color) in cases {
+                let mut encoder = JpegNitfBlockEncoder::new(
+                    "C3",
+                    24,
+                    40,
+                    nbands,
+                    8,
+                    imode,
+                    40,
+                    24,
+                    None,
+                    image.as_ref(),
+                )
+                .unwrap();
+                let data = ramp(nbands as usize, 40, 24);
+                encoder.encode_block(0, 0, &data, [nbands, 24, 40]).unwrap();
+                let out = Box::new(encoder).finalize().unwrap();
+                let label = format!("{nbands} bands IMODE={} {image:?}", imode.to_char());
+                for part in streams(&out) {
+                    let (c, s) = components_and_selectors(part);
+                    assert_eq!((c, s), (components.clone(), selectors.clone()), "{label}");
+                    let app6 = check_markers(part, 5, selectors.len());
+                    assert_eq!(app6[17], stream_color, "{label}");
+                }
+                // RGB in, RGB out: the decoder undoes exactly the coding's
+                // colour transform, if any.
+                if nbands == 3 {
+                    use crate::jbp::image::jpeg_decoder::JpegBlockDecoder;
+                    let color = layout_color_space(nbands, imode, image.as_ref()).unwrap();
+                    let decoded = JpegBlockDecoder::new(8, 3, 40, 24, imode, color)
+                        .unwrap()
+                        .decode_block(&out)
+                        .unwrap();
+                    let err = decoded
+                        .iter()
+                        .zip(&data)
+                        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+                        .sum::<i32>() as f64
+                        / data.len() as f64;
+                    // 4:2:0 chroma costs some accuracy at the ramp's edges; a
+                    // wrong colour transform would cost tens of levels.
+                    let bound = if color == JpegColorSpace::YCbCr601 {
+                        10.0
+                    } else {
+                        3.0
+                    };
+                    assert!(err < bound, "{label}: mean error {err}");
+                }
+            }
         }
 
         #[test]

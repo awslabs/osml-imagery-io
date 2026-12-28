@@ -34,7 +34,7 @@ use crate::tensor::{resolve_bands, DlTensor};
 use crate::types::PixelType;
 
 #[cfg(feature = "jpeg")]
-use super::jpeg_scans::split_component_scans;
+use super::jpeg_scans::{split_component_scans, with_colour_transform};
 
 /// Color space for JPEG decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,8 @@ pub enum JpegColorSpace {
     Grayscale,
     /// RGB color space (3 bands)
     Rgb,
-    /// YCbCr 601 color space (3 bands, converted to RGB on decode)
+    /// YCbCr 601 color space (3 bands, converted to RGB on decode). The only
+    /// colour space a decoder converts: RGB components are coded as they are.
     YCbCr601,
 }
 
@@ -223,11 +224,15 @@ impl JpegBlockDecoder {
                         return Ok(out);
                     }
                 }
-                // Decompress using turbojpeg, which converts YCbCr to RGB. A
-                // libjpeg warning (a recoverable stream defect) still yields the
-                // whole block; the block decoder has no channel to report it on.
+                // IREP records the colour space the frame is coded in
+                // (MIL-STD-188-198A §5.1.1.2.1): libjpeg converts YCbCr601 to
+                // RGB and leaves RGB components as they are. A libjpeg warning
+                // (a recoverable stream defect) still yields the whole block;
+                // the block decoder has no channel to report it on.
+                let stream =
+                    with_colour_transform(jpeg_data, self.color_space == JpegColorSpace::YCbCr601);
                 let decoded =
-                    ffi::decompress_8bit(jpeg_data, self.block_width, self.block_height, 3)?.pixels;
+                    ffi::decompress_8bit(&stream, self.block_width, self.block_height, 3)?.pixels;
                 // Pixel-interleaved (RGBRGB...) to band-sequential (RRR...GGG...BBB...)
                 Ok(self.pixel_to_band_sequential(&decoded))
             }
@@ -1183,9 +1188,10 @@ mod tests {
 
         #[test]
         fn test_decode_undersized_rgb_block_is_band_sequential() {
-            // An IMODE=P RGB stream smaller than the block (an edge block written
-            // at its clipped size) decodes to the full block, band-sequential,
-            // with each band's pixels in the top-left corner and zeros elsewhere.
+            // An IMODE=P YCbCr601 stream smaller than the block (an edge block
+            // written at its clipped size) decodes to the full block as RGB,
+            // band-sequential, with each band's pixels in the top-left corner
+            // and zeros elsewhere.
             let (jpeg_w, jpeg_h) = (16, 8);
             let (block_w, block_h) = (24, 16);
             let value = |row: usize, col: usize, band: usize| -> i32 {
@@ -1211,7 +1217,7 @@ mod tests {
                 block_w,
                 block_h,
                 InterleaveMode::P,
-                JpegColorSpace::Rgb,
+                JpegColorSpace::YCbCr601,
             )
             .unwrap();
             let decoded = decoder.decode_block(&jpeg_data).unwrap();
@@ -1289,8 +1295,21 @@ mod tests {
                 (
                     3,
                     P,
-                    JpegColorSpace::Rgb,
+                    JpegColorSpace::YCbCr601,
                     compress_8bit(&interleave(&src), w, h, 3, 90).unwrap(),
+                ),
+                (
+                    3,
+                    P,
+                    JpegColorSpace::Rgb,
+                    crate::jpeg::ffi::compress_8bit_rgb_with_restarts(
+                        &interleave(&src),
+                        w,
+                        h,
+                        90,
+                        0,
+                    )
+                    .unwrap(),
                 ),
                 (
                     3,
