@@ -9,7 +9,9 @@
 //! one-band streams, and decoded by splitting it back into them.
 //!
 //! Also writes the NITF application data segment (APP6) that every JPEG stream
-//! in a NITF image starts with (§5.2.3.3.5.5.1).
+//! in a NITF image starts with (§5.2.3.3.5.5.1), numbers the components and
+//! their quantization tables as Table V does, and tells libjpeg which colour
+//! space a stream read from a NITF image is coded in.
 
 use crate::error::CodecError;
 
@@ -23,7 +25,10 @@ const SOF0: u8 = 0xC0;
 const SOF1: u8 = 0xC1;
 const APP0: u8 = 0xE0;
 const APP6: u8 = 0xE6;
+const APP14: u8 = 0xEE;
+#[cfg(test)]
 const APP15: u8 = 0xEF;
+const COM: u8 = 0xFE;
 
 /// One marker segment: the marker code and the bytes after the length field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +100,99 @@ impl Scan {
 /// The marker structure of one sequential-DCT JPEG stream.
 #[derive(Debug, Clone)]
 struct Stream {
-    /// Table-specification and restart segments before the frame header.
+    /// Table-specification, restart, and comment segments before the frame
+    /// header.
     pre_frame: Vec<Segment>,
     header: FrameHeader,
     components: Vec<Component>,
     scans: Vec<Scan>,
+}
+
+impl Stream {
+    /// Writes the stream after its SOI marker: every segment but the
+    /// application segments [`parse`] dropped, then EOI.
+    fn write_after_soi(&self, out: &mut Vec<u8>) {
+        for seg in &self.pre_frame {
+            seg.write(out);
+        }
+        self.header.segment(&self.components).write(out);
+        for scan in &self.scans {
+            for seg in &scan.tables {
+                seg.write(out);
+            }
+            scan.header.write(out);
+            out.extend_from_slice(&scan.data);
+        }
+        out.extend_from_slice(&[0xFF, EOI]);
+    }
+
+    /// Numbers the frame components 0, 1, 2 in frame order, as MIL-STD-188-198A
+    /// Table V does for every image type (C1 = 0 for gray; R, G, B or Y, Cb, Cr
+    /// = 0, 1, 2), and the scan component selectors to match (Tables VI, VII).
+    fn number_components(&mut self) -> Result<(), CodecError> {
+        let ids: Vec<u8> = self.components.iter().map(|c| c.id).collect();
+        for (n, c) in self.components.iter_mut().enumerate() {
+            c.id = n as u8;
+        }
+        for scan in &mut self.scans {
+            let ns = scan.header.body.first().copied().unwrap_or(0) as usize;
+            for k in 0..ns {
+                let cs = scan
+                    .header
+                    .body
+                    .get_mut(1 + 2 * k)
+                    .ok_or_else(|| malformed("short scan header"))?;
+                let n = ids.iter().position(|&id| id == *cs).ok_or_else(|| {
+                    malformed(format!(
+                        "scan selects component {cs}, which the frame does not have"
+                    ))
+                })?;
+                *cs = n as u8;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives component `n` quantization table `n`, a copy of the table it was
+    /// coded with, as Table V does for an RGB frame (Tq 0, 1, 2). Only the
+    /// tables defined before the frame header are used; a stream that
+    /// redefines one later is refused.
+    fn one_table_per_component(&mut self) -> Result<(), CodecError> {
+        if self
+            .scans
+            .iter()
+            .any(|scan| scan.tables.iter().any(|seg| seg.marker == DQT))
+        {
+            return Err(malformed(
+                "quantization table defined after the frame header",
+            ));
+        }
+        let mut defined: Vec<Option<(u8, Vec<u8>)>> = vec![None; 16];
+        for seg in self.pre_frame.iter().filter(|seg| seg.marker == DQT) {
+            for (tq, pq, bytes) in quant_tables(&seg.body)? {
+                defined[tq as usize] = Some((pq, bytes.to_vec()));
+            }
+        }
+        let mut dqt = Vec::new();
+        for (n, c) in self.components.iter_mut().enumerate() {
+            let (pq, bytes) = defined
+                .get(c.tq as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| malformed(format!("no quantization table {}", c.tq)))?;
+            dqt.push((pq << 4) | n as u8);
+            dqt.extend_from_slice(bytes);
+            c.tq = n as u8;
+        }
+        self.pre_frame.retain(|seg| seg.marker != DQT);
+        self.pre_frame.insert(
+            0,
+            Segment {
+                marker: DQT,
+                body: dqt,
+            },
+        );
+        Ok(())
+    }
 }
 
 fn malformed(msg: impl Into<String>) -> CodecError {
@@ -218,11 +311,11 @@ fn parse(data: &[u8]) -> Result<Stream, CodecError> {
                 });
                 pos += len;
             }
-            DQT | DHT | DRI => pending.push(Segment {
+            DQT | DHT | DRI | COM => pending.push(Segment {
                 marker,
                 body: body.to_vec(),
             }),
-            // Application data and comments carry nothing the pixels need.
+            // Application data carries nothing the pixels need.
             _ => {}
         }
     }
@@ -277,35 +370,73 @@ impl NitfApp6 {
     }
 }
 
-/// Rewrites `stream` so the NITF application data segment `app6` immediately
-/// follows SOI and no other application segment remains (MIL-STD-188-198A
-/// §5.2.3.3.5.5.1). The segments up to the first scan header are copied in
-/// order without their APPn segments; the rest of the stream is copied as is,
-/// so `stream` must hold no APPn after its first scan header, as every stream
-/// the encoder builds does (TurboJPEG writes them before the frame header, and
-/// [`merge_band_streams`] drops them).
+/// Rewrites a stream the encoder built into the form MIL-STD-188-198A gives a
+/// NITF JPEG stream: the NITF application data segment `app6` immediately
+/// follows SOI and no other application segment remains (§5.2.3.3.5.5.1); the
+/// components are numbered 0, 1, 2 (Table V); and a three-component stream
+/// coded in RGB (`app6.stream_color` 1) gives each component its own
+/// quantization table (Table V, Tq 0, 1, 2). The other segments are kept in
+/// order.
 pub(crate) fn with_nitf_app6(stream: &[u8], app6: &NitfApp6) -> Result<Vec<u8>, CodecError> {
     let encode_err = |e: CodecError| CodecError::Encode(e.to_string());
+    let mut parsed = parse(stream).map_err(encode_err)?;
+    parsed.number_components().map_err(encode_err)?;
+    if app6.stream_color == 1 && parsed.components.len() == 3 {
+        parsed.one_table_per_component().map_err(encode_err)?;
+    }
+    let mut out = Vec::with_capacity(stream.len() + 64);
+    out.extend_from_slice(&[0xFF, SOI]);
+    app6.segment().write(&mut out);
+    parsed.write_after_soi(&mut out);
+    Ok(out)
+}
+
+/// The stream with an Adobe APP14 segment after SOI that tells libjpeg the
+/// colour transform of a three-component frame: YCbCr601 if `ycbcr`, else none.
+///
+/// In a NITF image the IREP field records the colour space the components are
+/// coded in (MIL-STD-188-198A §5.1.1.2.1). Without the segment libjpeg would
+/// guess it from a JFIF marker or the component identifiers, and it takes the
+/// identifiers 0, 1, 2 of Table V for YCbCr, also when they are R, G, B. Any
+/// JFIF APP0 or Adobe APP14 segment before the first scan header is dropped,
+/// as libjpeg would prefer a JFIF marker. The rest is copied as is, so a
+/// damaged stream reaches libjpeg as damaged as it was.
+pub(crate) fn with_colour_transform(stream: &[u8], ycbcr: bool) -> Vec<u8> {
+    let mut adobe = b"Adobe".to_vec();
+    adobe.extend_from_slice(&100u16.to_be_bytes()); // DCTEncode version
+    adobe.extend_from_slice(&[0, 0, 0, 0]); // Flags0, Flags1
+    adobe.push(u8::from(ycbcr)); // Transform: 0 none, 1 YCbCr
     let start = stream
         .iter()
         .position(|&b| b != 0xFF)
         .map_or(stream.len(), |p| p.saturating_sub(1));
-    let (marker, mut pos) = next_marker(stream, start).map_err(encode_err)?;
-    if marker != SOI {
-        return Err(CodecError::Encode("JPEG stream has no SOI marker".into()));
-    }
-    let mut out = Vec::with_capacity(stream.len() + 27);
+    let Ok((SOI, mut pos)) = next_marker(stream, start) else {
+        return stream.to_vec();
+    };
+    let mut out = Vec::with_capacity(stream.len() + 18);
     out.extend_from_slice(&[0xFF, SOI]);
-    app6.segment().write(&mut out);
+    Segment {
+        marker: APP14,
+        body: adobe,
+    }
+    .write(&mut out);
     loop {
         let at = pos;
-        let (marker, after) = next_marker(stream, pos).map_err(encode_err)?;
+        let Ok((marker, after)) = next_marker(stream, pos) else {
+            out.extend_from_slice(&stream[at..]);
+            return out;
+        };
         if marker == SOS || marker == EOI {
             out.extend_from_slice(&stream[at..]);
-            return Ok(out);
+            return out;
         }
-        let (_, end) = segment_body(stream, after).map_err(encode_err)?;
-        if !(APP0..=APP15).contains(&marker) {
+        let Ok((body, end)) = segment_body(stream, after) else {
+            out.extend_from_slice(&stream[at..]);
+            return out;
+        };
+        let colour_marker = (marker == APP0 && body.starts_with(b"JFIF\0"))
+            || (marker == APP14 && body.starts_with(b"Adobe"));
+        if !colour_marker {
             out.extend_from_slice(&stream[at..end]);
         }
         pos = end;
@@ -838,6 +969,81 @@ mod tests {
             with_nitf_app6(&jfif, &app6()).unwrap()
         );
         assert!(with_nitf_app6(&jfif[2..], &app6()).is_err());
+    }
+
+    #[test]
+    fn with_nitf_app6_numbers_components_and_tables_as_table_v() {
+        use crate::jpeg::ffi::compress_8bit_rgb_with_restarts;
+        let (w, h) = (16, 16);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 5) as u8).collect();
+        let components = |stream: &[u8]| parse(stream).unwrap().components;
+        let ids = |stream: &[u8]| -> Vec<u8> { components(stream).iter().map(|c| c.id).collect() };
+        // libjpeg numbers gray 1, YCbCr 1, 2, 3, and RGB 'R', 'G', 'B'.
+        let gray = compress_8bit(&rgb[..w * h], w, h, 1, 90).unwrap();
+        let ycc = compress_8bit(&rgb, w, h, 3, 90).unwrap();
+        let direct = compress_8bit_rgb_with_restarts(&rgb, w, h, 90, 1).unwrap();
+        assert_eq!(ids(&gray), [1]);
+        assert_eq!(ids(&ycc), [1, 2, 3]);
+        assert_eq!(ids(&direct), *b"RGB");
+        assert!(components(&direct)
+            .iter()
+            .all(|c| c.tq == 0 && c.sampling == 0x11));
+
+        let out = |stream: &[u8], stream_color| {
+            with_nitf_app6(
+                stream,
+                &NitfApp6 {
+                    stream_color,
+                    ..app6()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(ids(&out(&gray, 0)), [0]);
+        let ycc_out = out(&ycc, 2);
+        let tqs = |stream: &[u8]| -> Vec<u8> { components(stream).iter().map(|c| c.tq).collect() };
+        assert_eq!(
+            (ids(&ycc_out), tqs(&ycc_out)),
+            (vec![0, 1, 2], vec![0, 1, 1])
+        );
+        let rgb_out = out(&direct, 1);
+        assert_eq!(
+            (ids(&rgb_out), tqs(&rgb_out)),
+            (vec![0, 1, 2], vec![0, 1, 2])
+        );
+        let layout = MarkerLayout::of(&rgb_out);
+        assert!(!layout.markers().contains(&APP14), "no Adobe segment");
+        let sos = layout.body(SOS).unwrap();
+        assert_eq!([sos[1], sos[3], sos[5]], [0, 1, 2]);
+        // Each table is the one the component was coded with.
+        let dqt = quant_tables(layout.body(DQT).unwrap()).unwrap();
+        assert_eq!(dqt.len(), 3);
+        assert!(dqt.iter().all(|t| t.2 == dqt[0].2));
+
+        // Decoded with the colour space IREP records, the pixels are those of
+        // the stream libjpeg wrote; left to guess, libjpeg takes ids 0, 1, 2
+        // for YCbCr and transforms the RGB components.
+        let decode = |stream: &[u8]| decompress_8bit(stream, w, h, 3).unwrap().pixels;
+        assert_eq!(
+            decode(&with_colour_transform(&rgb_out, false)),
+            decode(&direct)
+        );
+        assert_ne!(decode(&rgb_out), decode(&direct));
+        assert_eq!(decode(&with_colour_transform(&ycc_out, true)), decode(&ycc));
+        // The JFIF marker of the YCbCr stream is replaced, not overruled.
+        let forced = with_colour_transform(&ycc, false);
+        assert!(!MarkerLayout::of(&forced).markers().contains(&APP0));
+        assert_ne!(decode(&forced), decode(&ycc));
+    }
+
+    #[test]
+    fn with_colour_transform_passes_damaged_streams_through() {
+        let (w, h) = (16, 16);
+        let ycc = compress_8bit(&plane(9, w * 3, h), w, h, 3, 90).unwrap();
+        let truncated = &ycc[..ycc.len() - 40];
+        let out = with_colour_transform(truncated, true);
+        assert!(out.ends_with(&truncated[truncated.len() - 20..]));
+        assert_eq!(with_colour_transform(&[1, 2, 3], true), [1, 2, 3]);
     }
 
     #[test]

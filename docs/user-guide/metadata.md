@@ -465,7 +465,9 @@ list of strings, raises `ValueError`.
 Fields derived from the image data itself — `NROWS`, `NCOLS`, `PVTYPE`,
 `IREP`, `NBPP`, `ABPP`, `NBANDS`, and blocking parameters — are always
 computed from the `ImageAssetProvider` and cannot be overridden through
-metadata.
+metadata. The one exception is a three-band JPEG DCT image with `IMODE=P`:
+setting `IREP` to `RGB` codes it directly in RGB instead of YCbCr601 (see JPEG DCT in
+[Writing Imagery Assets](image-assets-writing.md)).
 
 #### Text, Graphic, and DES Subheader Fields
 

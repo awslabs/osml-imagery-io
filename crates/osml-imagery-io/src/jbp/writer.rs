@@ -13,7 +13,7 @@
 //!    the file header is written with correct counts and lengths, then
 //!    each segment's subheader and data are written in order.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -1094,7 +1094,9 @@ impl JBPDatasetWriter {
                 pvtype: Self::pixel_type_to_pvtype(image_provider.pixel_value_type()),
                 irep: match image_provider.num_bands() {
                     1 => "MONO".to_string(),
-                    3 => "RGB".to_string(),
+                    3 => {
+                        Self::three_band_irep(&asset.provider.metadata().entries(None)).to_string()
+                    }
                     _ => "MULTI".to_string(),
                 },
                 // Default block sizes from provider - may be overridden by encoding hints
@@ -1104,6 +1106,25 @@ impl JBPDatasetWriter {
         } else {
             // Default values for non-ImageAssetProvider assets
             ImageProperties::default()
+        }
+    }
+
+    /// The IREP of a three-band image, from its write metadata.
+    ///
+    /// A JPEG DCT image (IC=C3 or M3) with IMODE=P codes its three bands as one
+    /// interleaved frame, either directly in RGB or after converting them to
+    /// YCbCr601, and IREP records which (MIL-STD-188-198A §5.1.1.2.1, JBP
+    /// §5.13.2.12 Note 1). It is coded in YCbCr601, with IREP=YCbCr601, unless
+    /// the metadata sets IREP to RGB, as a copy of an RGB-coded image does.
+    /// Every other three-band image is RGB: JPEG DCT under IMODE=B codes the
+    /// bands directly (Table VII).
+    fn three_band_irep(dict: &HashMap<String, serde_json::Value>) -> &'static str {
+        let field = |key: &str| dict.get(key).and_then(|v| v.as_str()).map(str::trim);
+        let jpeg_p = matches!(field("IC"), Some("C3" | "M3")) && field("IMODE") == Some("P");
+        if jpeg_p && field("IREP") != Some("RGB") {
+            "YCbCr601"
+        } else {
+            "RGB"
         }
     }
 
@@ -2354,6 +2375,10 @@ impl JBPDatasetWriter {
                 "RGB" if band == 0 => "R ",
                 "RGB" if band == 1 => "G ",
                 "RGB" if band == 2 => "B ",
+                // JBP Table 5.13-3: YCbCr601 bands are Y, Cb, Cr.
+                "YCbCr601" if band == 0 => "Y ",
+                "YCbCr601" if band == 1 => "Cb",
+                "YCbCr601" if band == 2 => "Cr",
                 _ => "  ",
             };
             subheader.extend_from_slice(irepband.as_bytes());
@@ -8144,12 +8169,26 @@ mod jpeg_edge_block_tests {
 
     /// A `bands`-band image; `skip` lists blocks left out (masked IC only).
     fn image(bands: u32, ic: &str, imode: &str, skip: &[(u32, u32)]) -> BufferedImageAssetProvider {
+        image_with(bands, ic, imode, skip, &[])
+    }
+
+    /// [`image`] with further metadata fields.
+    fn image_with(
+        bands: u32,
+        ic: &str,
+        imode: &str,
+        skip: &[(u32, u32)],
+        fields: &[(&str, &str)],
+    ) -> BufferedImageAssetProvider {
         let config = MemoryImageConfig::new(COLS, ROWS)
             .with_bands(bands)
             .with_block_size(BLOCK, BLOCK);
         let meta = BufferedMetadataProvider::new();
         meta.set("IC", serde_json::json!(ic));
         meta.set("IMODE", serde_json::json!(imode));
+        for (key, value) in fields {
+            meta.set(key, serde_json::json!(value));
+        }
         let provider =
             BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(meta));
         for block_row in 0..GRID.0 {
@@ -8632,6 +8671,83 @@ mod jpeg_edge_block_tests {
                 let index =
                     crate::codec::tests::assert_chunks_decode_like_get_block(image.as_ref(), &file);
                 assert_eq!(index.is_band_separated(), imode == "S");
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_three_band_p_records_the_colour_space_it_is_coded_in() {
+        // MIL-STD-188-198A §5.1.1.2.1: three interleaved components are coded
+        // in YCbCr601 (Cb, Cr subsampled, Table V) unless the metadata asks for
+        // RGB, which is coded directly at full resolution; IREP, IREPBAND
+        // (JBP Table 5.13-3) and the APP6 stream colour say which.
+        use crate::jbp::image::jpeg_scans::MarkerLayout;
+        // (IC, IMODE, metadata IREP, IREP, IREPBANDs, stream colour, Y sampling)
+        type Case<'a> = (&'a str, &'a str, Option<&'a str>, &'a str, &'a str, u8, u8);
+        let cases: [Case; 6] = [
+            ("C3", "P", None, "YCbCr601", "Y Cb", 2, 0x22),
+            ("C3", "P", Some("YCbCr601"), "YCbCr601", "Y Cb", 2, 0x22),
+            ("C3", "P", Some("RGB"), "RGB", "R G ", 1, 0x11),
+            ("M3", "P", None, "YCbCr601", "Y Cb", 2, 0x22),
+            ("M3", "P", Some("RGB"), "RGB", "R G ", 1, 0x11),
+            // Under IMODE=B the bands are always coded directly (Table VII).
+            ("C3", "B", Some("YCbCr601"), "RGB", "R G ", 1, 0x11),
+        ];
+        for (ic, imode, meta_irep, irep, irepbands, stream_color, y_sampling) in cases {
+            let what = format!("{ic} IMODE={imode} IREP {meta_irep:?}");
+            let fields: Vec<_> = meta_irep.map(|v| ("IREP", v)).into_iter().collect();
+            let (file, image) = write_and_open(image_with(3, ic, imode, &[], &fields));
+            let entries = image.metadata().entries(None);
+            let field = |k: &str| entries.get(k).and_then(|v| v.as_str()).map(str::trim);
+            assert_eq!(field("IREP"), Some(irep), "{what}");
+            let bands = [&irepbands[..2], &irepbands[2..]];
+            let band_fields = format!("{}      N   0{}      N   0", bands[0], bands[1]);
+            assert!(
+                file.windows(band_fields.len())
+                    .any(|w| w == band_fields.as_bytes()),
+                "{what}: IREPBAND"
+            );
+            let start = file.windows(2).position(|w| w == [0xFF, 0xD8]).unwrap();
+            let (_, len) = jpeg_stream(&file[start..]);
+            let layout = MarkerLayout::of(&file[start..start + len]);
+            assert_eq!(layout.body(0xE6).unwrap()[17], stream_color, "{what}");
+            assert_eq!(
+                layout.body(0xE6).unwrap()[12],
+                1,
+                "{what}: image colour RGB"
+            );
+            let sof = layout.body(0xC0).unwrap();
+            assert_eq!(
+                &sof[6..],
+                &[
+                    0,
+                    y_sampling,
+                    0,
+                    1,
+                    0x11,
+                    1,
+                    2,
+                    0x11,
+                    1 + u8::from(stream_color == 1)
+                ],
+                "{what}"
+            );
+            for block_row in 0..GRID.0 {
+                for block_col in 0..GRID.1 {
+                    let block = image.get_block(block_row, block_col, 0, None).unwrap();
+                    let got = block.as_bytes().unwrap();
+                    let want = block_pixels(3, block_row, block_col);
+                    let worst = got
+                        .iter()
+                        .zip(&want)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap();
+                    assert!(
+                        worst <= 8,
+                        "{what} block ({block_row}, {block_col}): error {worst}"
+                    );
+                }
             }
         }
     }

@@ -221,6 +221,27 @@ with IO.open(["output.tif"], "r") as reader:
     print(block.shape)   # (3, 256, 256) — RGB channels
 ```
 
+## JPEG Color Space Handling in NITF
+
+A three-band JPEG DCT image in NITF (`IC=C3`, `M3`) is coded either directly as RGB or
+in the YCbCr601 color space, and the image subheader's `IREP` field records which
+(MIL-STD-188-198A §5.1.1.2.1, JBP §5.13.2.12). The reader follows `IREP`:
+
+| `IREP` | Pixels returned |
+|--------|-----------------|
+| `YCbCr601` | Converted to RGB on decode, as libjpeg, GDAL, and Pillow do |
+| `RGB` (or any other value) | The coded components as they are, with no color transform |
+
+`IREP` decides even when a stream's markers or component identifiers suggest
+otherwise. libjpeg on its own takes the component identifiers 0, 1, 2 that
+MIL-STD-188-198A Table V assigns for YCbCr, so tools that rely on it (GDAL 3.12
+among them) show an `IREP=RGB` image with wrong colors. The image metadata still
+reports the file's `IREP` (for example `YCbCr601`) and `IREPBANDn` (`Y`, `Cb`, `Cr`)
+after the pixels have been converted to RGB.
+
+On write, three bands with `IMODE=P` are coded in YCbCr601 unless the metadata sets
+`IREP` to `RGB` (see JPEG DCT under [Format-Specific Encoding Options](image-assets-writing.md#format-specific-encoding-options)).
+
 ## Indexed (Palette Color) Images
 
 Some image formats store pixel values as indices into a color lookup table rather than

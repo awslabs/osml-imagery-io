@@ -14,9 +14,9 @@ use crate::error::CodecError;
 use std::os::raw::c_int;
 
 use osml_libjpeg_turbo_sys::{
-    self as sys, tjhandle, TJERR_WARNING, TJINIT_COMPRESS, TJPARAM, TJPARAM_FASTDCT,
-    TJPARAM_QUALITY, TJPARAM_RESTARTROWS, TJPARAM_SUBSAMP, TJPF_GRAY, TJPF_RGB, TJSAMP_420,
-    TJSAMP_444, TJSAMP_GRAY,
+    self as sys, tjhandle, TJCS_RGB, TJERR_WARNING, TJINIT_COMPRESS, TJPARAM, TJPARAM_COLORSPACE,
+    TJPARAM_FASTDCT, TJPARAM_QUALITY, TJPARAM_RESTARTROWS, TJPARAM_SUBSAMP, TJPF_GRAY, TJPF_RGB,
+    TJSAMP_420, TJSAMP_444, TJSAMP_GRAY,
 };
 
 // =============================================================================
@@ -129,9 +129,13 @@ impl TjCompressor {
     /// * `quality` - JPEG quality (1-100)
     /// * `restart_rows` - MCU rows per restart interval; 0 writes no DRI
     ///   segment and no restart markers
+    /// * `rgb_direct` - for 3 bands, code the R, G, B components as they are,
+    ///   at full resolution, instead of converting them to YCbCr and
+    ///   subsampling the chrominance 4:2:0
     ///
     /// # Returns
     /// The compressed JPEG data.
+    #[allow(clippy::too_many_arguments)]
     pub fn compress(
         &self,
         src: &[u8],
@@ -140,6 +144,7 @@ impl TjCompressor {
         num_bands: usize,
         quality: u8,
         restart_rows: u16,
+        rgb_direct: bool,
     ) -> Result<Vec<u8>, CodecError> {
         let pixel_format = match num_bands {
             1 => TJPF_GRAY,
@@ -152,8 +157,10 @@ impl TjCompressor {
             }
         };
 
+        let rgb_direct = rgb_direct && num_bands == 3;
         let subsamp = match num_bands {
             1 => TJSAMP_GRAY,
+            3 if rgb_direct => TJSAMP_444,
             3 => TJSAMP_420, // Use 4:2:0 subsampling for RGB (common for JPEG)
             _ => TJSAMP_444,
         };
@@ -174,6 +181,9 @@ impl TjCompressor {
         self.set(TJPARAM_QUALITY, quality as c_int)?;
         self.set(TJPARAM_SUBSAMP, subsamp as c_int)?;
         self.set(TJPARAM_RESTARTROWS, restart_rows as c_int)?;
+        if rgb_direct {
+            self.set(TJPARAM_COLORSPACE, TJCS_RGB as c_int)?;
+        }
 
         let mut jpeg_buf: *mut u8 = ptr::null_mut();
         let mut jpeg_size: usize = 0;
@@ -471,7 +481,23 @@ pub fn compress_8bit_with_restarts(
     restart_rows: u16,
 ) -> Result<Vec<u8>, CodecError> {
     let compressor = TjCompressor::new()?;
-    compressor.compress(src, width, height, num_bands, quality, restart_rows)
+    compressor.compress(src, width, height, num_bands, quality, restart_rows, false)
+}
+
+/// Compress 8-bit pixel-interleaved RGB data to JPEG with the components coded
+/// as they are: no colour transform and no subsampling, otherwise as
+/// [`compress_8bit_with_restarts`]. libjpeg marks such a stream with an Adobe
+/// APP14 segment (transform 0) and component identifiers `R`, `G`, `B`.
+#[cfg(any(test, feature = "nitf"))]
+pub fn compress_8bit_rgb_with_restarts(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    quality: u8,
+    restart_rows: u16,
+) -> Result<Vec<u8>, CodecError> {
+    let compressor = TjCompressor::new()?;
+    compressor.compress(src, width, height, 3, quality, restart_rows, true)
 }
 
 /// Decompress 8-bit JPEG data.
