@@ -357,6 +357,24 @@ class TestImsaveQualityParameter:
         # Higher quality JPEG should generally be larger
         assert high_size >= low_size
 
+    def test_imsave_nitf_jpeg_quality_is_not_comrat(self, tmp_path):
+        """NITF JPEG quality is an encoder setting; COMRAT stays a JBP code.
+
+        COMRAT for IC=C3 is the ``XX.Y`` table code of JBP Table 5.13-6, so
+        a quality factor never lands in it: the image records ``00.0``
+        (general purpose, custom tables) whatever the quality.
+        """
+        yy, xx = np.mgrid[0:64, 0:64]
+        data = (100 + 60 * np.sin(xx / 5.0) * np.cos(yy / 7.0) + xx).astype(np.uint8)[None]
+
+        sizes = {}
+        for quality in (10, 95):
+            path = tmp_path / f"q{quality}.ntf"
+            _write_test_image(path, data, compression="jpeg", quality=quality)
+            assert iminfo(str(path)).metadata["COMRAT"] == "00.0"
+            sizes[quality] = path.stat().st_size
+        assert sizes[95] > sizes[10]
+
 
 # ============================================================================
 # test_tiles_is_generator

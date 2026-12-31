@@ -500,6 +500,153 @@ pub fn compress_8bit_rgb_with_restarts(
     compressor.compress(src, width, height, 3, quality, restart_rows, true)
 }
 
+/// The tables of a one-component, 8-bit baseline JPEG stream coded with
+/// [`compress_gray_8bit_with_tables`].
+#[cfg(feature = "nitf")]
+pub struct GrayTables<'a> {
+    /// The quantization table, in zig-zag order (as a DQT segment lists it).
+    pub quant_zigzag: &'a [u8; 64],
+    /// The DC Huffman table: code counts per length 1-16, then the symbols.
+    pub dc: (&'a [u8; 16], &'a [u8]),
+    /// The AC Huffman table: code counts per length 1-16, then the symbols.
+    pub ac: (&'a [u8; 16], &'a [u8]),
+}
+
+/// The natural (row-major) index of each zig-zag position of an 8x8 block
+/// (ITU-T T.81 Figure A.6).
+#[cfg(feature = "nitf")]
+const ZIGZAG_TO_NATURAL: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// libjpeg's fatal-error handler for [`compress_gray_8bit_with_tables`].
+///
+/// libjpeg expects `error_exit` not to return, and Rust cannot catch the
+/// `longjmp` its own examples use, so this reports the message and aborts. The
+/// caller validates every parameter libjpeg checks, so only an allocation
+/// failure or a defect in this module reaches it; the default handler would
+/// call `exit` instead.
+#[cfg(feature = "nitf")]
+unsafe extern "C" fn abort_on_libjpeg_error(cinfo: sys::j_common_ptr) {
+    let mut message = [0 as std::os::raw::c_char; 200]; // JMSG_LENGTH_MAX
+                                                        // SAFETY: libjpeg passes the object whose error manager raised the error;
+                                                        // `format_message` writes at most JMSG_LENGTH_MAX bytes, NUL-terminated.
+    unsafe {
+        if let Some(format) = (*(*cinfo).err).format_message {
+            format(cinfo, message.as_mut_ptr());
+        }
+        let text = CStr::from_ptr(message.as_ptr()).to_string_lossy();
+        eprintln!("libjpeg: fatal error during JPEG compression: {text}");
+    }
+    std::process::abort();
+}
+
+/// Compress one band of 8-bit samples (`width x height`, row-major) to a
+/// baseline JPEG stream coded with the given quantization and Huffman tables,
+/// with a restart interval of `restart_rows` MCU rows (0: none).
+///
+/// TurboJPEG derives its tables from a quality factor, so this drives the
+/// libjpeg API instead: its default parameters for a gray scale image, with the
+/// tables replaced before compression starts. The stream carries the tables
+/// (DQT and DHT segments) and a JFIF APP0 segment.
+#[cfg(feature = "nitf")]
+pub fn compress_gray_8bit_with_tables(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    tables: &GrayTables<'_>,
+    restart_rows: u16,
+) -> Result<Vec<u8>, CodecError> {
+    const JPEG_MAX_DIMENSION: usize = 65500;
+    if width == 0 || height == 0 || width > JPEG_MAX_DIMENSION || height > JPEG_MAX_DIMENSION {
+        return Err(CodecError::Encode(format!(
+            "JPEG dimensions {width}x{height} are outside 1-{JPEG_MAX_DIMENSION}"
+        )));
+    }
+    if src.len() != width * height {
+        return Err(CodecError::Encode(format!(
+            "Source buffer size {} doesn't match expected size {}",
+            src.len(),
+            width * height
+        )));
+    }
+    let huffman_ok = |(bits, vals): (&[u8; 16], &[u8])| {
+        bits.iter().map(|&b| b as usize).sum::<usize>() == vals.len() && vals.len() <= 256
+    };
+    if !huffman_ok(tables.dc) || !huffman_ok(tables.ac) || tables.quant_zigzag.contains(&0) {
+        return Err(CodecError::Encode(
+            "invalid JPEG table specification".into(),
+        ));
+    }
+
+    let mut out_ptr: *mut std::os::raw::c_uchar = ptr::null_mut();
+    let mut out_len: std::os::raw::c_ulong = 0;
+    // SAFETY: the structs are zero-initialised before jpeg_CreateCompress, as
+    // libjpeg expects, live until jpeg_destroy_compress, and are not moved in
+    // between. The table pointers jpeg_set_defaults allocates are checked
+    // before they are written. Each scanline pointer addresses `width` samples
+    // of `src`, which outlives the call. The output buffer libjpeg allocates is
+    // copied, then released with the `free` that tj3Free calls.
+    unsafe {
+        let mut err = std::mem::MaybeUninit::<sys::jpeg_error_mgr>::zeroed();
+        let mut cinfo = std::mem::MaybeUninit::<sys::jpeg_compress_struct>::zeroed();
+        let c = cinfo.as_mut_ptr();
+        (*c).err = sys::jpeg_std_error(err.as_mut_ptr());
+        (*(*c).err).error_exit = Some(abort_on_libjpeg_error);
+        sys::jpeg_CreateCompress(
+            c,
+            sys::JPEG_LIB_VERSION,
+            std::mem::size_of::<sys::jpeg_compress_struct>(),
+        );
+        sys::jpeg_mem_dest(c, &mut out_ptr, &mut out_len);
+        (*c).image_width = width as sys::JDIMENSION;
+        (*c).image_height = height as sys::JDIMENSION;
+        (*c).input_components = 1;
+        (*c).in_color_space = sys::JCS_GRAYSCALE;
+        sys::jpeg_set_defaults(c);
+        (*c).optimize_coding = 0;
+        (*c).restart_in_rows = restart_rows as std::os::raw::c_int;
+
+        let quant = (*c).quant_tbl_ptrs[0];
+        let dc = (*c).dc_huff_tbl_ptrs[0];
+        let ac = (*c).ac_huff_tbl_ptrs[0];
+        if quant.is_null() || dc.is_null() || ac.is_null() {
+            sys::jpeg_destroy_compress(c);
+            return Err(CodecError::Encode(
+                "libjpeg allocated no default tables".into(),
+            ));
+        }
+        for (k, &q) in tables.quant_zigzag.iter().enumerate() {
+            (*quant).quantval[ZIGZAG_TO_NATURAL[k]] = q as u16;
+        }
+        for (table, (bits, vals)) in [(dc, tables.dc), (ac, tables.ac)] {
+            let mut counts = [0u8; 17];
+            counts[1..].copy_from_slice(bits);
+            let mut symbols = [0u8; 256];
+            symbols[..vals.len()].copy_from_slice(vals);
+            (*table).bits = counts;
+            (*table).huffval = symbols;
+        }
+
+        sys::jpeg_start_compress(c, 1);
+        for row in src.chunks_exact(width) {
+            let mut line = row.as_ptr() as sys::JSAMPROW;
+            sys::jpeg_write_scanlines(c, &mut line, 1);
+        }
+        sys::jpeg_finish_compress(c);
+        sys::jpeg_destroy_compress(c);
+
+        if out_ptr.is_null() {
+            return Err(CodecError::Encode("libjpeg produced no output".into()));
+        }
+        let stream = std::slice::from_raw_parts(out_ptr, out_len as usize).to_vec();
+        sys::tj3Free(out_ptr.cast());
+        Ok(stream)
+    }
+}
+
 /// Decompress 8-bit JPEG data.
 ///
 /// # Arguments
@@ -1057,5 +1204,99 @@ mod tests {
             matches!(result, Err(CodecError::Decode(_))),
             "expected a decode error, got {result:?}"
         );
+    }
+
+    /// The marker segments of a stream up to its first scan header.
+    #[cfg(feature = "nitf")]
+    fn segments_before_scan(stream: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pos = 2;
+        loop {
+            let marker = stream[pos + 1];
+            let len = u16::from_be_bytes([stream[pos + 2], stream[pos + 3]]) as usize;
+            out.push((marker, stream[pos + 4..pos + 2 + len].to_vec()));
+            if marker == 0xDA {
+                return out;
+            }
+            pos += 2 + len;
+        }
+    }
+
+    #[cfg(feature = "nitf")]
+    #[test]
+    fn gray_stream_carries_the_given_tables() {
+        use crate::jpeg::comrat::*;
+        let (w, h) = (40, 24);
+        // A smooth ramp (no wrap-around edges), which even Q1 keeps close.
+        let src: Vec<u8> = (0..w * h)
+            .map(|i| ((i % w) * 3 + (i / w) * 2) as u8)
+            .collect();
+        let mut errors = Vec::new();
+        for (level, quant) in GRAY8_QUANT_TABLES.iter().enumerate() {
+            let tables = GrayTables {
+                quant_zigzag: quant,
+                dc: (&GRAY8_DC_BITS, &GRAY8_DC_HUFFVAL),
+                ac: (&GRAY8_AC_BITS, &GRAY8_AC_HUFFVAL),
+            };
+            let stream = compress_gray_8bit_with_tables(&src, w, h, &tables, 1).unwrap();
+            let segments = segments_before_scan(&stream);
+            let body = |m: u8| {
+                segments
+                    .iter()
+                    .filter(|(marker, _)| *marker == m)
+                    .map(|(_, b)| b.clone())
+                    .collect::<Vec<_>>()
+            };
+            // One 8-bit table 0 in zig-zag order (T.81 B.2.4.1).
+            let mut dqt = vec![0x00];
+            dqt.extend_from_slice(quant);
+            assert_eq!(body(0xDB), vec![dqt], "Q{}", level + 1);
+            // DC table 0 and AC table 0 of Appendix B.
+            let dht: Vec<u8> = body(0xC4).concat();
+            let mut want = vec![0x00];
+            want.extend_from_slice(&GRAY8_DC_BITS);
+            want.extend_from_slice(&GRAY8_DC_HUFFVAL);
+            want.push(0x10);
+            want.extend_from_slice(&GRAY8_AC_BITS);
+            want.extend_from_slice(&GRAY8_AC_HUFFVAL);
+            assert_eq!(dht, want);
+            // Baseline, one component, with a one-MCU-row restart interval.
+            assert_eq!(body(0xC0)[0][5], 1);
+            assert_eq!(body(0xDD), vec![vec![0, 5]]);
+
+            let decoded = decompress_8bit(&stream, w, h, 1).unwrap().pixels;
+            errors.push(
+                src.iter()
+                    .zip(&decoded)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap(),
+            );
+        }
+        // Q5 has the highest fidelity, Q1 the most compression (Appendix A §40.1).
+        assert!(
+            errors[4] <= 4 && errors[0] <= 32,
+            "errors Q1-Q5: {errors:?}"
+        );
+        assert!(errors[0] >= errors[4], "errors Q1-Q5: {errors:?}");
+    }
+
+    #[cfg(feature = "nitf")]
+    #[test]
+    fn gray_stream_rejects_bad_input() {
+        use crate::jpeg::comrat::*;
+        let tables = GrayTables {
+            quant_zigzag: &GRAY8_QUANT_TABLES[0],
+            dc: (&GRAY8_DC_BITS, &GRAY8_DC_HUFFVAL),
+            ac: (&GRAY8_AC_BITS, &GRAY8_AC_HUFFVAL),
+        };
+        assert!(compress_gray_8bit_with_tables(&[0; 15], 4, 4, &tables, 0).is_err());
+        assert!(compress_gray_8bit_with_tables(&[], 0, 0, &tables, 0).is_err());
+        assert!(compress_gray_8bit_with_tables(&vec![0; 65501], 65501, 1, &tables, 0).is_err());
+        let short = GrayTables {
+            dc: (&GRAY8_DC_BITS, &GRAY8_DC_HUFFVAL[..11]),
+            ..tables
+        };
+        assert!(compress_gray_8bit_with_tables(&[0; 16], 4, 4, &short, 0).is_err());
     }
 }

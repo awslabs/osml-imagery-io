@@ -249,6 +249,16 @@ fn sample_configs() -> Vec<CodecConfig> {
             block_height: 32,
             imode: InterleaveMode::P,
             color_space: JpegColor::YCbCr601,
+            default_tables: None,
+        })),
+        CodecConfig::new(Params::Jpeg(JpegParams {
+            bits_per_pixel: 8,
+            num_bands: 1,
+            block_width: 16,
+            block_height: 8,
+            imode: InterleaveMode::B,
+            color_space: JpegColor::Grayscale,
+            default_tables: Some(3),
         })),
         CodecConfig::new(Params::JbpRaw(JbpRawParams {
             nbpp: 12,
@@ -302,7 +312,7 @@ fn sample_configs() -> Vec<CodecConfig> {
 fn codec_config_round_trips_every_variant() {
     for config in sample_configs() {
         let token = config.to_bytes();
-        assert_eq!(&token[..5], b"OSCC\x01", "magic and version lead the token");
+        assert_eq!(&token[..5], b"OSCC\x02", "magic and version lead the token");
         assert_eq!(CodecConfig::from_bytes(&token).unwrap(), config);
     }
 }
@@ -316,12 +326,45 @@ fn codec_config_kinds() {
             CodecKind::J2k,
             CodecKind::J2k,
             CodecKind::Jpeg,
+            CodecKind::Jpeg,
             CodecKind::Uncompressed,
             CodecKind::Jpeg,
             CodecKind::Uncompressed,
             CodecKind::Uncompressed,
         ]
     );
+}
+
+#[test]
+fn version_1_jpeg_tokens_read_without_default_tables() {
+    // Version 1 laid the JPEG variant out without the default-table level.
+    let mut v1 = b"OSCC\x01\x02\x08".to_vec();
+    for n in [1u32, 16, 8] {
+        v1.extend_from_slice(&n.to_le_bytes());
+    }
+    v1.extend_from_slice(&[b'B', 0]);
+    let config = CodecConfig::from_bytes(&v1).unwrap();
+    let Params::Jpeg(p) = config.params() else {
+        panic!("not JPEG: {config:?}");
+    };
+    assert_eq!(p.default_tables, None);
+    assert_eq!(p.imode, InterleaveMode::B);
+    // The current version adds the optional level; levels outside 1-5 are malformed.
+    let mut v2 = v1.clone();
+    v2[4] = 2;
+    v2.extend_from_slice(&[1, 4]);
+    let Params::Jpeg(p) = CodecConfig::from_bytes(&v2).unwrap().params().clone() else {
+        unreachable!()
+    };
+    assert_eq!(p.default_tables, Some(4));
+    for bad in [0u8, 6] {
+        let mut t = v2.clone();
+        *t.last_mut().unwrap() = bad;
+        assert_eq!(
+            CodecConfig::from_bytes(&t).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
 }
 
 #[test]
@@ -351,7 +394,7 @@ fn codec_config_rejects_malformed_tokens() {
         ErrorKind::InvalidData
     );
     let mut future = token.clone();
-    future[4] = 2;
+    future[4] = 3;
     assert_eq!(
         CodecConfig::from_bytes(&future).unwrap_err().kind(),
         ErrorKind::Unsupported
@@ -368,17 +411,25 @@ fn codec_config_rejects_malformed_tokens() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// Arbitrary bytes never panic, and anything that parses re-serializes to itself.
+    /// Arbitrary bytes never panic; a current-version token that parses
+    /// re-serializes to itself, and a version 1 token to one that parses back
+    /// to the same configuration.
     #[test]
     fn codec_config_from_arbitrary_bytes(
+        version in 1u8..3,
         tag in 0u8..7,
         body in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
-        let mut token = b"OSCC\x01".to_vec();
+        let mut token = b"OSCC".to_vec();
+        token.push(version);
         token.push(tag);
         token.extend_from_slice(&body);
         if let Ok(config) = CodecConfig::from_bytes(&token) {
-            prop_assert_eq!(&config.to_bytes()[..], &token[..]);
+            let again = config.to_bytes();
+            if version == 2 {
+                prop_assert_eq!(&again[..], &token[..]);
+            }
+            prop_assert_eq!(CodecConfig::from_bytes(&again).unwrap(), config);
         }
     }
 

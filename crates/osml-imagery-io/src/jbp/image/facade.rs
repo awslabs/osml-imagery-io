@@ -222,7 +222,7 @@ impl<'a> ImageSubheaderFacade<'a> {
     ///
     /// This field is only present when IC is not NC or NM.
     /// Returns `None` if the field is not present.
-    #[cfg(feature = "jpeg2000")]
+    #[cfg(any(feature = "jpeg2000", feature = "jpeg"))]
     pub fn comrat(&self) -> Result<Option<String>, CodecError> {
         if self.accessor.has("COMRAT") {
             Ok(Some(self.get_str_field("COMRAT")?))

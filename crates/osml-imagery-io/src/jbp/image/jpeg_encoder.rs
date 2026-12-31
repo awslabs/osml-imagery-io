@@ -31,8 +31,7 @@ use crate::jbp::image::types::InterleaveMode;
 
 use crate::jbp::image::jpeg_decoder::JpegColorSpace;
 
-#[cfg(feature = "jpeg")]
-use crate::jpeg::JpegComrat;
+use crate::jpeg::comrat::JpegTables;
 
 #[cfg(feature = "jpeg")]
 use super::jpeg_scans::{merge_band_streams, with_nitf_app6, NitfApp6};
@@ -107,8 +106,8 @@ pub struct JpegBlockEncoder {
     imode: InterleaveMode,
     /// Color space
     color_space: JpegColorSpace,
-    /// JPEG quality (1-100)
-    quality: u8,
+    /// The quantization and Huffman tables of the streams
+    tables: JpegTables,
     /// The image the blocks belong to, for each stream's APP6 segment
     image: JpegImageInfo,
 }
@@ -144,10 +143,10 @@ impl JpegBlockEncoder {
         self.color_space
     }
 
-    /// Get the quality setting.
+    /// Get the tables the streams are coded with.
     #[cfg(test)]
-    pub fn quality(&self) -> u8 {
-        self.quality
+    pub fn tables(&self) -> JpegTables {
+        self.tables
     }
 
     /// Create a new JPEG block encoder.
@@ -224,7 +223,7 @@ impl JpegBlockEncoder {
             block_height,
             imode,
             color_space,
-            quality,
+            tables: JpegTables::Quality(quality),
             image: JpegImageInfo {
                 imode,
                 blocks_per_row: 1,
@@ -234,6 +233,46 @@ impl JpegBlockEncoder {
                 abpp: bits_per_pixel,
             },
         })
+    }
+
+    /// Codes the streams with `tables` instead of libjpeg's at the quality
+    /// given to [`Self::new`]. The MIL-STD-188-198A default tables are for
+    /// 8-bit gray scale only (Appendix A §40.2, Appendix B §40.1.2).
+    pub fn with_tables(mut self, tables: JpegTables) -> Result<Self, CodecError> {
+        match tables {
+            JpegTables::Default(level) => {
+                if !(1..=5).contains(&level) {
+                    return Err(CodecError::InvalidFormat(format!(
+                        "default JPEG table quality level must be 1-5, got {level}"
+                    )));
+                }
+                if self.bits_per_pixel != 8 || self.color_space != JpegColorSpace::Grayscale {
+                    return Err(CodecError::Unsupported(
+                        "MIL-STD-188-198A defines default JPEG tables for 8-bit gray scale \
+                         imagery only"
+                            .into(),
+                    ));
+                }
+            }
+            JpegTables::Quality(quality) => {
+                if quality == 0 || quality > 100 {
+                    return Err(CodecError::InvalidFormat(format!(
+                        "Quality must be 1-100, got {quality}"
+                    )));
+                }
+            }
+        }
+        self.tables = tables;
+        Ok(self)
+    }
+
+    /// The libjpeg quality factor of streams not coded with default tables.
+    #[cfg(feature = "jpeg")]
+    fn quality(&self) -> u8 {
+        match self.tables {
+            JpegTables::Quality(q) => q,
+            JpegTables::Default(_) => crate::jpeg::comrat::DEFAULT_JPEG_QUALITY,
+        }
     }
 
     /// Sets the image the encoded blocks belong to (by default a one-block
@@ -255,6 +294,10 @@ impl JpegBlockEncoder {
             image_bits: self.image.abpp,
             stream_color,
             stream_bits: self.bits_per_pixel,
+            quality: match self.tables {
+                JpegTables::Default(level) => level,
+                JpegTables::Quality(_) => 0,
+            },
         }
     }
 
@@ -318,7 +361,7 @@ impl JpegBlockEncoder {
                     self.block_width,
                     self.block_height,
                     3,
-                    self.quality,
+                    self.quality(),
                     RESTART_ROWS,
                 )?;
                 with_nitf_app6(&stream, &self.app6(2))
@@ -331,7 +374,7 @@ impl JpegBlockEncoder {
                     &interleaved,
                     self.block_width,
                     self.block_height,
-                    self.quality,
+                    self.quality(),
                     RESTART_ROWS,
                 )?;
                 with_nitf_app6(&stream, &self.app6(1))
@@ -370,14 +413,32 @@ impl JpegBlockEncoder {
                     .into(),
             ));
         }
-        crate::jpeg::ffi::compress_8bit_with_restarts(
-            band,
-            self.block_width,
-            self.block_height,
-            1,
-            self.quality,
-            RESTART_ROWS,
-        )
+        use crate::jpeg::comrat as tables;
+        use crate::jpeg::ffi;
+        match self.tables {
+            // The tables of Table A-I level `level` and Appendix B. They are not
+            // placed in the stream (MIL-STD-188-198A §5.2.2.4.1, §5.2.2.5.1.8):
+            // `with_nitf_app6` removes them, as the APP6 quality is `level`.
+            JpegTables::Default(level) => ffi::compress_gray_8bit_with_tables(
+                band,
+                self.block_width,
+                self.block_height,
+                &ffi::GrayTables {
+                    quant_zigzag: &tables::GRAY8_QUANT_TABLES[level as usize - 1],
+                    dc: (&tables::GRAY8_DC_BITS, &tables::GRAY8_DC_HUFFVAL),
+                    ac: (&tables::GRAY8_AC_BITS, &tables::GRAY8_AC_HUFFVAL),
+                },
+                RESTART_ROWS,
+            ),
+            JpegTables::Quality(quality) => ffi::compress_8bit_with_restarts(
+                band,
+                self.block_width,
+                self.block_height,
+                1,
+                quality,
+                RESTART_ROWS,
+            ),
+        }
     }
 
     /// Encode a block to JPEG format (stub when libjpeg-turbo is not available).
@@ -483,7 +544,9 @@ impl JpegNitfBlockEncoder {
     /// * `imode` - Interleave mode
     /// * `nppbh` - Block width in pixels
     /// * `nppbv` - Block height in pixels
-    /// * `comrat` - Optional COMRAT string for quality
+    /// * `tables` - The tables the streams are coded with (see
+    ///   [`JpegComrat::for_write`](crate::jpeg::comrat::JpegComrat::for_write)); by
+    ///   default libjpeg's at the default quality
     /// * `image` - The image the blocks belong to; by default this encoder's
     ///   own image, IMODE, and block grid
     ///
@@ -503,7 +566,7 @@ impl JpegNitfBlockEncoder {
         imode: InterleaveMode,
         nppbh: u32,
         nppbv: u32,
-        comrat: Option<&str>,
+        tables: Option<JpegTables>,
         image: Option<&JpegImageInfo>,
     ) -> Result<Self, CodecError> {
         let ic_trimmed = ic.trim().to_string();
@@ -515,12 +578,6 @@ impl JpegNitfBlockEncoder {
                 ncols, nrows
             )));
         }
-
-        // Parse COMRAT to get quality
-        let quality = match comrat {
-            Some(c) => JpegComrat::parse(c)?.quality(),
-            None => JpegComrat::default().quality(),
-        };
 
         let color_space = layout_color_space(nbands, imode, image)?;
 
@@ -536,8 +593,11 @@ impl JpegNitfBlockEncoder {
             nppbv as usize,
             imode,
             color_space,
-            quality,
-        )?;
+            crate::jpeg::comrat::DEFAULT_JPEG_QUALITY,
+        )?
+        .with_tables(tables.unwrap_or(JpegTables::Quality(
+            crate::jpeg::comrat::DEFAULT_JPEG_QUALITY,
+        )))?;
         let image = image.copied().unwrap_or(JpegImageInfo {
             blocks_per_row: nbpr,
             blocks_per_column: nbpc,
@@ -818,7 +878,7 @@ mod tests {
         assert_eq!(encoder.bits_per_pixel(), 8);
         assert_eq!(encoder.num_bands(), 1);
         assert_eq!(encoder.block_dimensions(), (64, 64));
-        assert_eq!(encoder.quality(), 75);
+        assert_eq!(encoder.tables(), JpegTables::Quality(75));
     }
 
     #[test]
@@ -1315,7 +1375,7 @@ mod tests {
                 InterleaveMode::S,
                 block,
                 block,
-                Some("90.0"),
+                Some(JpegTables::Quality(90)),
                 None,
             )
             .unwrap();
@@ -1463,6 +1523,102 @@ mod tests {
             assert!(!JpegImageInfo::new(InterleaveMode::S, 3, "MULTI", 8, 1, 1).rgb);
             assert!(JpegImageInfo::new(InterleaveMode::B, 3, "MULTI", 8, 1, 1).rgb);
             assert!(!JpegImageInfo::new(InterleaveMode::B, 1, "MONO", 8, 1, 1).rgb);
+        }
+
+        #[test]
+        fn test_default_tables_code_and_record_the_quality_level() {
+            // MIL-STD-188-198A Appendix A Table A-I and Appendix B: a gray
+            // scale stream coded with default tables does not carry them
+            // (§5.2.2.4.1, §5.2.2.5.1.8), and its APP6 quality field names
+            // the level (Table XV) so a decoder can supply them.
+            use crate::jbp::image::jpeg_scans::{with_default_tables, DefaultTables, MarkerLayout};
+            for level in 1..=5u8 {
+                let mut encoder = JpegNitfBlockEncoder::new(
+                    "C3",
+                    24,
+                    40,
+                    1,
+                    8,
+                    InterleaveMode::B,
+                    40,
+                    24,
+                    Some(JpegTables::Default(level)),
+                    None,
+                )
+                .unwrap();
+                // A smooth ramp, which even Q1 keeps close.
+                let src: Vec<u8> = (0..40 * 24)
+                    .map(|i| ((i % 40) * 3 + (i / 40) * 2) as u8)
+                    .collect();
+                encoder.encode_block(0, 0, &src, [1, 24, 40]).unwrap();
+                let data = Box::new(encoder).finalize().unwrap();
+                let app6 = check_markers(&data, 5, 1);
+                assert_eq!(app6_fields(&app6), (b'B', 1, 1, 0, 8, 1, level, 0, 8));
+                let layout = MarkerLayout::of(&data);
+                assert!(layout.body(0xDB).is_none(), "Q{level}: DQT in the stream");
+                assert!(layout.body(0xC4).is_none(), "Q{level}: DHT in the stream");
+                assert!(decompress_8bit(&data, 40, 24, 1).is_err());
+                let tables = DefaultTables::gray8(level);
+                let decoded = decompress_8bit(&with_default_tables(&data, &tables), 40, 24, 1)
+                    .unwrap()
+                    .pixels;
+                // The level's tables coded it: the same pixels as libjpeg
+                // coding with them directly.
+                let direct = crate::jpeg::ffi::compress_gray_8bit_with_tables(
+                    &src,
+                    40,
+                    24,
+                    &crate::jpeg::ffi::GrayTables {
+                        quant_zigzag: tables.quant_zigzag,
+                        dc: tables.dc,
+                        ac: tables.ac,
+                    },
+                    0,
+                )
+                .unwrap();
+                assert_eq!(decoded, decompress_8bit(&direct, 40, 24, 1).unwrap().pixels);
+                let worst = src.iter().zip(&decoded).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst.unwrap() <= 32, "Q{level}: error {worst:?}");
+            }
+            // libjpeg's tables at a quality factor: APP6 quality 0.
+            let data = encode_grid(1, InterleaveMode::B);
+            let app6 = check_markers(streams(&data)[0], 5, 1);
+            assert_eq!(app6_fields(&app6).6, 0);
+        }
+
+        #[test]
+        fn test_default_tables_are_for_8bit_gray_scale_only() {
+            let gray = || {
+                JpegBlockEncoder::new(8, 1, 8, 8, InterleaveMode::B, JpegColorSpace::Grayscale, 75)
+                    .unwrap()
+            };
+            assert_eq!(
+                gray().with_tables(JpegTables::Default(3)).unwrap().tables(),
+                JpegTables::Default(3)
+            );
+            for level in [0, 6] {
+                assert!(gray().with_tables(JpegTables::Default(level)).is_err());
+            }
+            for quality in [0, 101] {
+                assert!(gray().with_tables(JpegTables::Quality(quality)).is_err());
+            }
+            let rgb = JpegBlockEncoder::new(8, 3, 8, 8, InterleaveMode::P, JpegColorSpace::Rgb, 75)
+                .unwrap();
+            assert!(matches!(
+                rgb.with_tables(JpegTables::Default(3)),
+                Err(CodecError::Unsupported(_))
+            ));
+            let twelve = JpegBlockEncoder::new(
+                12,
+                1,
+                8,
+                8,
+                InterleaveMode::B,
+                JpegColorSpace::Grayscale,
+                75,
+            )
+            .unwrap();
+            assert!(twelve.with_tables(JpegTables::Default(3)).is_err());
         }
 
         /// The frame components (Ci, HiVi, Tqi) and every scan's component

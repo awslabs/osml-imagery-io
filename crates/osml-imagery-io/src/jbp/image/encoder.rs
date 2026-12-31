@@ -18,6 +18,7 @@
 use crate::error::CodecError;
 use crate::jbp::image::nc_encoder::UncompressedBlockEncoder;
 use crate::jbp::image::types::InterleaveMode;
+use crate::jpeg::comrat::JpegTables;
 
 #[cfg(feature = "jpeg2000")]
 use crate::j2k::J2KEncodingHints;
@@ -130,7 +131,8 @@ pub trait BlockEncoder: Send + Sync {
 /// * `nppbh` - Block width in pixels
 /// * `nppbv` - Block height in pixels
 /// * `j2k_hints` - Optional JPEG 2000 encoding hints (required for C8/CD)
-/// * `jpeg_comrat` - Optional JPEG COMRAT string for quality (for C3/M3/I1)
+/// * `jpeg_tables` - The tables of the JPEG streams (for C3/M3/I1; by
+///   default libjpeg's at the default quality)
 /// * `jpeg_image` - The image the JPEG blocks belong to, recorded in each
 ///   stream's APP6 segment (for C3/M3/I1; by default the encoder's own image)
 ///
@@ -161,8 +163,8 @@ pub fn create_block_encoder(
     nppbv: u32,
     #[cfg(feature = "jpeg2000")] j2k_hints: Option<&J2KEncodingHints>,
     #[cfg(not(feature = "jpeg2000"))] _j2k_hints: Option<&()>,
-    #[cfg(feature = "jpeg")] jpeg_comrat: Option<&str>,
-    #[cfg(not(feature = "jpeg"))] _jpeg_comrat: Option<&str>,
+    #[cfg(feature = "jpeg")] jpeg_tables: Option<JpegTables>,
+    #[cfg(not(feature = "jpeg"))] _jpeg_tables: Option<JpegTables>,
     #[cfg(feature = "jpeg")] jpeg_image: Option<&JpegImageInfo>,
     #[cfg(not(feature = "jpeg"))] _jpeg_image: Option<&()>,
 ) -> Result<Box<dyn BlockEncoder>, CodecError> {
@@ -181,7 +183,7 @@ pub fn create_block_encoder(
                 imode,
                 nppbh,
                 nppbv,
-                jpeg_comrat,
+                jpeg_tables,
                 jpeg_image,
             )?;
             Ok(Box::new(encoder))
@@ -198,7 +200,7 @@ pub fn create_block_encoder(
                 imode,
                 nppbh,
                 nppbv,
-                jpeg_comrat,
+                jpeg_tables,
                 jpeg_image,
             )?;
             Ok(Box::new(encoder))
@@ -480,7 +482,7 @@ mod tests {
                 32,
                 32,
                 None,
-                Some("75.0"),
+                Some(JpegTables::Quality(75)),
                 None,
             );
             assert!(result.is_ok());
@@ -501,7 +503,7 @@ mod tests {
                 32,
                 32,
                 None,
-                None, // Default quality
+                None, // Default tables
                 None,
             );
             assert!(result.is_ok());

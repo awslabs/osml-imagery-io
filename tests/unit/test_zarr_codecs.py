@@ -179,6 +179,36 @@ class TestCodecConfigRoundTrip:
         d = codec.to_dict()
         codec2 = JpegCodec.from_dict(d)
         assert codec2.to_dict() == d
+        assert "default_tables" not in d["configuration"]
+
+    def test_jpeg_round_trip_with_default_tables(self):
+        """JpegCodec keeps the default-table level through both serializations."""
+        codec = JpegCodec(
+            bits_per_pixel=8,
+            num_bands=1,
+            block_width=32,
+            block_height=32,
+            imode="B",
+            color_space="MONO",
+            default_tables=3,
+        )
+        d = codec.to_dict()
+        assert d["configuration"]["default_tables"] == 3
+        assert JpegCodec.from_dict(d) == codec
+        assert JpegCodec.from_config(codec.get_config()) == codec
+
+    def test_decode_jpeg_rejects_a_bad_default_table_level(self):
+        with pytest.raises(ValueError):
+            decode_jpeg(
+                b"\xff\xd8\xff\xd9",
+                bits_per_pixel=8,
+                num_bands=1,
+                block_width=8,
+                block_height=8,
+                imode="B",
+                color_space="MONO",
+                default_tables=6,
+            )
 
     def test_jbp_block_round_trip(self):
         """JbpBlockCodec round-trip."""

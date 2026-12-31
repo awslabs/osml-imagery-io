@@ -536,9 +536,11 @@ def _apply_nitf_defaults(
             if quality is not None:
                 metadata["COMRAT"] = f"N{quality:05.1f}"
         elif comp_lower in ("jpeg", "c3"):
+            # COMRAT is the JBP XX.Y table code, which the writer fills in;
+            # the quality factor is a separate hint.
             metadata["IC"] = "C3"
             if quality is not None:
-                metadata["COMRAT"] = f"{quality:04.1f}"
+                metadata["JPEG_QUALITY"] = str(int(quality))
         elif comp_lower in ("none", "nc"):
             metadata["IC"] = "NC"
         else:

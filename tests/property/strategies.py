@@ -899,18 +899,19 @@ def jpeg_quality() -> st.SearchStrategy[int]:
 
 
 def jpeg_comrat() -> st.SearchStrategy[str]:
-    """Strategy for JPEG COMRAT values.
+    """Strategy for JPEG DCT COMRAT values.
 
-    COMRAT for JPEG uses format "nn.n" representing quality 00.0 to 99.9.
-    Higher values = higher quality.
+    COMRAT for JPEG DCT is the ``XX.Y`` code of JBP Table 5.13-6: ``XX`` is
+    the image data type (00-04) and ``Y`` the default-table quality level
+    1-5, or 0 for custom tables. It is not a quality factor; the writer takes
+    that from the ``JPEG_QUALITY`` hint.
 
     Returns:
-        Strategy producing valid JPEG COMRAT strings.
+        Strategy producing legal JPEG DCT COMRAT strings.
     """
-    # Generate quality values that map to good compression quality
-    return st.integers(min_value=50, max_value=95).map(
-        lambda q: f"{q:02d}.0"
-    )
+    return st.tuples(
+        st.integers(min_value=0, max_value=4), st.integers(min_value=0, max_value=5)
+    ).map(lambda t: f"{t[0]:02d}.{t[1]}")
 
 
 def i1_image_dimensions() -> st.SearchStrategy[Tuple[int, int]]:

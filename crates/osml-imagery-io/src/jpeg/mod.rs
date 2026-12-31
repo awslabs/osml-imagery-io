@@ -8,7 +8,8 @@
 //!
 //! The module uses FFI bindings to libjpeg-turbo for high-performance JPEG
 //! encoding and decoding. The turbojpeg API is used for 8-bit images, while
-//! the lower-level libjpeg API is used for 12-bit extended JPEG support.
+//! the lower-level libjpeg API is used for 12-bit extended JPEG support and
+//! for 8-bit streams coded with given tables (the NITF default tables).
 //!
 //! # Feature Flags
 //!
@@ -21,13 +22,14 @@
 pub mod comrat;
 
 // Standalone reader/writer components
+#[cfg(feature = "jpeg")]
 pub(crate) mod image;
+#[cfg(feature = "jpeg")]
 pub(crate) mod metadata;
+#[cfg(feature = "jpeg")]
 pub(crate) mod reader;
+#[cfg(feature = "jpeg")]
 pub(crate) mod writer;
-
-#[cfg(feature = "nitf")]
-pub use comrat::JpegComrat;
 
 // Standalone reader/writer types
 #[cfg(feature = "jpeg")]

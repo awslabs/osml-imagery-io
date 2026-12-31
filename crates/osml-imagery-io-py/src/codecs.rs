@@ -67,9 +67,17 @@ pub fn decode_jpeg2000(
 /// :param block_height: Block height in pixels.
 /// :param imode: Interleave mode string ("B", "P", "R", or "S").
 /// :param color_space: Color space string ("MONO", "RGB", or "YCbCr601").
+/// :param default_tables: MIL-STD-188-198A default-table quality level 1-5
+///     (the image's COMRAT ``00.Y``) supplied to a stream that leaves its
+///     tables out, or ``None`` (default).
 /// :returns: NumPy ndarray with shape (num_bands, block_height, block_width).
 /// :raises ValueError: If parameters are invalid or decoding fails.
 #[pyfunction]
+#[pyo3(signature = (
+    data, bits_per_pixel, num_bands, block_width, block_height, imode, color_space,
+    default_tables=None
+))]
+#[allow(clippy::too_many_arguments)]
 pub fn decode_jpeg(
     py: Python<'_>,
     data: &[u8],
@@ -79,6 +87,7 @@ pub fn decode_jpeg(
     block_height: u32,
     imode: &str,
     color_space: &str,
+    default_tables: Option<u8>,
 ) -> PyResult<Py<PyAny>> {
     let config = legacy::jpeg(
         bits_per_pixel,
@@ -87,6 +96,7 @@ pub fn decode_jpeg(
         block_height,
         imode,
         color_space,
+        default_tables,
     )
     .map_err(value_error)?;
     let tensor = decode(py, config, data).map_err(value_error)?;

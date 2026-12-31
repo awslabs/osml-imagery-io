@@ -388,7 +388,7 @@ class TestEndToEndNitfJpeg:
 
         path = _write_nitf(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "C3", "COMRAT": "75.0"},
+            metadata_hints={"IC": "C3", "JPEG_QUALITY": "75"},
             block_width=block_size, block_height=block_size,
         )
         try:

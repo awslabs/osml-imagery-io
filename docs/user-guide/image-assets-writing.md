@@ -549,7 +549,8 @@ downsampled JPEG with a 2048×2048 dimension limit.
 | NPPBH | 1–8192 | Pixels per block horizontal |
 | NPPBV | 1–8192 | Pixels per block vertical |
 | NBPP | `8` | Number of bits per pixel. Must be 8 (8-bit pixels only) for JPEG DCT |
-| COMRAT | `00.0`–`99.9` | Quality factor (default: 75.0) |
+| COMRAT | `XX.Y` | Table code (JBP Table 5.13-6), below. Not a quality factor |
+| JPEG_QUALITY | `1`–`100` | Encoder quality factor for streams not coded with default tables (default 75). An integer or a string holding one; values outside the range are clamped. Not written to the file |
 
 The image data is laid out as MIL-STD-188-198A §4.15 and §5.2.3.3 define it. A JPEG
 frame holds one or three components, so the IMODE limits the band count:
@@ -576,6 +577,33 @@ image keeps its metadata, so a copy of an `IREP=RGB` image stays RGB-coded. With
 `IMODE=B` the three bands are always coded directly as RGB (Table VII), and `IREP` is
 `RGB`.
 
+`COMRAT` is the code JBP Table 5.13-6 defines for JPEG DCT, `XX.Y`: `XX` is the image
+data type (`00` general purpose, `01` VIS, `02` IR, `03` SAR, `04` downsampled JPEG) and
+`Y` is the quality level 1–5 of the default quantization tables the streams are coded
+with, or `0` for custom tables that the streams carry. MIL-STD-188-198A defines default
+tables only for 8-bit single-band imagery of data type `00` (Appendix A Table A-I, levels
+Q1 to Q5, Q5 the highest fidelity; Huffman tables of Appendix B). The writer resolves
+`COMRAT` and `JPEG_QUALITY` like this:
+
+| Metadata `COMRAT` | Image | Streams coded with | Written `COMRAT` |
+|-------------------|-------|--------------------|------------------|
+| `00.1`–`00.5` | 8-bit, one band | Table A-I level `Y`, Appendix B Huffman tables; `JPEG_QUALITY` is ignored | as given |
+| `00.1`–`00.5` | any other | libjpeg's tables at `JPEG_QUALITY` | `00.0` |
+| `XX.Y`, `XX` `01`–`04` | any | libjpeg's tables at `JPEG_QUALITY` (no default tables are defined) | `XX.0` |
+| `XX.0` | any | libjpeg's tables at `JPEG_QUALITY` | as given |
+| not set, or not a legal `XX.Y` code (e.g. `----`, `75.0`) | any | libjpeg's tables at `JPEG_QUALITY` | `00.0` |
+
+The written `COMRAT` is always a legal `XX.Y` code. Streams coded with default tables
+carry no tables: MIL-STD-188-198A §5.2.2.4.1 and §5.2.2.5.1.8 leave the default
+quantization and Huffman tables out of the compressed data (no DQT or DHT segment), and
+the APP6 segment records the level. A generic JPEG decoder cannot read such a stream on
+its own; it needs the Table A-I and Appendix B tables supplied. This library supplies them
+from the image's `COMRAT` on every read path (`get_block`, `read_window`, `imread`,
+`tiles`, and the codec configuration that `decode_tile` and the Zarr codecs use) for every
+table a stream leaves out; a table the stream carries takes precedence (§5.2.5.1,
+§5.2.5.2). Copying a NITF image keeps its `COMRAT`, so a copy of a `00.0` image is coded
+at `JPEG_QUALITY`, and a copy of a `00.3` single-band image with Table A-I level Q3. `imsave(..., compression="jpeg", quality=q)` sets `JPEG_QUALITY`.
+
 Every JPEG stream starts with the NITF application data segment (APP6, MIL-STD-188-198A
 §5.2.3.3.5.5.1, Table XV), which records the IMODE, the block grid, and the original and
 coded colour space and precision, and carries no other application segment (no JFIF APP0).
@@ -593,13 +621,16 @@ first (MIL-STD-188-198A §5.2.3.3.2.2, JBP §5.13.4.6). On read, each band is de
 from its own record, and a band whose record marks it absent is filled.
 
 ```python
-# JPEG at quality 85
+# JPEG at quality 85 (written COMRAT: 00.0, general purpose, custom tables)
 metadata = BufferedMetadataProvider()
 metadata["IC"] = "C3"
 metadata["IMODE"] = "B"
-metadata["COMRAT"] = "85.0"
+metadata["JPEG_QUALITY"] = "85"
 metadata["NPPBH"] = "256"
 metadata["NPPBV"] = "256"
+
+# An 8-bit single-band image with the MIL-STD-188-198A default tables, level Q4
+metadata["COMRAT"] = "00.4"
 ```
 
 ### GeoTIFF

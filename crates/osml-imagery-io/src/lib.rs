@@ -25,7 +25,9 @@ pub(crate) mod j2k;
 // Always compiled: without `nitf`, only the NITF value types (IMODE, PVTYPE,
 // PJUST) and text encoding that other modules share remain.
 pub(crate) mod jbp;
-#[cfg(feature = "jpeg")]
+// Without `jpeg`, only the COMRAT vocabulary and default tables the NITF
+// writer records remain (`comrat`, under `nitf`).
+#[cfg(any(feature = "jpeg", feature = "nitf"))]
 pub(crate) mod jpeg;
 pub(crate) mod owned_buffer;
 #[cfg(feature = "nitf")]

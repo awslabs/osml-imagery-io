@@ -34,7 +34,9 @@ use crate::tensor::{resolve_bands, DlTensor};
 use crate::types::PixelType;
 
 #[cfg(feature = "jpeg")]
-use super::jpeg_scans::{split_component_scans, with_colour_transform};
+use super::jpeg_scans::{
+    split_component_scans, with_colour_transform, with_default_tables, DefaultTables,
+};
 
 /// Color space for JPEG decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,9 @@ pub struct JpegBlockDecoder {
     imode: InterleaveMode,
     /// Color space
     color_space: JpegColorSpace,
+    /// The MIL-STD-188-198A default-table quality level (1-5) the image's
+    /// COMRAT selects, for streams that leave the tables out
+    default_tables: Option<u8>,
 }
 
 impl JpegBlockDecoder {
@@ -173,7 +178,17 @@ impl JpegBlockDecoder {
             block_height,
             imode,
             color_space,
+            default_tables: None,
         })
+    }
+
+    /// Supplies the MIL-STD-188-198A default tables of quality level `level`
+    /// (1-5, 8-bit gray scale, data type 0) to streams that do not define the
+    /// tables they use (§5.2.5.1, §5.2.5.2). `None`, or a level outside 1-5,
+    /// supplies none.
+    pub fn with_default_tables(mut self, level: Option<u8>) -> Self {
+        self.default_tables = level.filter(|l| (1..=5).contains(l));
+        self
     }
 
     /// Get the color space.
@@ -261,6 +276,12 @@ impl JpegBlockDecoder {
         use crate::jpeg::ffi;
 
         if self.bits_per_pixel == 8 {
+            if let Some(level) = self.default_tables {
+                let stream = with_default_tables(jpeg_data, &DefaultTables::gray8(level));
+                let decoded =
+                    ffi::decompress_8bit(&stream, self.block_width, self.block_height, 1)?;
+                return Ok(decoded.pixels);
+            }
             Ok(ffi::decompress_8bit(jpeg_data, self.block_width, self.block_height, 1)?.pixels)
         } else {
             ffi::decompress_12bit(jpeg_data, self.block_width, self.block_height)
@@ -399,6 +420,14 @@ impl JpegNitfBlockDecoder {
         // Determine color space from IREP
         let color_space = JpegColorSpace::from_irep(irep, nbands as usize);
 
+        // The default tables COMRAT selects, for streams that leave them out
+        // (JBP Table 5.13-6; MIL-STD-188-198A §5.2.5.1).
+        let default_tables = subheader
+            .comrat()?
+            .as_deref()
+            .and_then(crate::jpeg::comrat::JpegComrat::parse)
+            .and_then(|c| c.default_tables(nbands, nbpp as u32));
+
         // Create the underlying JPEG decoder
         let jpeg_decoder = JpegBlockDecoder::new(
             nbpp,
@@ -407,7 +436,8 @@ impl JpegNitfBlockDecoder {
             nppbv as usize,
             imode,
             color_space,
-        )?;
+        )?
+        .with_default_tables(default_tables);
 
         Ok(Self {
             image_data,
@@ -804,6 +834,7 @@ impl BlockDecoder for JpegNitfBlockDecoder {
                 JpegColorSpace::Rgb => JpegColor::Rgb,
                 JpegColorSpace::YCbCr601 => JpegColor::YCbCr601,
             },
+            default_tables: self.jpeg_decoder.default_tables,
         })))
     }
 }
@@ -836,7 +867,8 @@ pub(crate) fn decode_jpeg_chunk(p: &JpegParams, bytes: &[u8]) -> Result<DlTensor
         p.imode,
         color_space,
     )
-    .map_err(|e| CodecError::InvalidInput(e.to_string()))?;
+    .map_err(|e| CodecError::InvalidInput(e.to_string()))?
+    .with_default_tables(p.default_tables);
     let (num_bands, decoded) = if p.imode == InterleaveMode::S && p.num_bands > 1 {
         let mut streams = Vec::new();
         let mut rest = bytes;
@@ -1457,6 +1489,11 @@ mod tests {
         use crate::parser::StructureRegistry;
 
         fn create_c3_image_subheader() -> Vec<u8> {
+            create_c3_image_subheader_with(b"00.0")
+        }
+
+        /// A 64 x 64 single-block 8-bit MONO C3 image subheader with `comrat`.
+        fn create_c3_image_subheader_with(comrat: &[u8; 4]) -> Vec<u8> {
             let mut data = Vec::new();
 
             // IM (2)
@@ -1513,7 +1550,7 @@ mod tests {
             // IC (2) - JPEG DCT
             data.extend_from_slice(b"C3");
             // COMRAT (4) - required when IC != NC/NM
-            data.extend_from_slice(b"00.0");
+            data.extend_from_slice(comrat);
             // NBANDS (1)
             data.push(b'1');
             // Band info: IREPBAND(2) ISUBCAT(6) IFC(1) IMFLT(3) NLUTS(1)
@@ -1603,6 +1640,80 @@ mod tests {
             // exceeded the segment length.
             let log = log.lock().unwrap();
             assert!(log.iter().all(|&(_, len)| len <= jpeg.len()));
+        }
+
+        #[test]
+        fn test_streams_without_tables_decode_with_the_comrat_defaults() {
+            // MIL-STD-188-198A §5.2.2.4.1, §5.2.5.1, §5.2.5.2: a stream coded
+            // with the default tables may leave them out; COMRAT 00.Y names the
+            // quantization table and Appendix B gives the Huffman tables.
+            use crate::jbp::image::jpeg_scans::without_tables;
+            use crate::jpeg::comrat::*;
+            use crate::jpeg::ffi::{compress_gray_8bit_with_tables, decompress_8bit, GrayTables};
+
+            let src: Vec<u8> = (0..64 * 64)
+                .map(|i| ((i % 64) * 2 + i / 64) as u8)
+                .collect();
+            let registry = StructureRegistry::new();
+            for level in 1..=5u8 {
+                let tables = GrayTables {
+                    quant_zigzag: &GRAY8_QUANT_TABLES[level as usize - 1],
+                    dc: (&GRAY8_DC_BITS, &GRAY8_DC_HUFFVAL),
+                    ac: (&GRAY8_AC_BITS, &GRAY8_AC_HUFFVAL),
+                };
+                let full = compress_gray_8bit_with_tables(&src, 64, 64, &tables, 1).unwrap();
+                let want = decompress_8bit(&full, 64, 64, 1).unwrap().pixels;
+                let bare = without_tables(&full);
+
+                let comrat = format!("00.{level}");
+                let subheader =
+                    create_c3_image_subheader_with(comrat.as_bytes().try_into().unwrap());
+                let facade =
+                    ImageSubheaderFacade::from_bytes(&subheader, &registry, NitfFormat::Nitf21)
+                        .unwrap();
+                let decoder =
+                    JpegNitfBlockDecoder::new(&facade, OwnedBuffer::from_vec(bare.clone()))
+                        .unwrap();
+                let (got, _) = decoder
+                    .decode_block(0, 0, 0, None)
+                    .unwrap()
+                    .into_test_parts();
+                assert_eq!(got, want, "COMRAT {comrat}");
+
+                // The codec configuration carries the level, so a chunk decodes
+                // through decode_tile as it does through get_block, also after
+                // a round trip through the token.
+                let config = decoder.codec_config().unwrap();
+                let token = crate::codec::CodecConfig::from_bytes(&config.to_bytes()).unwrap();
+                for config in [&config, &token] {
+                    let (tile, _) = crate::codec::decode_tile(config, &bare)
+                        .unwrap()
+                        .into_test_parts();
+                    assert_eq!(tile, want, "decode_tile, COMRAT {comrat}");
+                }
+            }
+
+            // With custom tables (Y = 0) a stream must carry its own.
+            let full = compress_gray_8bit_with_tables(
+                &src,
+                64,
+                64,
+                &GrayTables {
+                    quant_zigzag: &GRAY8_QUANT_TABLES[2],
+                    dc: (&GRAY8_DC_BITS, &GRAY8_DC_HUFFVAL),
+                    ac: (&GRAY8_AC_BITS, &GRAY8_AC_HUFFVAL),
+                },
+                1,
+            )
+            .unwrap();
+            let subheader = create_c3_image_subheader();
+            let facade =
+                ImageSubheaderFacade::from_bytes(&subheader, &registry, NitfFormat::Nitf21)
+                    .unwrap();
+            let decoder =
+                JpegNitfBlockDecoder::new(&facade, OwnedBuffer::from_vec(without_tables(&full)))
+                    .unwrap();
+            assert!(decoder.decode_block(0, 0, 0, None).is_err());
         }
 
         #[test]
