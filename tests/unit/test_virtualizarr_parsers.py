@@ -247,6 +247,76 @@ class TestJpegColorSpaceCode:
         assert _build_codec_instance(asset).color_space == expected
 
 
+class TestJpegDefaultTables:
+    """Streams coded with the MIL-STD-188-198A default tables (COMRAT 00.1 to
+    00.5) do not carry their tables (§5.2.2.4.1, §5.2.2.5.1.8), so the codec
+    configuration names the level and the codec supplies them.
+    """
+
+    @staticmethod
+    def _write(path: Path, comrat: str) -> np.ndarray:
+        metadata = BufferedMetadataProvider()
+        metadata["IC"] = "C3"
+        metadata["IMODE"] = "B"
+        metadata["COMRAT"] = comrat
+        provider = BufferedImageAssetProvider.create(
+            key="image:0",
+            num_columns=64,
+            num_rows=64,
+            num_bands=1,
+            block_width=32,
+            block_height=32,
+            metadata=metadata,
+        )
+        rows, cols = np.mgrid[0:64, 0:64]
+        pixels = (100 + 60 * np.sin(cols / 5.0) * np.cos(rows / 7.0)).astype(np.uint8)
+        provider.set_full_image(pixels[np.newaxis])
+        writer = IO.open([str(path)], "w", "nitf")
+        writer.add_asset("image:0", provider, "Image", "test", ["data"])
+        writer.close()
+        return pixels
+
+    def test_codec_decodes_chunks_without_tables(self, tmp_dir):
+        from aws.osml.io.virtualizarr_parsers import OversightMLParser
+        from aws.osml.io.zarr_codecs import JpegCodec
+
+        path = tmp_dir / "c3-q3.ntf"
+        self._write(path, "00.3")
+        asset = IO.open([str(path)], "r").get_asset("image:0")
+        assert asset.codec_configuration()["default_tables"] == b"\x03"
+
+        array = OversightMLParser()(str(path))._group.groups["0"].arrays["data"]
+        codecs = [c for c in array.metadata.codecs if isinstance(c, JpegCodec)]
+        assert len(codecs) == 1
+        codec = codecs[0]
+        assert codec.default_tables == 3
+        assert JpegCodec.from_dict(codec.to_dict()) == codec
+        assert JpegCodec.from_config(codec.get_config()) == codec
+
+        data = path.read_bytes()
+        entries = dict(array.manifest.items())
+        assert len(entries) == 4
+        for key, entry in entries.items():
+            _band, row, col = (int(k) for k in key.split("."))
+            chunk = data[entry["offset"] : entry["offset"] + entry["length"]]
+            # The stream carries no quantization or Huffman tables.
+            assert b"\xff\xdb" not in chunk
+            assert b"\xff\xc4" not in chunk
+            want = np.asarray(asset.get_block(row, col, 0)).reshape(1, 32, 32)
+            np.testing.assert_array_equal(np.asarray(codec.decode(chunk)).reshape(1, 32, 32), want)
+
+    def test_custom_tables_have_no_level(self, tmp_dir):
+        from aws.osml.io.virtualizarr_parsers import _build_codec_instance
+
+        path = tmp_dir / "c3-custom.ntf"
+        self._write(path, "00.0")
+        asset = IO.open([str(path)], "r").get_asset("image:0")
+        assert "default_tables" not in asset.codec_configuration()
+        codec = _build_codec_instance(asset)
+        assert codec.default_tables is None
+        assert "default_tables" not in codec.to_dict()["configuration"]
+
+
 def _write_tiff(path: Path, num_cols: int, num_rows: int, num_bands: int,
                 planar_config: int, compression: int = 1,
                 tile_size: int = 64) -> None:

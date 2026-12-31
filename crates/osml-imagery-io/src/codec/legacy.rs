@@ -28,7 +28,9 @@ pub fn j2k(main_header: Option<&[u8]>, resolution_level: u32) -> CodecConfig {
 }
 
 /// One JPEG-compressed NITF block (`decode_jpeg`). `imode` is `B`/`P`/`R`/`S`;
-/// `color_space` is `MONO`, `RGB`, or `YCbCr601`.
+/// `color_space` is `MONO`, `RGB`, or `YCbCr601`; `default_tables` is the
+/// MIL-STD-188-198A default-table level 1-5 (COMRAT `00.Y`) for streams that
+/// leave their tables out.
 pub fn jpeg(
     bits_per_pixel: u8,
     num_bands: u32,
@@ -36,7 +38,13 @@ pub fn jpeg(
     block_height: u32,
     imode: &str,
     color_space: &str,
+    default_tables: Option<u8>,
 ) -> crate::Result<CodecConfig> {
+    if let Some(level) = default_tables.filter(|l| !(1..=5).contains(l)) {
+        return Err(invalid(format!(
+            "default_tables must be a quality level 1-5, got {level}"
+        )));
+    }
     Ok(CodecConfig::new(Params::Jpeg(JpegParams {
         bits_per_pixel,
         num_bands,
@@ -44,6 +52,7 @@ pub fn jpeg(
         block_height,
         imode: parse_imode(imode)?,
         color_space: JpegColor::from_str(color_space)?,
+        default_tables,
     })))
 }
 
@@ -178,8 +187,13 @@ mod tests {
         assert!(e
             .to_string()
             .contains("Unsupported nbpp=12 for pvtype='INT'"));
-        let e = jpeg(8, 1, 8, 8, "B", "CMYK").unwrap_err();
+        let e = jpeg(8, 1, 8, 8, "B", "CMYK", None).unwrap_err();
         assert!(e.to_string().contains("Invalid color space 'CMYK'"));
+        let e = jpeg(8, 1, 8, 8, "B", "MONO", Some(6)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput);
+        assert!(e
+            .to_string()
+            .contains("default_tables must be a quality level 1-5"));
     }
 
     #[test]

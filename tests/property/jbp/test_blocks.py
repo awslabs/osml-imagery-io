@@ -533,7 +533,7 @@ class TestResolutionLevels:
 _BAND_SELECT_COMPRESSIONS = [
     ("NC", {}, False),
     ("C8", {"COMRAT": "N1.0"}, False),
-    ("C3", {"COMRAT": "75.0"}, False),
+    ("C3", {"JPEG_QUALITY": "75"}, False),
 ]
 
 

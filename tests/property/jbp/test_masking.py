@@ -44,7 +44,7 @@ def _masking_hints(ic_value, block_height, block_width, num_rows, num_cols, num_
         )
         hints["J2K_DECOMPOSITION_LEVELS"] = str(decomp)
     elif ic_value == "M3":
-        hints["COMRAT"] = "85.0"
+        hints["JPEG_QUALITY"] = "85"
         if num_bands == 3:
             hints["IMODE"] = "P"
     return hints

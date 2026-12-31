@@ -126,6 +126,15 @@ impl Stream {
         out.extend_from_slice(&[0xFF, EOI]);
     }
 
+    /// Drops every DQT and DHT segment.
+    fn remove_tables(&mut self) {
+        let keep = |seg: &Segment| seg.marker != DQT && seg.marker != DHT;
+        self.pre_frame.retain(keep);
+        for scan in &mut self.scans {
+            scan.tables.retain(keep);
+        }
+    }
+
     /// Numbers the frame components 0, 1, 2 in frame order, as MIL-STD-188-198A
     /// Table V does for every image type (C1 = 0 for gray; R, G, B or Y, Cb, Cr
     /// = 0, 1, 2), and the scan component selectors to match (Tables VI, VII).
@@ -345,6 +354,10 @@ pub(crate) struct NitfApp6 {
     pub stream_color: u8,
     /// Compressed sample precision, 8 or 12.
     pub stream_bits: u8,
+    /// The default tables used: quality level 1-5, or 0 when the stream
+    /// carries all of its tables. A stream with a level leaves its tables out
+    /// (see [`with_nitf_app6`]).
+    pub quality: u8,
 }
 
 impl NitfApp6 {
@@ -359,8 +372,7 @@ impl NitfApp6 {
         body.push(0); // Image class: general purpose
                       // JPEG process: 1 baseline (8-bit), 4 extended (12-bit) sequential DCT.
         body.push(if self.stream_bits == 12 { 4 } else { 1 });
-        // Quality 0: no default tables; every stream carries its own DQT.
-        body.push(0);
+        body.push(self.quality);
         body.push(self.stream_color);
         body.push(self.stream_bits);
         // Horizontal and vertical filtering: 1, centred samples (the only value).
@@ -375,14 +387,20 @@ impl NitfApp6 {
 /// follows SOI and no other application segment remains (§5.2.3.3.5.5.1); the
 /// components are numbered 0, 1, 2 (Table V); and a three-component stream
 /// coded in RGB (`app6.stream_color` 1) gives each component its own
-/// quantization table (Table V, Tq 0, 1, 2). The other segments are kept in
-/// order.
+/// quantization table (Table V, Tq 0, 1, 2). A stream coded with the default
+/// tables of quality level `app6.quality` (1-5) leaves its quantization and
+/// Huffman tables out: default tables "are not placed in the compressed data"
+/// (§5.2.2.4.1, §5.2.2.5.1.8), and the decoder takes them from COMRAT and
+/// Appendix B. The other segments are kept in order.
 pub(crate) fn with_nitf_app6(stream: &[u8], app6: &NitfApp6) -> Result<Vec<u8>, CodecError> {
     let encode_err = |e: CodecError| CodecError::Encode(e.to_string());
     let mut parsed = parse(stream).map_err(encode_err)?;
     parsed.number_components().map_err(encode_err)?;
     if app6.stream_color == 1 && parsed.components.len() == 3 {
         parsed.one_table_per_component().map_err(encode_err)?;
+    }
+    if app6.quality != 0 {
+        parsed.remove_tables();
     }
     let mut out = Vec::with_capacity(stream.len() + 64);
     out.extend_from_slice(&[0xFF, SOI]);
@@ -441,6 +459,125 @@ pub(crate) fn with_colour_transform(stream: &[u8], ycbcr: bool) -> Vec<u8> {
         }
         pos = end;
     }
+}
+
+/// A Huffman table: the number of codes of each length 1-16, then the symbols.
+pub(crate) type HuffmanTable<'a> = (&'a [u8; 16], &'a [u8]);
+
+/// The default tables of a one-component stream: the quantization table in
+/// zig-zag order, and the DC and AC Huffman tables.
+pub(crate) struct DefaultTables<'a> {
+    pub quant_zigzag: &'a [u8; 64],
+    pub dc: HuffmanTable<'a>,
+    pub ac: HuffmanTable<'a>,
+}
+
+impl DefaultTables<'static> {
+    /// The MIL-STD-188-198A default tables for 8-bit gray scale imagery of
+    /// data type 0 at quality level `level` (1-5): Table A-I Q`level` and the
+    /// Appendix B Huffman tables.
+    pub(crate) fn gray8(level: u8) -> Self {
+        use crate::jpeg::comrat as t;
+        DefaultTables {
+            quant_zigzag: &t::GRAY8_QUANT_TABLES[(level.clamp(1, 5) - 1) as usize],
+            dc: (&t::GRAY8_DC_BITS, &t::GRAY8_DC_HUFFVAL),
+            ac: (&t::GRAY8_AC_BITS, &t::GRAY8_AC_HUFFVAL),
+        }
+    }
+}
+
+/// The stream with the tables it uses but does not define taken from
+/// `tables`, in DQT and DHT segments just after SOI.
+///
+/// A stream coded with the MIL-STD-188-198A default tables need not carry them;
+/// the decoder takes the quantization tables from the COMRAT field and the
+/// Huffman tables from Appendix B (§5.2.2.4.1, §5.2.5.1, §5.2.5.2). A table the
+/// stream defines takes precedence, so only missing ones are added. A stream
+/// that does not parse is returned as it is, for libjpeg to report.
+pub(crate) fn with_default_tables(stream: &[u8], tables: &DefaultTables<'_>) -> Vec<u8> {
+    let Ok(parsed) = parse(stream) else {
+        return stream.to_vec();
+    };
+    let segments = || {
+        parsed
+            .pre_frame
+            .iter()
+            .chain(parsed.scans.iter().flat_map(|scan| &scan.tables))
+    };
+    let mut quant_defined = [false; 16];
+    let mut huff_defined = [[false; 16]; 2];
+    for seg in segments() {
+        match seg.marker {
+            DQT => {
+                for (tq, _, _) in quant_tables(&seg.body).unwrap_or_default() {
+                    quant_defined[tq as usize] = true;
+                }
+            }
+            DHT => {
+                for (class, id) in huffman_table_ids(&seg.body) {
+                    huff_defined[(class & 1) as usize][(id & 0x0F) as usize] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut dqt = Vec::new();
+    for c in &parsed.components {
+        let tq = (c.tq & 0x0F) as usize;
+        if !quant_defined[tq] {
+            quant_defined[tq] = true;
+            dqt.push(tq as u8);
+            dqt.extend_from_slice(tables.quant_zigzag);
+        }
+    }
+    let mut dht = Vec::new();
+    for scan in &parsed.scans {
+        let body = &scan.header.body;
+        let ns = body.first().copied().unwrap_or(0) as usize;
+        for k in 0..ns {
+            let Some(&tdta) = body.get(2 + 2 * k) else {
+                break;
+            };
+            for (class, id, (bits, vals)) in
+                [(0, tdta >> 4, tables.dc), (1, tdta & 0x0F, tables.ac)]
+            {
+                if !huff_defined[class][id as usize] {
+                    huff_defined[class][id as usize] = true;
+                    dht.push(((class as u8) << 4) | id);
+                    dht.extend_from_slice(bits);
+                    dht.extend_from_slice(vals);
+                }
+            }
+        }
+    }
+    if dqt.is_empty() && dht.is_empty() {
+        return stream.to_vec();
+    }
+
+    // `parse` found SOI at the first non-fill byte.
+    let soi_end = stream.iter().position(|&b| b != 0xFF).map_or(0, |p| p + 1);
+    let mut out = Vec::with_capacity(stream.len() + dqt.len() + dht.len() + 8);
+    out.extend_from_slice(&stream[..soi_end]);
+    for (marker, body) in [(DQT, dqt), (DHT, dht)] {
+        if !body.is_empty() {
+            Segment { marker, body }.write(&mut out);
+        }
+    }
+    out.extend_from_slice(&stream[soi_end..]);
+    out
+}
+
+/// The class (`Tc`: 0 DC, 1 AC) and id (`Th`) of each table a DHT segment
+/// defines, as far as the segment is well formed.
+fn huffman_table_ids(body: &[u8]) -> Vec<(u8, u8)> {
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while let Some(counts) = body.get(i + 1..i + 17) {
+        ids.push((body[i] >> 4, body[i] & 0x0F));
+        i += 17 + counts.iter().map(|&n| n as usize).sum::<usize>();
+    }
+    ids
 }
 
 /// One quantization table of a DQT segment: its id (`Tq`), precision (`Pq`),
@@ -623,6 +760,17 @@ pub(crate) fn split_component_scans(data: &[u8]) -> Result<Option<Vec<Vec<u8>>>,
         by_component[index] = Some(out);
     }
     Ok(by_component.into_iter().collect())
+}
+
+/// The stream without its DQT and DHT segments, for tests: a stream that
+/// relies on default tables.
+#[cfg(test)]
+pub(crate) fn without_tables(stream: &[u8]) -> Vec<u8> {
+    let mut parsed = parse(stream).unwrap();
+    parsed.remove_tables();
+    let mut out = vec![0xFF, SOI];
+    parsed.write_after_soi(&mut out);
+    out
 }
 
 /// The marker sequence of one stream, for tests: every marker in order with its
@@ -889,6 +1037,7 @@ mod tests {
             image_bits: 7,
             stream_color: 2,
             stream_bits: 8,
+            quality: 0,
         }
     }
 
@@ -923,6 +1072,11 @@ mod tests {
         };
         let body = twelve.segment().body;
         assert_eq!((body[15], body[18]), (4, 12), "extended process, 12 bits");
+        let defaults = NitfApp6 {
+            quality: 3,
+            ..app6()
+        };
+        assert_eq!(defaults.segment().body[16], 3, "default tables Q3");
     }
 
     #[test]
@@ -1073,5 +1227,85 @@ mod tests {
         let with_app6 = with_nitf_app6(&merged, &app6()).unwrap();
         let split_app6 = split_component_scans(&with_app6).unwrap().unwrap();
         assert_eq!(split, split_app6);
+    }
+
+    fn gray_defaults(level: usize) -> DefaultTables<'static> {
+        DefaultTables::gray8(level as u8)
+    }
+
+    fn gray_stream_with_tables(level: usize, w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
+        use crate::jpeg::ffi::{compress_gray_8bit_with_tables, GrayTables};
+        let t = gray_defaults(level);
+        let p = plane(9, w, h);
+        let stream = compress_gray_8bit_with_tables(
+            &p,
+            w,
+            h,
+            &GrayTables {
+                quant_zigzag: t.quant_zigzag,
+                dc: t.dc,
+                ac: t.ac,
+            },
+            1,
+        )
+        .unwrap();
+        (p, stream)
+    }
+
+    #[test]
+    fn default_tables_are_supplied_to_a_stream_without_them() {
+        // MIL-STD-188-198A §5.2.5.1, §5.2.5.2: a stream that leaves its tables
+        // out is decoded with the defaults; it then decodes as it was coded.
+        let (w, h) = (24, 16);
+        let (_, stream) = gray_stream_with_tables(2, w, h);
+        let bare = without_tables(&stream);
+        let layout = MarkerLayout::of(&bare);
+        assert!(!layout.markers().contains(&DQT) && !layout.markers().contains(&DHT));
+        assert!(
+            decompress_8bit(&bare, w, h, 1).is_err(),
+            "libjpeg cannot decode without the quantization table"
+        );
+
+        let supplied = with_default_tables(&bare, &gray_defaults(2));
+        let layout = MarkerLayout::of(&supplied);
+        assert_eq!(&layout.markers()[..3], &[SOI, DQT, DHT]);
+        let dqt = layout.body(DQT).unwrap();
+        assert_eq!(dqt[0], 0x00, "8-bit table 0");
+        assert_eq!(&dqt[1..], &crate::jpeg::comrat::GRAY8_QUANT_TABLES[1][..]);
+        let want = decompress_8bit(&stream, w, h, 1).unwrap().pixels;
+        let got = decompress_8bit(&supplied, w, h, 1).unwrap().pixels;
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn tables_a_stream_defines_take_precedence() {
+        // A stream with its own tables is passed through unchanged; one that
+        // lacks only some gets only those.
+        let (w, h) = (16, 16);
+        let (_, stream) = gray_stream_with_tables(4, w, h);
+        assert_eq!(with_default_tables(&stream, &gray_defaults(1)), stream);
+
+        let mut parsed = parse(&stream).unwrap();
+        parsed.pre_frame.retain(|seg| seg.marker != DHT);
+        let mut no_huffman = vec![0xFF, SOI];
+        parsed.write_after_soi(&mut no_huffman);
+        let supplied = with_default_tables(&no_huffman, &gray_defaults(1));
+        let layout = MarkerLayout::of(&supplied);
+        assert_eq!(layout.markers().iter().filter(|&&m| m == DQT).count(), 1);
+        assert_eq!(
+            &layout.body(DQT).unwrap()[1..],
+            &crate::jpeg::comrat::GRAY8_QUANT_TABLES[3][..],
+            "the stream's own table, not Q1"
+        );
+        assert_eq!(
+            decompress_8bit(&supplied, w, h, 1).unwrap().pixels,
+            decompress_8bit(&stream, w, h, 1).unwrap().pixels
+        );
+
+        // A stream that does not parse is left for libjpeg to report.
+        assert_eq!(
+            with_default_tables(&[0xFF, 0xD8, 0x00], &gray_defaults(1)),
+            [0xFF, 0xD8, 0x00]
+        );
     }
 }

@@ -635,7 +635,7 @@ class TestV3NitfJpeg:
         path = _write_nitf(
             array, pixel_type, num_bands, num_rows, num_cols,
             # A B frame holds 1 or 3 bands; 2 bands are one stream per band (IMODE=S).
-            metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "S" if num_bands == 2 else "B"},
+            metadata_hints={"IC": "C3", "JPEG_QUALITY": "75", "IMODE": "S" if num_bands == 2 else "B"},
             block_width=block_size, block_height=block_size,
         )
         try:
@@ -890,7 +890,7 @@ class TestCrossProtocolEquivalence:
         path = _write_nitf(
             array, pixel_type, num_bands, num_rows, num_cols,
             # A B frame holds 1 or 3 bands; 2 bands are one stream per band (IMODE=S).
-            metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "S" if num_bands == 2 else "B"},
+            metadata_hints={"IC": "C3", "JPEG_QUALITY": "75", "IMODE": "S" if num_bands == 2 else "B"},
             block_width=block_size, block_height=block_size,
         )
         try:

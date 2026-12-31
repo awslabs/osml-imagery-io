@@ -253,6 +253,7 @@ def _build_codec_instance(asset, *, single_plane: bool = False):
             block_height=block_h,
             imode=imode,
             color_space=color_space,
+            default_tables=raw.get("default_tables"),
         )
     elif "pvtype" in raw:
         # Uncompressed JBP block

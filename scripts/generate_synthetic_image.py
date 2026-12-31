@@ -125,7 +125,8 @@ class ImageConfig:
         compression: Format-agnostic compression type: "none", "jpeg", "j2k",
             "lzw", "deflate". Not all combinations are valid for all formats.
             Use "auto" for format-appropriate default.
-        comrat: Compression ratio for JPEG2000 (NITF only)
+        comrat: COMRAT for NITF: the JPEG 2000 rate (e.g. N001.0, 01.0) or the
+            JPEG DCT XX.Y code of JBP Table 5.13-6 (e.g. 00.0, 00.3); not a JPEG quality
         masked: Enable masked output mode (NITF only)
         mask_pattern: Mask pattern type (checkerboard, border, random, single)
         mask_ratio: Fraction of blocks to mask for random pattern (0.0-1.0)
@@ -941,8 +942,9 @@ Examples:
         default=None,
         metavar="RATIO",
         help=(
-            "Compression ratio for JPEG2000 or JPEG: N001.0 (J2K lossless),"
-            " 01.0 (J2K 1.0 bpp), 75.0 (JPEG quality), etc."
+            "NITF COMRAT: for JPEG 2000 the rate, e.g. N001.0 (lossless) or"
+            " 01.0 (1.0 bpp); for JPEG the JBP XX.Y code, e.g. 00.0 (custom"
+            " tables) or 00.3 (default tables, level 3). Not a JPEG quality"
         )
     )
 

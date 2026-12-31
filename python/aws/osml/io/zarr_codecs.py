@@ -277,6 +277,10 @@ class JpegCodec(_import_zarr_bytescodec()):
         block_height: int     — block height in pixels
         imode: str            — interleave mode ("B", "P", "R", or "S")
         color_space: str      — "MONO", "RGB", or "YCbCr601"
+        default_tables: int   — optional; the MIL-STD-188-198A default-table
+                                quality level 1-5 (COMRAT 00.1-00.5) of 8-bit
+                                gray scale streams, which do not carry their
+                                tables. Present only when the image uses them.
     """
 
     codec_name = "https://awslabs.github.io/osml-imagery-io/codecs/jpeg"
@@ -289,14 +293,26 @@ class JpegCodec(_import_zarr_bytescodec()):
     block_height: int = 256
     imode: str = "B"
     color_space: str = "MONO"
+    default_tables: int | None = None
 
-    def __init__(self, *, bits_per_pixel, num_bands, block_width, block_height, imode, color_space):
+    def __init__(
+        self,
+        *,
+        bits_per_pixel,
+        num_bands,
+        block_width,
+        block_height,
+        imode,
+        color_space,
+        default_tables=None,
+    ):
         object.__setattr__(self, "bits_per_pixel", bits_per_pixel)
         object.__setattr__(self, "num_bands", num_bands)
         object.__setattr__(self, "block_width", block_width)
         object.__setattr__(self, "block_height", block_height)
         object.__setattr__(self, "imode", imode)
         object.__setattr__(self, "color_space", color_space)
+        object.__setattr__(self, "default_tables", default_tables)
 
     def _decode_sync(self, chunk_bytes, chunk_spec):
         """Synchronous decode — delegates to the Rust JPEG decoder."""
@@ -311,6 +327,7 @@ class JpegCodec(_import_zarr_bytescodec()):
                 block_height=self.block_height,
                 imode=self.imode,
                 color_space=self.color_space,
+                default_tables=self.default_tables,
             ).tobytes(),
             chunk_bytes,
             chunk_spec.prototype,
@@ -350,17 +367,17 @@ class JpegCodec(_import_zarr_bytescodec()):
         Returns:
             dict with 'name' and 'configuration' keys.
         """
-        return {
-            "name": self.codec_name,
-            "configuration": {
-                "bits_per_pixel": self.bits_per_pixel,
-                "num_bands": self.num_bands,
-                "block_width": self.block_width,
-                "block_height": self.block_height,
-                "imode": self.imode,
-                "color_space": self.color_space,
-            },
+        configuration = {
+            "bits_per_pixel": self.bits_per_pixel,
+            "num_bands": self.num_bands,
+            "block_width": self.block_width,
+            "block_height": self.block_height,
+            "imode": self.imode,
+            "color_space": self.color_space,
         }
+        if self.default_tables is not None:
+            configuration["default_tables"] = self.default_tables
+        return {"name": self.codec_name, "configuration": configuration}
 
     @classmethod
     def from_dict(cls, data):
@@ -390,6 +407,7 @@ class JpegCodec(_import_zarr_bytescodec()):
             block_height=config["block_height"],
             imode=config["imode"],
             color_space=config["color_space"],
+            default_tables=config.get("default_tables"),
         )
 
     # -- numcodecs compatibility (consumer path) ---------------------------
@@ -409,6 +427,7 @@ class JpegCodec(_import_zarr_bytescodec()):
             block_height=self.block_height,
             imode=self.imode,
             color_space=self.color_space,
+            default_tables=self.default_tables,
         )
 
     def encode(self, buf):
@@ -417,7 +436,7 @@ class JpegCodec(_import_zarr_bytescodec()):
 
     def get_config(self):
         """Return numcodecs-compatible configuration dict."""
-        return {
+        config = {
             "id": self.codec_id,
             "bits_per_pixel": self.bits_per_pixel,
             "num_bands": self.num_bands,
@@ -426,6 +445,9 @@ class JpegCodec(_import_zarr_bytescodec()):
             "imode": self.imode,
             "color_space": self.color_space,
         }
+        if self.default_tables is not None:
+            config["default_tables"] = self.default_tables
+        return config
 
     @classmethod
     def from_config(cls, config):
@@ -437,6 +459,7 @@ class JpegCodec(_import_zarr_bytescodec()):
             block_height=config["block_height"],
             imode=config["imode"],
             color_space=config["color_space"],
+            default_tables=config.get("default_tables"),
         )
 
 

@@ -28,6 +28,7 @@ use crate::jbp::tre::{
 };
 use crate::jbp::tre_fields::serialize_tre_groups_to_envelopes;
 use crate::jbp::types::{NitfFormat, SegmentType};
+use crate::jpeg::comrat::{JpegComrat, JpegTables, DEFAULT_JPEG_QUALITY};
 use crate::parser::{encode_text, Encoding, StructureRegistry};
 use crate::role::Role;
 use crate::traits::{AssetProvider, DatasetWriterImpl, ImageAssetProvider, MetadataProvider};
@@ -492,10 +493,18 @@ pub struct EncodingHints {
     pub nppbh: u32,
     /// Pixels per block vertical (0 = full image height, 1-8192 = literal)
     pub nppbv: u32,
-    /// Compression ratio (for compressed images)
+    /// Compression rate code (for compressed images). For JPEG DCT (C3, M3,
+    /// I1) validation replaces the caller's value with the legal `XX.Y` code
+    /// the image is written with (JBP Table 5.13-6).
     pub comrat: Option<String>,
     /// JPEG 2000 specific encoding hints (for IC=C8 or CD)
     pub j2k_hints: Option<crate::j2k::comrat::J2KEncodingHints>,
+    /// JPEG quality factor 1-100 (the `JPEG_QUALITY` hint) for JPEG DCT
+    /// streams not coded with the default tables COMRAT selects
+    pub jpeg_quality: Option<u8>,
+    /// The tables of JPEG DCT streams, set by validation from COMRAT and
+    /// `jpeg_quality`
+    pub jpeg_tables: Option<JpegTables>,
 }
 
 impl Default for EncodingHints {
@@ -507,6 +516,8 @@ impl Default for EncodingHints {
             nppbv: 0, // 0 means use image dimensions
             comrat: None,
             j2k_hints: None,
+            jpeg_quality: None,
+            jpeg_tables: None,
         }
     }
 }
@@ -1267,6 +1278,16 @@ impl JBPDatasetWriter {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        // JPEG quality factor for JPEG DCT streams without default tables: an
+        // integer, or a string holding one, clamped to 1-100.
+        let jpeg_quality = dict
+            .get("JPEG_QUALITY")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .map(|q| q.clamp(1, 100) as u8);
+
         // Extract J2K-specific encoding hints for IC=C8, CD, M8, or MD
         let ic_trimmed = ic.trim();
         let j2k_hints =
@@ -1341,6 +1362,8 @@ impl JBPDatasetWriter {
             nppbv,
             comrat,
             j2k_hints,
+            jpeg_quality,
+            jpeg_tables: None,
         }
     }
 
@@ -1637,10 +1660,19 @@ impl JBPDatasetWriter {
             Self::validate_jpeg_band_layout(ic_trimmed, &adjusted, image_props)?;
         }
 
-        // For JPEG DCT, set default COMRAT if not specified
-        if is_jpeg && adjusted.comrat.is_none() {
-            // Default JPEG quality is 75, which maps to COMRAT "75.0"
-            adjusted.comrat = Some("75.0".to_string());
+        // JPEG DCT: COMRAT is the XX.Y table code of JBP Table 5.13-6, not a
+        // quality. Keep a code whose default tables apply to the image and code
+        // the streams with them; otherwise use libjpeg's tables at JPEG_QUALITY
+        // and record custom tables, XX.0.
+        if is_jpeg {
+            let (comrat, tables) = JpegComrat::for_write(
+                adjusted.comrat.as_deref(),
+                image_props.nbands,
+                image_props.nbpp,
+                adjusted.jpeg_quality.unwrap_or(DEFAULT_JPEG_QUALITY),
+            );
+            adjusted.comrat = Some(comrat.to_string());
+            adjusted.jpeg_tables = Some(tables);
         }
 
         Ok(adjusted)
@@ -1782,7 +1814,7 @@ impl JBPDatasetWriter {
                             hints.nppbh,
                             hints.nppbv,
                             None, // No J2K hints for JPEG
-                            hints.comrat.as_deref(),
+                            hints.jpeg_tables,
                             Some(&jpeg_image),
                         )?;
                         block_encoder.encode_block(
@@ -1903,7 +1935,7 @@ impl JBPDatasetWriter {
                     hints.nppbh,
                     hints.nppbv,
                     hints.j2k_hints.as_ref(),
-                    hints.comrat.as_deref(),
+                    hints.jpeg_tables,
                     jpeg_image.as_ref(),
                 )?)
             };
@@ -1924,7 +1956,7 @@ impl JBPDatasetWriter {
                     hints.nppbh,
                     hints.nppbv,
                     None,
-                    hints.comrat.as_deref(),
+                    hints.jpeg_tables,
                     jpeg_image.as_ref(),
                 )?)
             };
@@ -2071,7 +2103,7 @@ impl JBPDatasetWriter {
                                 hints.nppbh,
                                 hints.nppbv,
                                 None, // No J2K hints for JPEG
-                                hints.comrat.as_deref(),
+                                hints.jpeg_tables,
                                 jpeg_image.as_ref(),
                             )?;
 
@@ -2182,7 +2214,7 @@ impl JBPDatasetWriter {
                                 block_width, // Tile size = full block (single tile)
                                 block_height,
                                 block_hints.as_ref(),
-                                hints.comrat.as_deref(),
+                                hints.jpeg_tables,
                                 None,
                             )?;
 
@@ -2198,7 +2230,7 @@ impl JBPDatasetWriter {
                                 block_width,
                                 block_height,
                                 None,
-                                hints.comrat.as_deref(),
+                                hints.jpeg_tables,
                                 None,
                             )?;
 
@@ -8803,6 +8835,230 @@ mod jpeg_edge_block_tests {
                 .unwrap_or_else(|e| panic!("{ic} {nbands}-band IMODE={imode}: {e}"));
             }
         }
+    }
+}
+
+/// COMRAT of JPEG DCT images is the `XX.Y` table code of JBP Table 5.13-6, and
+/// the encoder's quality comes from the `JPEG_QUALITY` hint.
+#[cfg(all(test, feature = "jpeg"))]
+mod jpeg_comrat_tests {
+    use super::*;
+    use crate::buffered::{
+        BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
+    };
+    use crate::jbp::image::jpeg_scans::MarkerLayout;
+    use crate::jbp::JBPDatasetReader;
+    use crate::owned_buffer::OwnedBuffer;
+    use crate::traits::DatasetReaderImpl;
+    use tempfile::tempdir;
+
+    const SIZE: u32 = 64;
+    const BLOCK: u32 = 32;
+
+    /// Imagery with structure at several scales, as photographs have.
+    fn sample(band: u32, row: u32, col: u32) -> u8 {
+        let (x, y) = (col as f64, row as f64);
+        let v = 110.0
+            + 50.0 * (x / 5.0).sin() * (y / 7.0).cos()
+            + 0.8 * x
+            + 0.3 * y
+            + 20.0 * ((x + y) / 2.5).sin()
+            + band as f64 * 15.0;
+        v.round().clamp(0.0, 255.0) as u8
+    }
+
+    fn pixels(bands: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for band in 0..bands {
+            for row in 0..SIZE {
+                out.extend((0..SIZE).map(|col| sample(band, row, col)));
+            }
+        }
+        out
+    }
+
+    /// Writes a `bands`-band C3 image with the metadata `fields`; returns the
+    /// file, its COMRAT, and its pixels read back (BSQ).
+    fn write_c3(
+        bands: u32,
+        imode: &str,
+        fields: &[(&str, serde_json::Value)],
+    ) -> (Vec<u8>, String, Vec<u8>) {
+        let config = MemoryImageConfig::new(SIZE, SIZE)
+            .with_bands(bands)
+            .with_block_size(BLOCK, BLOCK);
+        let meta = BufferedMetadataProvider::new();
+        meta.set("IC", serde_json::json!("C3"));
+        meta.set("IMODE", serde_json::json!(imode));
+        for (key, value) in fields {
+            meta.set(key, value.clone());
+        }
+        let provider =
+            BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(meta));
+        let all = pixels(bands);
+        let plane = (SIZE * SIZE) as usize;
+        for block_row in 0..SIZE / BLOCK {
+            for block_col in 0..SIZE / BLOCK {
+                let mut block = Vec::new();
+                for band in 0..bands as usize {
+                    for row in block_row * BLOCK..(block_row + 1) * BLOCK {
+                        let start = band * plane + (row * SIZE + block_col * BLOCK) as usize;
+                        block.extend_from_slice(&all[start..start + BLOCK as usize]);
+                    }
+                }
+                provider
+                    .set_block_bytes(block_row, block_col, &block)
+                    .unwrap();
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("image.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(provider)),
+                "Image",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(file.clone())).unwrap();
+        let key = reader
+            .get_asset_keys(None, None)
+            .into_iter()
+            .next()
+            .unwrap();
+        let image = reader.get_asset(&key).unwrap().as_image().unwrap().clone();
+        let comrat = image
+            .metadata()
+            .entries(None)
+            .get("COMRAT")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let mut decoded = vec![0u8; all.len()];
+        for block_row in 0..SIZE / BLOCK {
+            for block_col in 0..SIZE / BLOCK {
+                let block = image.get_block(block_row, block_col, 0, None).unwrap();
+                let bytes = block.as_bytes().unwrap();
+                let mut src = bytes.as_chunks::<{ BLOCK as usize }>().0.iter();
+                for band in 0..bands as usize {
+                    for row in block_row * BLOCK..(block_row + 1) * BLOCK {
+                        let start = band * plane + (row * SIZE + block_col * BLOCK) as usize;
+                        decoded[start..start + BLOCK as usize].copy_from_slice(src.next().unwrap());
+                    }
+                }
+            }
+        }
+        (file, comrat, decoded)
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| (x as f64 - y as f64).powi(2))
+            .sum::<f64>()
+            / a.len() as f64;
+        10.0 * (255.0f64.powi(2) / mse.max(1e-12)).log10()
+    }
+
+    /// The first JPEG stream of the image data, as a marker layout.
+    fn first_stream(file: &[u8]) -> MarkerLayout {
+        let start = file.windows(2).position(|w| w == [0xFF, 0xD8]).unwrap();
+        let end = start
+            + file[start..]
+                .windows(2)
+                .position(|w| w == [0xFF, 0xD9])
+                .unwrap()
+            + 2;
+        MarkerLayout::of(&file[start..end])
+    }
+
+    #[test]
+    fn written_comrat_is_a_legal_code() {
+        // (bands, IMODE, COMRAT given, COMRAT written, default-table level)
+        let cases: [(u32, &str, Option<&str>, &str, u8); 11] = [
+            (1, "B", None, "00.0", 0),
+            (1, "B", Some("00.0"), "00.0", 0),
+            (1, "B", Some("02.0"), "02.0", 0),
+            (1, "B", Some("00.1"), "00.1", 1),
+            (1, "B", Some("00.3"), "00.3", 3),
+            (1, "B", Some("00.5"), "00.5", 5),
+            // No default tables for these: custom tables, data type kept.
+            (1, "B", Some("03.4"), "03.0", 0),
+            (3, "P", Some("00.3"), "00.0", 0),
+            (3, "B", Some("04.2"), "04.0", 0),
+            // Not legal codes (the old quality reading, "unknown").
+            (1, "B", Some("75.0"), "00.0", 0),
+            (1, "B", Some("----"), "00.0", 0),
+        ];
+        for (bands, imode, given, want, level) in cases {
+            let fields: Vec<_> = given
+                .map(|c| ("COMRAT", serde_json::json!(c)))
+                .into_iter()
+                .collect();
+            let (file, comrat, decoded) = write_c3(bands, imode, &fields);
+            let what = format!("{bands} bands, COMRAT {given:?}");
+            assert_eq!(comrat, want, "{what}");
+            let layout = first_stream(&file);
+            assert_eq!(
+                layout.body(0xE6).unwrap()[16],
+                level,
+                "{what}: APP6 quality"
+            );
+            // Default tables are not placed in the stream (MIL-STD-188-198A
+            // §5.2.2.4.1, §5.2.2.5.1.8); custom tables are.
+            let has_tables = level == 0;
+            assert_eq!(layout.body(0xDB).is_some(), has_tables, "{what}: DQT");
+            assert_eq!(layout.body(0xC4).is_some(), has_tables, "{what}: DHT");
+            let floor = if level == 1 { 25.0 } else { 30.0 };
+            let p = psnr(&pixels(bands), &decoded);
+            assert!(p >= floor, "{what}: PSNR {p:.1} dB");
+        }
+    }
+
+    #[test]
+    fn custom_table_code_keeps_the_quality_of_the_image() {
+        // COMRAT 00.0 (general purpose, custom tables) is the commonest value;
+        // read as a quality factor it gave quality 1. Copying such an image
+        // keeps its quality: the encoder uses JPEG_QUALITY, by default 75.
+        let (_, comrat, decoded) = write_c3(1, "B", &[("COMRAT", serde_json::json!("00.0"))]);
+        assert_eq!(comrat, "00.0");
+        let p = psnr(&pixels(1), &decoded);
+        assert!(p >= 35.0, "PSNR {p:.1} dB");
+    }
+
+    #[test]
+    fn jpeg_quality_sets_the_quality_of_custom_tables() {
+        let size = |quality: serde_json::Value| {
+            let (file, comrat, decoded) = write_c3(1, "B", &[("JPEG_QUALITY", quality)]);
+            assert_eq!(comrat, "00.0");
+            (file.len(), psnr(&pixels(1), &decoded))
+        };
+        let (low_len, low_psnr) = size(serde_json::json!(10));
+        let (high_len, high_psnr) = size(serde_json::json!("95"));
+        assert!(high_len > low_len, "{high_len} <= {low_len}");
+        assert!(
+            high_psnr > low_psnr + 5.0,
+            "{high_psnr:.1} vs {low_psnr:.1} dB"
+        );
+        // Default tables take precedence over JPEG_QUALITY.
+        let (q2, _, _) = write_c3(
+            1,
+            "B",
+            &[
+                ("COMRAT", serde_json::json!("00.2")),
+                ("JPEG_QUALITY", serde_json::json!(95)),
+            ],
+        );
+        let layout = first_stream(&q2);
+        assert_eq!(layout.body(0xE6).unwrap()[16], 2, "APP6 quality");
+        assert!(layout.body(0xDB).is_none(), "default tables in the stream");
     }
 }
 

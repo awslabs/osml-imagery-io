@@ -38,7 +38,7 @@ class TestJpegLossyRoundtrip:
         array, pixel_type, num_bands, num_rows, num_cols = image_tuple
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "C3", "COMRAT": "75.0"},
+            metadata_hints={"IC": "C3", "JPEG_QUALITY": "75"},
         )
         assert_lossy_quality(array, decoded)
 
@@ -49,7 +49,7 @@ class TestJpegLossyRoundtrip:
         array, pixel_type, num_bands, num_rows, num_cols = image_tuple
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "P"},
+            metadata_hints={"IC": "C3", "JPEG_QUALITY": "75", "IMODE": "P"},
         )
         assert_lossy_quality(array, decoded)
 
@@ -60,7 +60,7 @@ class TestJpegLossyRoundtrip:
         array, pixel_type, num_bands, num_rows, num_cols = image_tuple
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "B"},
+            metadata_hints={"IC": "C3", "JPEG_QUALITY": "75", "IMODE": "B"},
             block_width=16,
             block_height=16,
         )
@@ -74,7 +74,7 @@ class TestJpegLossyRoundtrip:
         # IMODE=S needs more than one block (MIL-STD-188-198A 5.2.3.3.2.2).
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "S"},
+            metadata_hints={"IC": "C3", "JPEG_QUALITY": "75", "IMODE": "S"},
             block_width=16,
             block_height=16,
         )
@@ -90,7 +90,7 @@ class TestJpegLossyRoundtrip:
             with pytest.raises(Exception, match="MIL-STD-188-198A"):
                 write_and_read_jbp(
                     array, pixel_type, num_bands, num_rows, num_cols,
-                    metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": imode},
+                    metadata_hints={"IC": "C3", "JPEG_QUALITY": "75", "IMODE": imode},
                     block_width=16,
                     block_height=16,
                 )
@@ -103,7 +103,7 @@ class TestJpegLossyRoundtrip:
         with pytest.raises(Exception, match="MIL-STD-188-198A"):
             write_and_read_jbp(
                 array, pixel_type, num_bands, num_rows, num_cols,
-                metadata_hints={"IC": "C3", "COMRAT": "75.0", "IMODE": "S"},
+                metadata_hints={"IC": "C3", "JPEG_QUALITY": "75", "IMODE": "S"},
                 block_width=16,
                 block_height=16,
             )
@@ -125,7 +125,7 @@ class TestDownsampledJpegRoundtrip:
         array, pixel_type, num_bands, num_rows, num_cols = image_tuple
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "I1", "COMRAT": "75.0"},
+            metadata_hints={"IC": "I1", "JPEG_QUALITY": "75"},
             block_width=num_cols,   # I1 is single block
             block_height=num_rows,
         )
@@ -140,7 +140,7 @@ class TestDownsampledJpegRoundtrip:
 
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "I1", "COMRAT": "75.0"},
+            metadata_hints={"IC": "I1", "JPEG_QUALITY": "75"},
             block_width=num_cols,
             block_height=num_rows,
         )
@@ -155,7 +155,7 @@ class TestDownsampledJpegRoundtrip:
 
         decoded = write_and_read_jbp(
             array, pixel_type, num_bands, num_rows, num_cols,
-            metadata_hints={"IC": "I1", "COMRAT": "75.0", "IMODE": "P"},
+            metadata_hints={"IC": "I1", "JPEG_QUALITY": "75", "IMODE": "P"},
             block_width=num_cols,
             block_height=num_rows,
         )
