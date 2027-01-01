@@ -22,7 +22,7 @@ use crate::error::CodecError;
 use crate::jbp::error::JBPError;
 use crate::jbp::image::encoder::create_block_encoder;
 use crate::jbp::image::types::InterleaveMode;
-use crate::jbp::overflow::{create_overflow_des, OverflowSource};
+use crate::jbp::overflow::{create_overflow_des, OverflowSource, SECURITY_FIELDS_LEN};
 use crate::jbp::tre::{
     declared_field_ids, extract_tre_fields_from_provider, write_tre_envelopes, TreEnvelope,
 };
@@ -345,6 +345,43 @@ fn write_security_fields(
     Ok(())
 }
 
+/// The encoded security field block for `prefix` (see [`write_security_fields`]).
+///
+/// A `TRE_OVERFLOW` DES takes its security fields from the header or subheader
+/// that overflowed, and encoding them here, with the same helper that wrote that
+/// header, keeps the two byte-identical.
+fn security_block(
+    metadata_dict: &std::collections::HashMap<String, serde_json::Value>,
+    prefix: &str,
+) -> Result<Vec<u8>, JBPError> {
+    let mut block = Vec::with_capacity(SECURITY_FIELDS_LEN);
+    write_security_fields(&mut block, metadata_dict, prefix)?;
+    Ok(block)
+}
+
+/// Whether a queued DES is a `TRE_OVERFLOW` DES that the writer regenerates,
+/// and so does not write as given.
+///
+/// The DESID is the one the writer would give the DES: the `DESID` metadata
+/// value, else the asset key. Overflow of the file header and image subheader
+/// is regenerated from the TREs in the metadata, where the reader has already
+/// merged the overflowed TREs, so copying such a DES would write every
+/// overflowed TRE twice, and could leave it pointing at a field the new layout
+/// does not overflow at all.
+///
+/// A DES that continues a graphic or text subheader (`DESOFLW` `SXSHD` or
+/// `TXSHD`) is kept and written as given: the writer does not write graphic
+/// or text subheader TREs, so dropping it would lose them.
+fn is_regenerated_overflow_des(asset: &QueuedAsset) -> bool {
+    let metadata = asset.provider.metadata().entries(None);
+    let text = |key: &str| metadata.get(key).and_then(|v| v.as_str());
+    let desid = text("DESID").unwrap_or(&asset.key);
+    if desid.trim_end() != "TRE_OVERFLOW" {
+        return false;
+    }
+    !matches!(text("DESOFLW").map(str::trim_end), Some("SXSHD" | "TXSHD"))
+}
+
 /// Maximum TRE data size for IXSHD field (IXSHDL max 99999 - 3 bytes for IXSOFL).
 #[allow(dead_code)]
 const MAX_IXSHD_TRE_SIZE: usize = 99996;
@@ -450,7 +487,10 @@ impl FileHeaderTres {
 
     /// The `TRE_OVERFLOW` DES entries these fields require, in `UDHD`-then-`XHD`
     /// order. Empty when everything fit inline, which is the common case.
-    fn overflow_entries(&self) -> Vec<OverflowTreData> {
+    ///
+    /// `security_fields` is the file header's encoded FSCLAS..FSCTLN block,
+    /// which each DES takes as its own classification.
+    fn overflow_entries(&self, security_fields: &[u8]) -> Vec<OverflowTreData> {
         [
             (OverflowSource::FileHeaderUdhd, &self.udhd),
             (OverflowSource::FileHeaderXhd, &self.xhd),
@@ -463,6 +503,7 @@ impl FileHeaderTres {
             // this for file-header sources and emits DESITEM=000.
             segment_index: 0,
             envelopes: field.overflow.clone(),
+            security_fields: security_fields.to_vec(),
         })
         .collect()
     }
@@ -477,6 +518,9 @@ struct OverflowTreData {
     segment_index: u16,
     /// The TRE envelopes that overflowed
     envelopes: Vec<TreEnvelope>,
+    /// The encoded security fields of the header or subheader that overflowed,
+    /// which the `TRE_OVERFLOW` DES carries as its own DESCLAS..DESCTLN.
+    security_fields: Vec<u8>,
 }
 
 /// Encoding hints extracted from asset metadata.
@@ -1069,6 +1113,7 @@ impl JBPDatasetWriter {
                 source: OverflowSource::ImageUdid,
                 segment_index,
                 envelopes: overflow,
+                security_fields: security_block(&asset.provider.metadata().entries(None), "IS")?,
             })
         };
 
@@ -3092,11 +3137,16 @@ impl DatasetWriterImpl for JBPDatasetWriter {
             text_data.push(data);
         }
 
-        // Prepare DES segments from assets
+        // Prepare DES segments from assets. A TRE_OVERFLOW DES the caller gave
+        // for the file header or an image is dropped: that overflow is
+        // regenerated from the metadata below.
         let mut des_info = Vec::new();
         let mut des_subheaders = Vec::new();
         let mut des_data = Vec::new();
-        for asset in &des {
+        for asset in des
+            .into_iter()
+            .filter(|asset| !is_regenerated_overflow_des(asset))
+        {
             let subheader = self.create_des_subheader(asset)?;
             let data = asset.provider.raw_asset()?;
             des_info.push((subheader.len(), data.len()));
@@ -3110,7 +3160,15 @@ impl DatasetWriterImpl for JBPDatasetWriter {
         // the overflow-DES loop below, because a file-header spill adds a DES
         // and therefore changes NUMDES and the header length.
         let mut file_tres = self.serialize_file_header_tres()?;
-        overflow_tres.extend(file_tres.overflow_entries());
+        let file_security = security_block(
+            &self
+                .file_metadata
+                .as_ref()
+                .map(|m| m.entries(None))
+                .unwrap_or_default(),
+            "FS",
+        )?;
+        overflow_tres.extend(file_tres.overflow_entries(&file_security));
 
         // Create TRE_OVERFLOW DES segments for any overflow TREs
         // The DES index is 1-based, starting after any existing DES segments
@@ -3140,7 +3198,7 @@ impl DatasetWriterImpl for JBPDatasetWriter {
                 overflow_data.source,
                 overflow_data.segment_index,
                 &overflow_data.envelopes,
-                None, // Use default security fields
+                &overflow_data.security_fields,
             )?;
 
             des_info.push((overflow_subheader.len(), overflow_des_data.len()));
@@ -5571,6 +5629,187 @@ mod tests {
         // above show that it was not re-encoded.
     }
 
+    /// Offsets of every `TRE_OVERFLOW` DES subheader in a written file.
+    fn tre_overflow_des_offsets(bytes: &[u8]) -> Vec<usize> {
+        const DESID: &[u8] = b"DETRE_OVERFLOW             01";
+        bytes
+            .windows(DESID.len())
+            .enumerate()
+            .filter(|(_, w)| *w == DESID)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// How many times `needle` occurs in `bytes`.
+    fn occurrences(bytes: &[u8], needle: &[u8]) -> usize {
+        bytes.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    /// Copying every asset of a file whose TREs overflowed — including its
+    /// `TRE_OVERFLOW` DESs — writes each TRE once: the writer drops the DESs it
+    /// is given and regenerates overflow from the metadata, where the reader
+    /// has already merged the overflowed TREs. Other DESs are kept, and each
+    /// regenerated DES carries the security fields of the segment that
+    /// overflowed.
+    #[test]
+    fn copying_a_tre_overflow_des_writes_each_overflowed_tre_once() {
+        use crate::buffered::{
+            BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
+        };
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+
+        // Too big for any inline field (11 + 99990 > 99996), so each raw TRE
+        // always lands in a TRE_OVERFLOW DES. Raw TREs take part in overflow
+        // budgeting like known ones.
+        let cedata = vec![0x5a; 99_990];
+        // Metadata keys are reported sorted, so the small TRE is written first
+        // and stays inline.
+        let image_metadata = BufferedMetadataProvider::new();
+        image_metadata.set("ISCLAS", serde_json::json!("C"));
+        image_metadata.set("ISCLSY", serde_json::json!("US"));
+        image_metadata.set("ZZAINL", raw_tre(b"inline"));
+        image_metadata.set("ZZIMGX", raw_tre(&cedata));
+        let file_metadata = BufferedMetadataProvider::new();
+        file_metadata.set("FSCLAS", serde_json::json!("R"));
+        file_metadata.set("CSDIDA", csdida_metadata());
+        file_metadata.set("ZZFILX", raw_tre(&cedata));
+
+        let config = MemoryImageConfig::new(8, 8)
+            .with_bands(1)
+            .with_block_size(8, 8);
+        let image = BufferedImageAssetProvider::new("image:0", config)
+            .with_metadata(Arc::new(image_metadata));
+        image.set_full_image_bytes(&[1u8; 8 * 8]).unwrap();
+
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.ntf");
+        let mut writer = JBPDatasetWriter::with_registry(
+            &source,
+            NitfFormat::Nitf21,
+            Arc::new(StructureRegistry::new()),
+        )
+        .unwrap();
+        writer.set_metadata(Arc::new(file_metadata)).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(image)),
+                "",
+                "",
+                &[],
+            )
+            .unwrap();
+        let other = TestDataAssetProvider::new("OTHER_DES", vec![3u8; 25]);
+        writer
+            .add_asset(
+                "OTHER_DES",
+                AssetProvider::Data(Arc::new(other)),
+                "",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let source_bytes = std::fs::read(&source).unwrap();
+        assert_eq!(tre_overflow_des_offsets(&source_bytes).len(), 2);
+
+        // Copy every asset through, the TRE_OVERFLOW DESs included.
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(source_bytes)).unwrap();
+        let keys = reader.get_asset_keys(None, None);
+        assert_eq!(keys.len(), 4, "image + OTHER_DES + two TRE_OVERFLOW DESs");
+        let copy = dir.path().join("copy.ntf");
+        let mut writer = JBPDatasetWriter::with_registry(
+            &copy,
+            NitfFormat::Nitf21,
+            Arc::new(StructureRegistry::new()),
+        )
+        .unwrap();
+        writer.set_metadata(reader.metadata()).unwrap();
+        for key in &keys {
+            let asset = reader.get_asset(key).unwrap();
+            writer.add_asset(key, asset, "", "", &[]).unwrap();
+        }
+        writer.close().unwrap();
+        let bytes = std::fs::read(&copy).unwrap();
+
+        for header in [
+            b"ZZIMGX99990".as_slice(),
+            b"ZZFILX99990",
+            b"ZZAINL00006inline",
+            b"CSDIDA00070",
+        ] {
+            assert_eq!(
+                occurrences(&bytes, header),
+                1,
+                "{} must be written exactly once",
+                String::from_utf8_lossy(header)
+            );
+        }
+        assert_eq!(
+            occurrences(&bytes, b"DEOTHER_DES"),
+            1,
+            "other DESs are kept"
+        );
+
+        // One regenerated DES per overflowed field, each classified like the
+        // header it continues: DESCLAS at 29, DESCLSY at 30, DESOFLW at 196.
+        let offsets = tre_overflow_des_offsets(&bytes);
+        assert_eq!(offsets.len(), 2);
+        let by_desoflw: std::collections::HashMap<&[u8], &[u8]> = offsets
+            .iter()
+            .map(|&at| (&bytes[at + 196..at + 202], &bytes[at + 29..at + 29 + 167]))
+            .collect();
+        let image_security = by_desoflw[b"UDID  ".as_slice()];
+        assert_eq!(&image_security[..3], b"CUS");
+        assert!(image_security[3..].iter().all(|&b| b == b' '));
+        let file_security = by_desoflw[b"UDHDX ".as_slice()];
+        assert_eq!(&file_security[..1], b"R");
+        assert!(file_security[1..].iter().all(|&b| b == b' '));
+
+        // And the copy reads back with every TRE, once.
+        let reread = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        assert_eq!(reread.metadata().get_all("ZZFILX"), vec![raw_tre(&cedata)]);
+        let image_key = &reread.get_asset_keys(Some(AssetType::Image), None)[0];
+        let image_meta = reread.get_asset(image_key).unwrap().metadata();
+        assert_eq!(image_meta.get_all("ZZIMGX"), vec![raw_tre(&cedata)]);
+    }
+
+    /// A DES whose asset key says `TRE_OVERFLOW` and that has no `DESID`
+    /// metadata is dropped too, because that key is the DESID it would get.
+    #[test]
+    fn a_des_keyed_tre_overflow_is_not_written() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("keyed.ntf");
+        let mut writer = JBPDatasetWriter::with_registry(
+            &path,
+            NitfFormat::Nitf21,
+            Arc::new(StructureRegistry::new()),
+        )
+        .unwrap();
+        for key in ["TRE_OVERFLOW", "KEPT_DES"] {
+            let des = TestDataAssetProvider::new(key, vec![3u8; 25]);
+            writer
+                .add_asset(key, AssetProvider::Data(Arc::new(des)), "", "", &[])
+                .unwrap();
+        }
+        writer.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(tre_overflow_des_offsets(&bytes).is_empty());
+        assert_eq!(occurrences(&bytes, b"DEKEPT_DES"), 1);
+        let reader = crate::jbp::reader::JBPDatasetReader::from_buffer(
+            crate::owned_buffer::OwnedBuffer::from_vec(bytes),
+        )
+        .unwrap();
+        assert_eq!(
+            reader.segment_offsets().des.len(),
+            1,
+            "NUMDES counts only the kept DES"
+        );
+    }
+
     #[test]
     fn tre_container_field_packs_whole_envelopes_only() {
         use crate::jbp::tre::TreEnvelope;
@@ -7554,6 +7793,73 @@ mod metadata_writing_tests {
     // =========================================================================
     // DES subheader tests
     // =========================================================================
+
+    /// A `TRE_OVERFLOW` DES for the given DESOFLW, as the reader exposes one.
+    fn tre_overflow_des(key: &str, desoflw: &str) -> QueuedAsset {
+        let meta = MetaProvider::new()
+            .set("DESID", "TRE_OVERFLOW")
+            .set("DESOFLW", desoflw)
+            .set("DESITEM", "001");
+        make_asset(key, AssetType::Data, meta)
+    }
+
+    /// Only file-header and image overflow is regenerated; a DES continuing a
+    /// graphic or text subheader is kept, since the writer does not write
+    /// those TREs itself.
+    #[test]
+    fn only_file_header_and_image_overflow_des_are_regenerated() {
+        for desoflw in ["UDHD  ", "XHD   ", "UDID  ", "IXSHD "] {
+            assert!(
+                is_regenerated_overflow_des(&tre_overflow_des("d", desoflw)),
+                "{desoflw}"
+            );
+        }
+        for desoflw in ["SXSHD ", "TXSHD "] {
+            assert!(
+                !is_regenerated_overflow_des(&tre_overflow_des("d", desoflw)),
+                "{desoflw}"
+            );
+        }
+        let other = make_asset(
+            "d",
+            AssetType::Data,
+            MetaProvider::new().set("DESID", "OTHER"),
+        );
+        assert!(!is_regenerated_overflow_des(&other));
+    }
+
+    /// A graphic or text `TRE_OVERFLOW` DES given to the writer is written as
+    /// given, DESOFLW and DESITEM included; file-header and image ones are not.
+    #[test]
+    fn graphic_and_text_tre_overflow_des_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        for (key, desoflw) in [
+            ("des:0", "SXSHD "),
+            ("des:1", "TXSHD "),
+            ("des:2", "UDID  "),
+        ] {
+            let asset = tre_overflow_des(key, desoflw);
+            writer.add_asset(key, asset.provider, "", "", &[]).unwrap();
+        }
+        writer.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+        // DESOFLW sits right after the 167-byte security block, DESITEM after it.
+        let des = |desoflw: &str| {
+            let mut prefix = b"DETRE_OVERFLOW             01".to_vec();
+            prefix.push(b'U');
+            prefix.extend_from_slice(&[b' '; 166]);
+            prefix.extend_from_slice(desoflw.as_bytes());
+            prefix.extend_from_slice(b"001");
+            prefix
+        };
+        assert_eq!(count(&des("SXSHD ")), 1, "graphic overflow DES kept");
+        assert_eq!(count(&des("TXSHD ")), 1, "text overflow DES kept");
+        assert_eq!(count(b"UDID  001"), 0, "image overflow DES dropped");
+    }
 
     #[test]
     fn des_subheader_honors_security_from_metadata() {
