@@ -348,6 +348,41 @@ impl Jpeg2000BlockDecoder {
         Ok(info)
     }
 
+    /// Nominal tile size on the output grid, the grid NCOLS/NROWS and the
+    /// blocks are on. The codec's `reference_tile_size` is on the reference
+    /// grid, which is larger when every component is sub-sampled (XRsiz,
+    /// YRsiz > 1); without a parseable decode header it is returned as is.
+    fn output_tile_size(&self, reference_tile_size: (u32, u32)) -> (u32, u32) {
+        self.decode_header
+            .as_deref()
+            .and_then(|h| SizGeometry::parse(h).ok())
+            .map_or(reference_tile_size, |g| g.output_tile_size())
+    }
+
+    /// Upper bound on the decoded size `(width, height)` of block
+    /// `(block_row, block_col)` at `resolution_level`, for blocks of
+    /// `tile_size` on the output grid: the nominal size, clipped at the right
+    /// and bottom image edges, reduced by `2^resolution_level`.
+    fn expected_block_size(
+        &self,
+        block_row: u32,
+        block_col: u32,
+        resolution_level: u32,
+        (tile_width, tile_height): (u32, u32),
+    ) -> (u32, u32) {
+        let scale = 1u32.checked_shl(resolution_level).unwrap_or(u32::MAX);
+        let clip = |extent: u32, index: u32, size: u32| {
+            extent
+                .saturating_sub(index.saturating_mul(size))
+                .min(size)
+                .div_ceil(scale)
+        };
+        (
+            clip(self.ncols, block_col, tile_width),
+            clip(self.nrows, block_row, tile_height),
+        )
+    }
+
     /// Ensure the tile-part offset table is populated.
     ///
     /// If the table was eagerly populated from TLM markers during construction,
@@ -490,16 +525,12 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
                 .decode_tile(resident.as_bytes(), tile_index, &params)?
         };
 
-        // Calculate expected tile dimensions at this resolution level
-        let scale = 1u32 << resolution_level;
-
-        // For edge tiles, dimensions may be smaller than the nominal tile size
-        let tile_x0 = block_col * tile_width;
-        let tile_y0 = block_row * tile_height;
-        let actual_tile_width = (self.ncols - tile_x0).min(tile_width);
-        let actual_tile_height = (self.nrows - tile_y0).min(tile_height);
-        let expected_width = actual_tile_width.div_ceil(scale);
-        let expected_height = actual_tile_height.div_ceil(scale);
+        let (expected_width, expected_height) = self.expected_block_size(
+            block_row,
+            block_col,
+            resolution_level,
+            self.output_tile_size((tile_width, tile_height)),
+        );
 
         // Validate: decoded pixel count must not exceed expected (corruption guard).
         // The J2K codestream may have different geometry than the NITF subheader
@@ -651,23 +682,14 @@ impl BlockDecoder for Jpeg2000BlockDecoder {
 
         // For masked images, use block dimensions from subheader (NPPBH, NPPBV)
         // For non-masked images, use tile dimensions from the J2K codestream
-        let (tile_width, tile_height) = if self.is_masked {
+        let tile_size = if self.is_masked {
             (self.nppbh, self.nppbv)
         } else {
             let (tw, th, _, _) = self.tile_grid_info()?;
-            (tw, th)
+            self.output_tile_size((tw, th))
         };
-
-        // Calculate expected tile dimensions at this resolution level
-        let scale = 1u32 << resolution_level;
-
-        // For edge tiles, dimensions may be smaller than the nominal tile size
-        let tile_x0 = block_col * tile_width;
-        let tile_y0 = block_row * tile_height;
-        let actual_tile_width = (self.ncols.saturating_sub(tile_x0)).min(tile_width);
-        let actual_tile_height = (self.nrows.saturating_sub(tile_y0)).min(tile_height);
-        let expected_width = actual_tile_width.div_ceil(scale);
-        let expected_height = actual_tile_height.div_ceil(scale);
+        let (expected_width, expected_height) =
+            self.expected_block_size(block_row, block_col, resolution_level, tile_size);
 
         // Validate: decoded pixel count must not exceed expected (corruption guard).
         // The J2K codestream may have different geometry than the NITF subheader
@@ -1601,6 +1623,91 @@ mod tests {
         assert_eq!(decoder.level_origin(), (0, 0));
         decoder.decode_header = None;
         assert_eq!(decoder.level_origin(), (0, 0));
+    }
+
+    fn subsampled_pattern(c: usize, i: u32, j: u32) -> u8 {
+        ((i * 5 + j * 11 + c as u32 * 71) % 251) as u8
+    }
+
+    /// Every component sub-sampled by 4: a 256x256 reference grid with 128x128
+    /// tiles is a 64x64 image of 32x32 blocks, as in the NITF conformance test
+    /// files. The expected block size comes from the output-grid tile size, not
+    /// the reference-grid one, so block column 1 does not start past NCOLS.
+    #[test]
+    fn test_decode_block_all_components_subsampled() {
+        use crate::j2k::ffi::encode_with_geometry;
+        let cs = encode_with_geometry(
+            (0, 0),
+            (256, 256),
+            (0, 0),
+            (128, 128),
+            &[(4, 4); 3],
+            2,
+            subsampled_pattern,
+        );
+        let mut decoder = real_decoder(cs, 64, 64, (32, 32));
+        decoder.nbands = 3;
+        let (tw, th, tiles_x, tiles_y) = decoder.tile_grid_info().unwrap();
+        assert_eq!((tw, th, tiles_x, tiles_y), (128, 128, 2, 2));
+        assert_eq!(decoder.output_tile_size((tw, th)), (32, 32));
+        for (level, size) in [(0u32, 32u32), (1, 16)] {
+            for row in 0..2 {
+                for col in 0..2 {
+                    assert_eq!(
+                        decoder.expected_block_size(row, col, level, (32, 32)),
+                        (size, size)
+                    );
+                    let (data, shape) = decoder
+                        .decode_block(row, col, level, None)
+                        .unwrap_or_else(|e| panic!("level {level} block ({row}, {col}): {e}"))
+                        .into_test_parts();
+                    assert_eq!(shape, [3, size, size]);
+                    if level == 0 {
+                        let (bx, by) = (col * 32, row * 32);
+                        let expected: Vec<u8> = (0..3)
+                            .flat_map(|c| {
+                                (by..by + 32).flat_map(move |y| {
+                                    (bx..bx + 32).map(move |x| subsampled_pattern(c, x, y))
+                                })
+                            })
+                            .collect();
+                        assert_eq!(data, expected, "block ({row}, {col})");
+                    }
+                }
+            }
+        }
+        // The single-codestream path sizes its guard the same way: the first
+        // tile, decoded as the last block, is within bounds.
+        let (_, shape) = decoder
+            .decode_block_at_offset(0, 1, 1, 0, None)
+            .unwrap()
+            .into_test_parts();
+        assert_eq!(shape, [3, 32, 32]);
+    }
+
+    /// Blocks past the image edge have an expected size of zero instead of
+    /// underflowing.
+    #[test]
+    fn test_expected_block_size_clips_at_image_edges() {
+        use crate::j2k::ffi::encode_with_geometry;
+        let cs = encode_with_geometry(
+            (0, 0),
+            (40, 37),
+            (0, 0),
+            (16, 16),
+            &[(1, 1)],
+            2,
+            origin_pattern,
+        );
+        let decoder = real_decoder(cs, 37, 40, (16, 16));
+        assert_eq!(decoder.expected_block_size(2, 2, 0, (16, 16)), (8, 5));
+        assert_eq!(decoder.expected_block_size(2, 2, 1, (16, 16)), (4, 3));
+        assert_eq!(decoder.expected_block_size(3, 3, 0, (16, 16)), (0, 0));
+        assert_eq!(decoder.expected_block_size(0, 0, 40, (16, 16)), (1, 1));
+        assert_eq!(
+            decoder.expected_block_size(u32::MAX, 0, 0, (16, 16)),
+            (16, 0)
+        );
     }
 
     #[test]
