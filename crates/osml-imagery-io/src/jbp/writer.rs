@@ -63,6 +63,72 @@ fn text_field(value: &str, size: usize, field: &str) -> Result<Vec<u8>, JBPError
     Ok(bytes)
 }
 
+/// Whether an IC names JPEG DCT compression (JBP Table 5.13-5: C3, or M3 masked).
+fn is_jpeg_dct_ic(ic: &str) -> bool {
+    matches!(ic.trim(), "C3" | "M3")
+}
+
+/// The band count an IREP requires, or `None` when it allows any number
+/// (NODISPLY, MULTI, NVECTOR) or is not a known IREP (JBP §5.13.2.22).
+fn irep_band_count(irep: &str) -> Option<u32> {
+    match irep {
+        "MONO" | "RGB/LUT" => Some(1),
+        "RGB" | "YCbCr601" => Some(3),
+        "POLAR" | "VPH" => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether the writer can record a metadata IREP for an image with `nbands`
+/// bands as given (JBP §5.13.2.22, Table 5.13-3).
+///
+/// RGB/LUT is never writable: it needs three colour LUTs on its band, and the
+/// writer writes none (NLUTSn is 0). YCbCr601 depends on how the pixels were
+/// coded and is decided separately.
+fn irep_is_writable(irep: &str, nbands: u32) -> bool {
+    match irep {
+        "NODISPLY" | "MULTI" | "NVECTOR" => nbands >= 1,
+        "MONO" | "RGB" | "POLAR" | "VPH" => irep_band_count(irep) == Some(nbands),
+        _ => false,
+    }
+}
+
+/// Whether a list of IREPBANDn values (trimmed, one per band) is legal for an
+/// IREP (JBP §5.13.2.24, Table 5.13-3, Table 5.13-7).
+///
+/// LU is not accepted for any IREP, because it marks a band displayed through
+/// a LUT and the writer writes no LUTs. RGB and YCbCr601 need each of their
+/// three values once, in any order; MULTI may mark R, G and B at most once each.
+fn irepbands_are_valid(irep: &str, irepbands: &[String]) -> bool {
+    let all_in = |allowed: &[&str]| irepbands.iter().all(|b| allowed.contains(&b.as_str()));
+    let count = |value: &str| irepbands.iter().filter(|b| *b == value).count();
+    match irep {
+        "MONO" | "POLAR" => all_in(&["M", ""]),
+        "RGB" => ["R", "G", "B"].iter().all(|v| count(v) == 1) && irepbands.len() == 3,
+        "YCbCr601" => ["Y", "Cb", "Cr"].iter().all(|v| count(v) == 1) && irepbands.len() == 3,
+        "MULTI" => {
+            all_in(&["M", "R", "G", "B", "N", ""]) && ["R", "G", "B"].iter().all(|v| count(v) <= 1)
+        }
+        _ => all_in(&[""]),
+    }
+}
+
+/// The IREPBANDn the writer derives for band `band` (from 0) of an image with
+/// IREP `irep` (JBP Table 5.13-7): M for MONO, R, G, B for RGB, Y, Cb, Cr for
+/// YCbCr601, and blank for every other IREP.
+fn derived_irepband(irep: &str, band: usize) -> &'static str {
+    match (irep, band) {
+        ("MONO", _) => "M",
+        ("RGB", 0) => "R",
+        ("RGB", 1) => "G",
+        ("RGB", 2) => "B",
+        ("YCbCr601", 0) => "Y",
+        ("YCbCr601", 1) => "Cb",
+        ("YCbCr601", 2) => "Cr",
+        _ => "",
+    }
+}
+
 /// Look up a metadata text field by name and encode it into `size` bytes with
 /// [`text_field`]. Falls back to `default` when the key is absent.
 ///
@@ -1208,13 +1274,11 @@ impl JBPDatasetWriter {
                 nbpp: image_provider.num_bits_per_pixel(),
                 abpp: image_provider.actual_bits_per_pixel(),
                 pvtype: Self::pixel_type_to_pvtype(image_provider.pixel_value_type()),
-                irep: match image_provider.num_bands() {
-                    1 => "MONO".to_string(),
-                    3 => {
-                        Self::three_band_irep(&asset.provider.metadata().entries(None)).to_string()
-                    }
-                    _ => "MULTI".to_string(),
-                },
+                irep: Self::image_irep(
+                    image_provider.num_bands(),
+                    &asset.provider.metadata().entries(None),
+                    image_provider.as_ref(),
+                ),
                 // Default block sizes from provider - may be overridden by encoding hints
                 nppbh: image_provider.num_pixels_per_block_horizontal(),
                 nppbv: image_provider.num_pixels_per_block_vertical(),
@@ -1242,6 +1306,118 @@ impl JBPDatasetWriter {
         } else {
             "RGB"
         }
+    }
+
+    /// The IREP the writer records for an image (JBP §5.13.2.12).
+    ///
+    /// A three-band JPEG DCT image takes [`Self::three_band_irep`]. Otherwise
+    /// the metadata IREP is kept when the band count allows it (JBP §5.13.2.22,
+    /// Table 5.13-3) and it describes the pixels as written; see
+    /// [`irep_is_writable`] and [`Self::ycbcr_irep`]. When it is absent or
+    /// does not fit, the band count decides: one band is MONO, three RGB, any
+    /// other number MULTI.
+    fn image_irep(
+        nbands: u32,
+        dict: &HashMap<String, serde_json::Value>,
+        provider: &dyn ImageAssetProvider,
+    ) -> String {
+        let field = |key: &str| dict.get(key).and_then(|v| v.as_str()).map(str::trim);
+        let ic = field("IC").unwrap_or("NC");
+        if nbands == 3 && is_jpeg_dct_ic(ic) {
+            return Self::three_band_irep(dict).to_string();
+        }
+        match field("IREP") {
+            Some("YCbCr601") if nbands == 3 => Self::ycbcr_irep(ic, provider).to_string(),
+            Some(irep) if irep_is_writable(irep, nbands) => irep.to_string(),
+            _ => match nbands {
+                1 => "MONO",
+                3 => "RGB",
+                _ => "MULTI",
+            }
+            .to_string(),
+        }
+    }
+
+    /// The IREP of a three-band image whose metadata says YCbCr601, written
+    /// with an IC other than JPEG DCT.
+    ///
+    /// YCbCr601 means the bands were YCbCr before compression, which JBP
+    /// §5.12.1.2 allows for JPEG DCT and JPEG 2000 only. The pixels handed to
+    /// the writer are those YCbCr bands only if the provider says they were
+    /// not decoded from JPEG DCT ([`ImageAssetProvider::pixel_coding`]; a
+    /// buffered copy reports its source's): the reader converts a YCbCr601
+    /// JPEG DCT image to RGB. So:
+    ///
+    /// - pixels decoded from JPEG DCT, or from a provider that does not say
+    ///   how its pixels were coded (a buffered image without a source), are
+    ///   RGB;
+    /// - stored YCbCr bands keep YCbCr601 under a JPEG 2000 IC, and are MULTI
+    ///   under any other IC, where no IREP names them and RGB would mislabel
+    ///   them.
+    fn ycbcr_irep(ic: &str, provider: &dyn ImageAssetProvider) -> &'static str {
+        let stored = provider
+            .pixel_coding()
+            .is_some_and(|kind| kind != crate::codec::CodecKind::Jpeg);
+        let jpeg_2000 = matches!(ic, "C8" | "CB" | "M8" | "MB" | "CD" | "CE" | "MD" | "ME");
+        match (stored, jpeg_2000) {
+            (false, _) => "RGB",
+            (true, true) => "YCbCr601",
+            (true, false) => "MULTI",
+        }
+    }
+
+    /// IREPBANDn and ISUBCATn for each band, as written (JBP Tables 5.13-7
+    /// and 5.13-8).
+    ///
+    /// The metadata band list (`BAND_INFO`, or `BAND_INFO_EXTENDED` past nine
+    /// bands) is used when it has one entry per band. Its ISUBCATn values are
+    /// then kept. Its IREPBANDn values are kept when the written IREP is the
+    /// metadata IREP (or is RGB for JPEG DCT, which codes three bands in RGB
+    /// under IMODE=B whatever the metadata IREP), they are legal for it
+    /// ([`irepbands_are_valid`]), and the image is not JPEG DCT coded in
+    /// YCbCr601, whose encoder converts the bands to Y, Cb, Cr in that order.
+    /// Otherwise IREPBANDn is derived from the written IREP.
+    fn band_representations(
+        dict: &HashMap<String, serde_json::Value>,
+        irep: &str,
+        nbands: u32,
+    ) -> Vec<(String, String)> {
+        let field = |key: &str| dict.get(key).and_then(|v| v.as_str()).map(str::trim);
+        let band_field = |band: &serde_json::Value, key: &str| {
+            band.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let bands = dict
+            .get("BAND_INFO")
+            .or_else(|| dict.get("BAND_INFO_EXTENDED"))
+            .and_then(|v| v.as_array())
+            .filter(|bands| bands.len() == nbands as usize);
+        let jpeg_dct = is_jpeg_dct_ic(field("IC").unwrap_or("NC"));
+        // JPEG DCT codes three bands in RGB whatever the metadata IREP was
+        // (IMODE=B, Table VII), keeping their order: R, G and B labels still
+        // say which band is which.
+        let irep_kept = field("IREP") == Some(irep) || (irep == "RGB" && jpeg_dct);
+        let kept_irepbands = bands
+            .filter(|_| irep_kept && !(jpeg_dct && irep == "YCbCr601"))
+            .map(|bands| {
+                bands
+                    .iter()
+                    .map(|band| band_field(band, "IREPBAND").trim().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|irepbands| irepbands_are_valid(irep, irepbands));
+        (0..nbands as usize)
+            .map(|band| {
+                let irepband = match &kept_irepbands {
+                    Some(irepbands) => irepbands[band].clone(),
+                    None => derived_irepband(irep, band).to_string(),
+                };
+                let isubcat = bands.map_or_else(String::new, |b| band_field(&b[band], "ISUBCAT"));
+                (irepband, isubcat)
+            })
+            .collect()
     }
 
     /// Collect the set of provided block coordinates from an ImageAssetProvider.
@@ -1482,7 +1658,7 @@ impl JBPDatasetWriter {
     /// - Provider num_bands overrides metadata NBANDS
     /// - Provider pixel_type overrides metadata PVTYPE
     /// - Provider dimensions override metadata NROWS/NCOLS
-    /// - IREP inconsistent with band count logs a warning
+    /// - IREP inconsistent with band count, or not written as given, logs a warning
     ///
     /// # Arguments
     /// * `asset` - The queued asset containing metadata
@@ -1576,50 +1752,36 @@ impl JBPDatasetWriter {
             }
         }
 
-        // Check for IREP/band count mismatch
-        // IREP values and their expected band counts:
-        // - MONO: 1 band
-        // - RGB: 3 bands
-        // - RGB/LUT: 1 band (lookup table)
-        // - MULTI: any number of bands
-        // - NODISPLY: any number of bands
-        // - NVECTOR: any number of bands
-        // - POLAR: 2 bands
-        // - VPH: 2 bands
+        // Check the metadata IREP against the band count (JBP §5.13.2.22):
+        // MONO and RGB/LUT take 1 band, RGB and YCbCr601 3, POLAR and VPH 2,
+        // and MULTI, NODISPLY and NVECTOR any number. One that fits but is
+        // still not written (see `image_irep`) is reported too.
         if let Some(irep_value) = dict.get("IREP") {
             if let Some(meta_irep) = irep_value.as_str() {
                 let meta_irep_trimmed = meta_irep.trim();
-                let expected_bands: Option<u32> = match meta_irep_trimmed {
-                    "MONO" => Some(1),
-                    "RGB" => Some(3),
-                    "RGB/LUT" => Some(1),
-                    "POLAR" | "VPH" => Some(2),
-                    // MULTI, NODISPLY, NVECTOR can have any number of bands
-                    _ => None,
-                };
-
-                if let Some(expected) = expected_bands {
-                    if expected != image_props.nbands {
+                let written = image_props.irep.trim();
+                match irep_band_count(meta_irep_trimmed) {
+                    Some(expected) if expected != image_props.nbands => {
                         warnings.push(format!(
                             "IREP '{}' inconsistent with {} bands, using provider band count",
                             meta_irep_trimmed, image_props.nbands
                         ));
                     }
+                    _ if meta_irep_trimmed != written => {
+                        warnings.push(format!(
+                            "IREP '{meta_irep_trimmed}' does not describe the {} bands as \
+                             written, writing IREP '{written}'",
+                            image_props.nbands
+                        ));
+                    }
+                    _ => {}
                 }
             }
         } else {
             // Also check the IREP from image_props (which comes from the provider config)
             // against the actual band count
             let irep_trimmed = image_props.irep.trim();
-            let expected_bands: Option<u32> = match irep_trimmed {
-                "MONO" => Some(1),
-                "RGB" => Some(3),
-                "RGB/LUT" => Some(1),
-                "POLAR" | "VPH" => Some(2),
-                _ => None,
-            };
-
-            if let Some(expected) = expected_bands {
+            if let Some(expected) = irep_band_count(irep_trimmed) {
                 if expected != image_props.nbands {
                     warnings.push(format!(
                         "IREP '{}' inconsistent with {} bands, using provider band count",
@@ -2509,22 +2671,13 @@ impl JBPDatasetWriter {
         }
 
         // Band info for each band
-        for band in 0..props.nbands {
+        let bands = Self::band_representations(&metadata_dict, props.irep.trim(), props.nbands);
+        for (band, (irepband, isubcat)) in bands.iter().enumerate() {
             // IREPBAND (2) - Band Representation
-            let irepband = match props.irep.trim() {
-                "MONO" => "M ",
-                "RGB" if band == 0 => "R ",
-                "RGB" if band == 1 => "G ",
-                "RGB" if band == 2 => "B ",
-                // JBP Table 5.13-3: YCbCr601 bands are Y, Cb, Cr.
-                "YCbCr601" if band == 0 => "Y ",
-                "YCbCr601" if band == 1 => "Cb",
-                "YCbCr601" if band == 2 => "Cr",
-                _ => "  ",
-            };
-            subheader.extend_from_slice(irepband.as_bytes());
+            subheader.extend_from_slice(&text_field(irepband, 2, "IREPBAND")?);
             // ISUBCAT (6) - Band Subcategory
-            subheader.extend_from_slice(&[b' '; 6]);
+            let name = format!("ISUBCAT{}", band + 1);
+            subheader.extend_from_slice(&text_field(isubcat, 6, &name)?);
             // IFC (1) - Band Image Filter Condition
             subheader.extend_from_slice(b"N");
             // IMFLT (3) - Band Standard Image Filter Code
@@ -10274,5 +10427,630 @@ mod masked_nc_edge_block_tests {
                 }
             }
         }
+    }
+}
+
+/// IREP, IREPBANDn and ISUBCATn come from the metadata when they fit the
+/// image (JBP §5.13.2.12, §5.13.2.22, Tables 5.13-3 and 5.13-7).
+#[cfg(test)]
+mod band_representation_tests {
+    use super::*;
+    use crate::buffered::{
+        BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
+    };
+    use crate::jbp::JBPDatasetReader;
+    use crate::owned_buffer::OwnedBuffer;
+    use crate::traits::DatasetReaderImpl;
+
+    /// An 8 x 8 single-block image with `bands` bands and metadata `IC`,
+    /// `IMODE=B`, `IREP` (if given) and one `BAND_INFO` entry per element of
+    /// `band_info` (IREPBAND, ISUBCAT).
+    fn image(
+        bands: u32,
+        ic: &str,
+        irep: Option<&str>,
+        band_info: &[(&str, &str)],
+    ) -> BufferedImageAssetProvider {
+        sized_image(8, bands, ic, irep, band_info)
+    }
+
+    /// [`image`], `size` x `size` pixels.
+    fn sized_image(
+        size: u32,
+        bands: u32,
+        ic: &str,
+        irep: Option<&str>,
+        band_info: &[(&str, &str)],
+    ) -> BufferedImageAssetProvider {
+        let config = MemoryImageConfig::new(size, size)
+            .with_bands(bands)
+            .with_block_size(size, size);
+        let meta = BufferedMetadataProvider::new();
+        meta.set("IC", serde_json::json!(ic));
+        meta.set("IMODE", serde_json::json!("B"));
+        if let Some(irep) = irep {
+            meta.set("IREP", serde_json::json!(irep));
+        }
+        if !band_info.is_empty() {
+            let list: Vec<_> = band_info
+                .iter()
+                .map(|(irepband, isubcat)| {
+                    serde_json::json!({"IREPBAND": irepband, "ISUBCAT": isubcat})
+                })
+                .collect();
+            meta.set("BAND_INFO", serde_json::Value::Array(list));
+        }
+        let provider =
+            BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(meta));
+        provider
+            .set_block_bytes(0, 0, &vec![7u8; (size * size * bands) as usize])
+            .unwrap();
+        provider
+    }
+
+    /// Writes `provider` as a NITF and reads its first image back.
+    fn round_trip(provider: BufferedImageAssetProvider) -> Arc<dyn ImageAssetProvider> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(provider)),
+                "Image",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(file)).unwrap();
+        reader
+            .get_asset("image:0")
+            .unwrap()
+            .as_image()
+            .unwrap()
+            .clone()
+    }
+
+    /// The written IREP and each band's (IREPBAND, ISUBCAT), trimmed.
+    fn written(image: &dyn ImageAssetProvider) -> (String, Vec<(String, String)>) {
+        let entries = image.metadata().entries(None);
+        let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap().trim().to_string();
+        let bands = entries["BAND_INFO"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|band| (text(band, "IREPBAND"), text(band, "ISUBCAT")))
+            .collect();
+        (entries["IREP"].as_str().unwrap().trim().to_string(), bands)
+    }
+
+    fn owned(bands: &[(&str, &str)]) -> Vec<(String, String)> {
+        bands
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    // (bands, metadata IREP, metadata BAND_INFO, written IREP, written BAND_INFO)
+    type Case<'a> = (
+        u32,
+        Option<&'a str>,
+        &'a [(&'a str, &'a str)],
+        &'a str,
+        &'a [(&'a str, &'a str)],
+    );
+
+    fn check(cases: &[Case]) {
+        for &(bands, irep, band_info, want_irep, want_bands) in cases {
+            let what = format!("{bands} bands, IREP {irep:?}, BAND_INFO {band_info:?}");
+            let image = round_trip(image(bands, "NC", irep, band_info));
+            let (got_irep, got_bands) = written(image.as_ref());
+            assert_eq!(got_irep, want_irep, "{what}: IREP");
+            assert_eq!(got_bands, owned(want_bands), "{what}: BAND_INFO");
+        }
+    }
+
+    #[test]
+    fn metadata_irep_is_kept_when_it_fits_the_bands() {
+        check(&[
+            // A non-displayable segment stays non-displayable.
+            (1, Some("NODISPLY"), &[("", "M")], "NODISPLY", &[("", "M")]),
+            (
+                2,
+                Some("NODISPLY"),
+                &[("", "I"), ("", "Q")],
+                "NODISPLY",
+                &[("", "I"), ("", "Q")],
+            ),
+            // Three MULTI bands do not become RGB.
+            (
+                3,
+                Some("MULTI"),
+                &[("", ""), ("M", ""), ("M", "")],
+                "MULTI",
+                &[("", ""), ("M", ""), ("M", "")],
+            ),
+            (
+                3,
+                Some("MULTI"),
+                &[],
+                "MULTI",
+                &[("", ""), ("", ""), ("", "")],
+            ),
+            (
+                4,
+                Some("MULTI"),
+                &[("R", ""), ("G", ""), ("B", ""), ("", "")],
+                "MULTI",
+                &[("R", ""), ("G", ""), ("B", ""), ("", "")],
+            ),
+            (1, Some("MONO"), &[("M", "")], "MONO", &[("M", "")]),
+            (1, Some("MONO"), &[("", "")], "MONO", &[("", "")]),
+            // RGB bands may come in any order.
+            (
+                3,
+                Some("RGB"),
+                &[("B", ""), ("G", ""), ("R", "")],
+                "RGB",
+                &[("B", ""), ("G", ""), ("R", "")],
+            ),
+            (
+                2,
+                Some("POLAR"),
+                &[("M", ""), ("", "")],
+                "POLAR",
+                &[("M", ""), ("", "")],
+            ),
+            // No IREP: the band count decides.
+            (1, None, &[], "MONO", &[("M", "")]),
+            (2, None, &[], "MULTI", &[("", ""), ("", "")]),
+            (3, None, &[], "RGB", &[("R", ""), ("G", ""), ("B", "")]),
+        ]);
+    }
+
+    #[test]
+    fn metadata_that_does_not_fit_falls_back_to_the_band_count() {
+        check(&[
+            // The IREP's band count is not the image's.
+            (
+                3,
+                Some("MONO"),
+                &[],
+                "RGB",
+                &[("R", ""), ("G", ""), ("B", "")],
+            ),
+            (1, Some("RGB"), &[], "MONO", &[("M", "")]),
+            // Not an IREP.
+            (1, Some("GREY"), &[], "MONO", &[("M", "")]),
+            // RGB/LUT and LU need LUTs, which are not written.
+            (1, Some("RGB/LUT"), &[("LU", "")], "MONO", &[("M", "")]),
+            (
+                2,
+                Some("MULTI"),
+                &[("", ""), ("LU", "")],
+                "MULTI",
+                &[("", ""), ("", "")],
+            ),
+            // IREPBANDs not legal for the IREP are derived from it; ISUBCATs stay.
+            (
+                3,
+                Some("RGB"),
+                &[("R", "A"), ("R", "B"), ("B", "C")],
+                "RGB",
+                &[("R", "A"), ("G", "B"), ("B", "C")],
+            ),
+            (
+                2,
+                Some("NODISPLY"),
+                &[("M", ""), ("M", "")],
+                "NODISPLY",
+                &[("", ""), ("", "")],
+            ),
+            // MULTI marks R, G and B at most once each.
+            (
+                3,
+                Some("MULTI"),
+                &[("R", ""), ("R", ""), ("G", "")],
+                "MULTI",
+                &[("", ""), ("", ""), ("", "")],
+            ),
+            // A band list of the wrong length is ignored.
+            (
+                3,
+                Some("MULTI"),
+                &[("M", "X"), ("M", "Y")],
+                "MULTI",
+                &[("", ""), ("", ""), ("", "")],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn ycbcr601_describes_only_stored_ycbcr_bands() {
+        // Pixels of unknown coding (a buffered image) are taken to be RGB, as
+        // the reader returns a YCbCr601 JPEG DCT image.
+        check(&[(
+            3,
+            Some("YCbCr601"),
+            &[("Y", ""), ("Cb", ""), ("Cr", "")],
+            "RGB",
+            &[("R", ""), ("G", ""), ("B", "")],
+        )]);
+
+        // An uncompressed image's pixels are its stored bands: YCbCr601 is
+        // kept under JPEG 2000, and is MULTI where no IREP can name them.
+        let stored = round_trip(image(3, "NC", None, &[]));
+        assert_eq!(
+            JBPDatasetWriter::ycbcr_irep("C8", stored.as_ref()),
+            "YCbCr601"
+        );
+        assert_eq!(
+            JBPDatasetWriter::ycbcr_irep("MD", stored.as_ref()),
+            "YCbCr601"
+        );
+        assert_eq!(JBPDatasetWriter::ycbcr_irep("NC", stored.as_ref()), "MULTI");
+        let buffered = image(3, "NC", None, &[]);
+        assert_eq!(JBPDatasetWriter::ycbcr_irep("C8", &buffered), "RGB");
+    }
+
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn ycbcr601_pixels_decoded_from_jpeg_are_rgb() {
+        // The reader converts a YCbCr601 JPEG DCT image to RGB, so its pixels
+        // are RGB whatever IC they are written with next.
+        let mut provider = image(3, "C3", None, &[]);
+        let meta = BufferedMetadataProvider::new();
+        meta.set("IC", serde_json::json!("C3"));
+        meta.set("IMODE", serde_json::json!("P"));
+        provider = provider.with_metadata(Arc::new(meta));
+        let decoded = round_trip(provider);
+        assert_eq!(written(decoded.as_ref()).0, "YCbCr601");
+        let copy = BufferedImageAssetProvider::from_provider("image:0", decoded.clone()).unwrap();
+        for ic in ["C8", "NC"] {
+            assert_eq!(
+                JBPDatasetWriter::ycbcr_irep(ic, decoded.as_ref()),
+                "RGB",
+                "{ic}"
+            );
+            assert_eq!(JBPDatasetWriter::ycbcr_irep(ic, &copy), "RGB", "{ic}: copy");
+        }
+    }
+
+    #[test]
+    fn replaced_metadata_irep_is_reported() {
+        let warnings = |provider: BufferedImageAssetProvider| {
+            let asset = QueuedAsset {
+                key: "image:0".to_string(),
+                title: String::new(),
+                description: String::new(),
+                roles: vec![],
+                segment_type: SegmentType::Image,
+                provider: AssetProvider::Image(Arc::new(provider)),
+            };
+            let props = JBPDatasetWriter::extract_image_properties(&asset);
+            JBPDatasetWriter::detect_and_resolve_conflicts(&asset, &props)
+        };
+        assert!(warnings(image(2, "NC", Some("NODISPLY"), &[])).is_empty());
+        let band_count = warnings(image(3, "NC", Some("MONO"), &[]));
+        assert_eq!(band_count.len(), 1);
+        assert!(
+            band_count[0].contains("inconsistent with 3 bands"),
+            "{band_count:?}"
+        );
+        let lut = warnings(image(1, "NC", Some("RGB/LUT"), &[]));
+        assert_eq!(lut.len(), 1);
+        assert!(lut[0].contains("writing IREP 'MONO'"), "{lut:?}");
+        let ycbcr = warnings(image(3, "NC", Some("YCbCr601"), &[]));
+        assert!(ycbcr[0].contains("writing IREP 'RGB'"), "{ycbcr:?}");
+    }
+
+    /// `inner`'s pixels, with `config` as their coding.
+    struct Coded {
+        inner: BufferedImageAssetProvider,
+        config: crate::codec::CodecConfig,
+    }
+
+    impl Coded {
+        fn j2k(inner: BufferedImageAssetProvider) -> Self {
+            let params = crate::codec::J2kParams {
+                main_header: None,
+                resolution_level: 0,
+                pixel_type: None,
+            };
+            let config = crate::codec::CodecConfig::new(crate::codec::Params::J2k(params));
+            Self { inner, config }
+        }
+
+        fn jpeg(inner: BufferedImageAssetProvider) -> Self {
+            let params = crate::codec::JpegParams {
+                bits_per_pixel: 8,
+                num_bands: 3,
+                block_width: 8,
+                block_height: 8,
+                imode: InterleaveMode::P,
+                color_space: crate::codec::JpegColor::YCbCr601,
+                default_tables: None,
+            };
+            let config = crate::codec::CodecConfig::new(crate::codec::Params::Jpeg(params));
+            Self { inner, config }
+        }
+    }
+
+    impl AssetMetadata for Coded {
+        fn key(&self) -> &str {
+            self.inner.key()
+        }
+        fn title(&self) -> &str {
+            self.inner.title()
+        }
+        fn description(&self) -> &str {
+            self.inner.description()
+        }
+        fn media_type(&self) -> &str {
+            self.inner.media_type()
+        }
+        fn roles(&self) -> &[crate::Role] {
+            self.inner.roles()
+        }
+        fn raw_asset(&self) -> crate::Result<bytes::Bytes> {
+            self.inner.raw_asset()
+        }
+        fn metadata(&self) -> Arc<dyn MetadataProvider> {
+            self.inner.metadata()
+        }
+    }
+
+    impl ImageAssetProvider for Coded {
+        fn has_block(&self, row: u32, col: u32, level: u32) -> crate::Result<bool> {
+            self.inner.has_block(row, col, level)
+        }
+        fn get_block(
+            &self,
+            row: u32,
+            col: u32,
+            level: u32,
+            bands: Option<&[u32]>,
+        ) -> crate::Result<crate::tensor::DlTensor> {
+            self.inner.get_block(row, col, level, bands)
+        }
+        fn num_resolution_levels(&self) -> u32 {
+            self.inner.num_resolution_levels()
+        }
+        fn num_bands(&self) -> u32 {
+            self.inner.num_bands()
+        }
+        fn num_rows(&self) -> u32 {
+            self.inner.num_rows()
+        }
+        fn num_columns(&self) -> u32 {
+            self.inner.num_columns()
+        }
+        fn num_pixels_per_block_horizontal(&self) -> u32 {
+            self.inner.num_pixels_per_block_horizontal()
+        }
+        fn num_pixels_per_block_vertical(&self) -> u32 {
+            self.inner.num_pixels_per_block_vertical()
+        }
+        fn num_bits_per_pixel(&self) -> u32 {
+            self.inner.num_bits_per_pixel()
+        }
+        fn actual_bits_per_pixel(&self) -> u32 {
+            self.inner.actual_bits_per_pixel()
+        }
+        fn pixel_value_type(&self) -> crate::types::PixelType {
+            self.inner.pixel_value_type()
+        }
+        fn pad_pixel_value(&self) -> f64 {
+            self.inner.pad_pixel_value()
+        }
+        fn codec_config(&self) -> Option<crate::codec::CodecConfig> {
+            Some(self.config.clone())
+        }
+    }
+
+    #[test]
+    fn buffered_copy_is_coded_like_its_source() {
+        let stored: Arc<dyn ImageAssetProvider> = Arc::new(Coded::j2k(image(3, "NC", None, &[])));
+        let copy = BufferedImageAssetProvider::from_provider("image:0", stored).unwrap();
+        assert_eq!(copy.pixel_coding(), Some(crate::codec::CodecKind::J2k));
+        assert!(
+            copy.codec_config().is_none(),
+            "its own chunks are not decodable"
+        );
+        assert_eq!(JBPDatasetWriter::ycbcr_irep("C8", &copy), "YCbCr601");
+        assert_eq!(JBPDatasetWriter::ycbcr_irep("NC", &copy), "MULTI");
+        let copy_of_copy = BufferedImageAssetProvider::from_provider("image:0", Arc::new(copy));
+        assert_eq!(
+            JBPDatasetWriter::ycbcr_irep("C8", &copy_of_copy.unwrap()),
+            "YCbCr601"
+        );
+
+        // Pixels a JPEG decoder produced are RGB, in a copy too.
+        let decoded: Arc<dyn ImageAssetProvider> = Arc::new(Coded::jpeg(image(3, "NC", None, &[])));
+        let copy = BufferedImageAssetProvider::from_provider("image:0", decoded).unwrap();
+        assert_eq!(JBPDatasetWriter::ycbcr_irep("C8", &copy), "RGB");
+    }
+
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn stored_ycbcr_bands_keep_ycbcr601_and_their_order_under_jpeg_2000() {
+        let source = || {
+            // Large enough for the JPEG 2000 encoder's resolution levels.
+            let provider = sized_image(
+                64,
+                3,
+                "C8",
+                Some("YCbCr601"),
+                &[("Cr", "A"), ("Cb", "B"), ("Y", "C")],
+            );
+            Coded::j2k(provider)
+        };
+        let want = owned(&[("Cr", "A"), ("Cb", "B"), ("Y", "C")]);
+        let props = JBPDatasetWriter::extract_image_properties(&QueuedAsset {
+            key: "image:0".to_string(),
+            title: String::new(),
+            description: String::new(),
+            roles: vec![],
+            segment_type: SegmentType::Image,
+            provider: AssetProvider::Image(Arc::new(source())),
+        });
+        assert_eq!(props.irep, "YCbCr601");
+
+        let write = |provider: Arc<dyn ImageAssetProvider>| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("image.ntf");
+            let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+            writer
+                .add_asset("image:0", AssetProvider::Image(provider), "Image", "", &[])
+                .unwrap();
+            writer.close().unwrap();
+            let file = std::fs::read(&path).unwrap();
+            let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(file)).unwrap();
+            let image = reader
+                .get_asset("image:0")
+                .unwrap()
+                .as_image()
+                .unwrap()
+                .clone();
+            written(image.as_ref())
+        };
+        assert_eq!(
+            write(Arc::new(source())),
+            ("YCbCr601".to_string(), want.clone())
+        );
+        // A buffered copy of the same source writes the same.
+        let copy = BufferedImageAssetProvider::from_provider("image:0", Arc::new(source()));
+        assert_eq!(
+            write(Arc::new(copy.unwrap())),
+            ("YCbCr601".to_string(), want)
+        );
+    }
+
+    /// IREPBAND and ISUBCAT from [`JBPDatasetWriter::band_representations`]
+    /// for metadata `fields`, written IREP `irep` and `nbands` bands, where
+    /// `BAND_INFO`/`BAND_INFO_EXTENDED` entries are (IREPBAND, ISUBCAT).
+    fn representations(
+        fields: &[(&str, serde_json::Value)],
+        irep: &str,
+        nbands: u32,
+    ) -> Vec<(String, String)> {
+        let dict = fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect::<HashMap<_, _>>();
+        JBPDatasetWriter::band_representations(&dict, irep, nbands)
+    }
+
+    fn band_list(bands: &[(&str, &str)]) -> serde_json::Value {
+        bands
+            .iter()
+            .map(
+                |(irepband, isubcat)| serde_json::json!({"IREPBAND": irepband, "ISUBCAT": isubcat}),
+            )
+            .collect()
+    }
+
+    #[test]
+    fn jpeg_dct_keeps_rgb_band_order_and_derives_ycbcr601() {
+        use serde_json::json;
+        let bgr = band_list(&[("B", ""), ("G", ""), ("R", "")]);
+        // Bands coded directly in RGB keep their order.
+        for imode in ["B", "P"] {
+            let fields = [
+                ("IC", json!("C3")),
+                ("IMODE", json!(imode)),
+                ("IREP", json!("RGB")),
+                ("BAND_INFO", bgr.clone()),
+            ];
+            assert_eq!(
+                representations(&fields, "RGB", 3),
+                owned(&[("B", ""), ("G", ""), ("R", "")]),
+                "IMODE={imode}"
+            );
+        }
+        // IMODE=B codes any three bands in RGB, so R, G, B labels from a
+        // MULTI image still name its bands.
+        let fields = [
+            ("IC", json!("C3")),
+            ("IMODE", json!("B")),
+            ("IREP", json!("MULTI")),
+            ("BAND_INFO", bgr.clone()),
+        ];
+        assert_eq!(
+            representations(&fields, "RGB", 3),
+            owned(&[("B", ""), ("G", ""), ("R", "")])
+        );
+        let fields = [
+            ("IC", json!("C3")),
+            ("IMODE", json!("B")),
+            ("IREP", json!("MULTI")),
+            ("BAND_INFO", band_list(&[("M", ""), ("", ""), ("", "")])),
+        ];
+        assert_eq!(
+            representations(&fields, "RGB", 3),
+            owned(&[("R", ""), ("G", ""), ("B", "")])
+        );
+        // Bands coded in YCbCr601 are always Y, Cb, Cr.
+        let fields = [
+            ("IC", json!("C3")),
+            ("IMODE", json!("P")),
+            ("IREP", json!("YCbCr601")),
+            ("BAND_INFO", band_list(&[("Cr", ""), ("Cb", ""), ("Y", "")])),
+        ];
+        assert_eq!(
+            representations(&fields, "YCbCr601", 3),
+            owned(&[("Y", ""), ("Cb", ""), ("Cr", "")])
+        );
+    }
+
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn jpeg_dct_rgb_round_trip_keeps_band_order() {
+        // Each band has its own value, so the pixels must stay in the band
+        // their label names.
+        const LEVELS: [u8; 3] = [40, 130, 220];
+        for (imode, meta_irep) in [("B", "RGB"), ("P", "RGB"), ("B", "MULTI")] {
+            let what = format!("IMODE={imode}, IREP {meta_irep}");
+            let provider = image(3, "C3", Some(meta_irep), &[("B", ""), ("G", ""), ("R", "")]);
+            let pixels: Vec<u8> = LEVELS.iter().flat_map(|&v| [v; 64]).collect();
+            provider.set_block_bytes(0, 0, &pixels).unwrap();
+            let meta = BufferedMetadataProvider::from_provider(provider.metadata().as_ref());
+            meta.set("IMODE", serde_json::json!(imode));
+            let image = round_trip(provider.with_metadata(Arc::new(meta)));
+            let (irep, bands) = written(image.as_ref());
+            assert_eq!(irep, "RGB", "{what}");
+            assert_eq!(bands, owned(&[("B", ""), ("G", ""), ("R", "")]), "{what}");
+            let block = image.get_block(0, 0, 0, None).unwrap();
+            for (band, got) in block.as_bytes().unwrap().chunks(64).enumerate() {
+                let worst = got.iter().map(|v| v.abs_diff(LEVELS[band])).max().unwrap();
+                assert!(worst <= 2, "{what}: band {band} is off by {worst}");
+            }
+        }
+    }
+
+    #[test]
+    fn more_than_nine_bands_come_from_band_info_extended() {
+        // A file with more than nine bands lists them in BAND_INFO_EXTENDED
+        // (NBANDS=0, XBANDS).
+        let bands: Vec<(String, String)> = (0..10)
+            .map(|b| {
+                (
+                    if b == 3 { "N" } else { "" }.to_string(),
+                    format!("{}", 400 + b),
+                )
+            })
+            .collect();
+        let list: Vec<(&str, &str)> = bands
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let fields = [
+            ("IC", serde_json::json!("NC")),
+            ("IREP", serde_json::json!("MULTI")),
+            ("BAND_INFO_EXTENDED", band_list(&list)),
+        ];
+        assert_eq!(representations(&fields, "MULTI", 10), bands);
     }
 }

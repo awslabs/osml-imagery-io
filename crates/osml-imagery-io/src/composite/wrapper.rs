@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::codec::{CodecConfig, TileIndex};
+use crate::codec::{CodecConfig, CodecKind, TileIndex};
 use crate::tensor::DlTensor;
 use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
 use crate::types::PixelType;
@@ -149,5 +149,9 @@ impl ImageAssetProvider for OverviewAssetWrapper {
 
     fn codec_config(&self) -> Option<CodecConfig> {
         self.inner.codec_config()
+    }
+
+    fn pixel_coding(&self) -> Option<CodecKind> {
+        self.inner.pixel_coding()
     }
 }

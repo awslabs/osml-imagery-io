@@ -568,14 +568,16 @@ Three bands with `IMODE=P` can be coded in either colour space MIL-STD-188-198A
 | Metadata `IREP` | Coded as | Written `IREP` / `IREPBANDn` |
 |-----------------|----------|------------------------------|
 | not set, or anything but `RGB` | YCbCr601, Cb and Cr subsampled 2×2 (4:2:0) | `YCbCr601` / `Y`, `Cb`, `Cr` |
-| `RGB` | R, G, B as they are, at full resolution, no colour transform | `RGB` / `R`, `G`, `B` |
+| `RGB` | R, G, B as they are, at full resolution, no colour transform | `RGB` / the metadata `BAND_INFO` order (such as `B`, `G`, `R`), else `R`, `G`, `B` |
 
 The pixels you pass are RGB in both cases, and reading the file returns RGB (see
 [JPEG Color Space Handling in NITF](working-with-pixels.md#jpeg-color-space-handling-in-nitf)).
 YCbCr601 gives smaller files; direct RGB avoids the chroma subsampling. Copying a NITF
 image keeps its metadata, so a copy of an `IREP=RGB` image stays RGB-coded. With
 `IMODE=B` the three bands are always coded directly as RGB (Table VII), and `IREP` is
-`RGB`.
+`RGB`, whatever the metadata `IREP`. Their `IREPBANDn` are the metadata `BAND_INFO`
+values when those label `R`, `G` and `B` once each (such as `B`, `G`, `R`), else `R`,
+`G`, `B`.
 
 `COMRAT` is the code JBP Table 5.13-6 defines for JPEG DCT, `XX.Y`: `XX` is the image
 data type (`00` general purpose, `01` VIS, `02` IR, `03` SAR, `04` downsampled JPEG) and
