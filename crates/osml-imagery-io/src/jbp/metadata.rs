@@ -28,7 +28,7 @@ use crate::parser::codec;
 use crate::parser::{StructureDefinition, StructureRegistry};
 use crate::traits::MetadataProvider;
 
-use super::tre::TreEnvelope;
+use super::tre::{TreEnvelope, RAW_DATA_KEY, RAW_LENGTH_KEY};
 use super::tre_fields;
 
 /// Metadata provider for NITF file header fields.
@@ -258,9 +258,9 @@ impl TagStore {
                 Ok(None) | Err(_) => {
                     let mut raw_dict = serde_json::Map::new();
                     let hex: String = envelope.data.iter().map(|b| format!("{:02x}", b)).collect();
-                    raw_dict.insert("_raw".to_string(), serde_json::Value::String(hex));
+                    raw_dict.insert(RAW_DATA_KEY.to_string(), serde_json::Value::String(hex));
                     raw_dict.insert(
-                        "_length".to_string(),
+                        RAW_LENGTH_KEY.to_string(),
                         serde_json::Value::Number(envelope.data.len().into()),
                     );
                     serde_json::Value::Object(raw_dict)

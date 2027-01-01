@@ -200,6 +200,25 @@ raw_hex = unknown["_raw"]
 byte_count = unknown["_length"]
 ```
 
+The writer emits each TRE in this form verbatim — CETAG, a CEL computed from the
+decoded bytes, then the bytes themselves — so a copied file keeps extensions the
+library does not model. What a copy does and does not preserve:
+
+- Raw TREs are written in file-header and image-subheader metadata. Graphic and
+  text subheader TREs are not written yet, raw or otherwise.
+- File-header TREs are always written to `XHD` and image TREs to `UDID`, so a TRE
+  read from `UDHD` or `IXSHD` comes back in the other field.
+- The instances of one tag keep their order. Order *across* tags follows the
+  provider's key order: the reader's own provider reports file order, but
+  `BufferedMetadataProvider` (including `from_provider`) sorts its keys.
+
+`_length` is informational and may be omitted when authoring one by hand. `_raw`
+must be an even-length hex string of at most 99,999 bytes. That limit is the width
+of the 5-digit CEL field, and it deliberately allows more than the 1 to 99,985
+bytes JBP permits, so that opaque data passes through unchanged. The raw form is
+written as is in strict encoding mode too, and under a tag that does have a
+definition.
+
 Overflow TREs stored in data extension segments are resolved automatically —
 you don't need to chase them across segments.
 
