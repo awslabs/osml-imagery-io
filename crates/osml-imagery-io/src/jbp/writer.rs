@@ -5849,6 +5849,144 @@ mod tests {
         assert_eq!(image_meta.get_all("ZZIMGX"), vec![raw_tre(&cedata)]);
     }
 
+    /// A regenerated `TRE_OVERFLOW` DES encodes the security fields it takes
+    /// from the overflowed header like that header does: ECS-A one byte per
+    /// character (`µ` is 0xB5), values longer than the field truncated, so the
+    /// 167-byte block keeps DESOFLW at 196 and the file reads back.
+    #[test]
+    fn tre_overflow_des_security_fields_are_ecs_a_bytes_of_fixed_width() {
+        use crate::buffered::{
+            BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
+        };
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+
+        // The expected 167-byte block: each (width, bytes) field truncated to
+        // its width and space-padded.
+        fn block(fields: &[(usize, &[u8])]) -> Vec<u8> {
+            const WIDTHS: [usize; 16] = [1, 2, 11, 2, 20, 2, 8, 4, 1, 8, 43, 1, 40, 1, 8, 15];
+            let mut out = Vec::new();
+            for (i, width) in WIDTHS.into_iter().enumerate() {
+                let value = fields.get(i).map_or(&b""[..], |f| {
+                    assert_eq!(f.0, width);
+                    f.1
+                });
+                let mut field = value[..value.len().min(width)].to_vec();
+                field.resize(width, b' ');
+                out.extend(field);
+            }
+            assert_eq!(out.len(), 167);
+            out
+        }
+
+        let long_caut = "Classification authority name longer than forty bytes";
+        let long_ctln = "CONTROL-NUMBER-0123456789";
+        let cedata = vec![0x5a; 99_990];
+        let image_metadata = BufferedMetadataProvider::new();
+        image_metadata.set("ISCLAS", serde_json::json!("R"));
+        image_metadata.set("ISCLTX", serde_json::json!("µ release Â¿"));
+        image_metadata.set("ISCAUT", serde_json::json!(long_caut));
+        image_metadata.set("ZZIMGX", raw_tre(&cedata));
+        let file_metadata = BufferedMetadataProvider::new();
+        file_metadata.set("FSCLAS", serde_json::json!("C"));
+        file_metadata.set("FSCODE", serde_json::json!("µµµµµµµµµµµµµµ"));
+        file_metadata.set("FSCTLN", serde_json::json!(long_ctln));
+        file_metadata.set("ZZFILX", raw_tre(&cedata));
+
+        let config = MemoryImageConfig::new(8, 8)
+            .with_bands(1)
+            .with_block_size(8, 8);
+        let image = BufferedImageAssetProvider::new("image:0", config)
+            .with_metadata(Arc::new(image_metadata));
+        image.set_full_image_bytes(&[1u8; 8 * 8]).unwrap();
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("overflow.ntf");
+        let mut writer = JBPDatasetWriter::with_registry(
+            &path,
+            NitfFormat::Nitf21,
+            Arc::new(StructureRegistry::new()),
+        )
+        .unwrap();
+        writer.set_metadata(Arc::new(file_metadata)).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(image)),
+                "",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        let cltx = b"\xb5 release \xc2\xbf";
+        let image_block = block(&[
+            (1, b"R"),
+            (2, b""),
+            (11, b""),
+            (2, b""),
+            (20, b""),
+            (2, b""),
+            (8, b""),
+            (4, b""),
+            (1, b""),
+            (8, b""),
+            (43, cltx),
+            (1, b""),
+            (40, long_caut.as_bytes()),
+        ]);
+        let file_block = block(&[
+            (1, b"C"),
+            (2, b""),
+            (11, &[0xb5; 14]),
+            (2, b""),
+            (20, b""),
+            (2, b""),
+            (8, b""),
+            (4, b""),
+            (1, b""),
+            (8, b""),
+            (43, b""),
+            (1, b""),
+            (40, b""),
+            (1, b""),
+            (8, b""),
+            (15, long_ctln.as_bytes()),
+        ]);
+
+        let offsets = tre_overflow_des_offsets(&bytes);
+        assert_eq!(offsets.len(), 2);
+        let mut seen = Vec::new();
+        for at in offsets {
+            let desoflw = &bytes[at + 196..at + 202];
+            let expected = match desoflw {
+                b"UDID  " => &image_block,
+                b"XHD   " => &file_block,
+                other => panic!("unexpected DESOFLW {:?}", String::from_utf8_lossy(other)),
+            };
+            assert_eq!(&bytes[at + 29..at + 196], expected.as_slice());
+            // DESITEM and DESSHL follow the 167-byte block, then the DES data.
+            let desitem: &[u8] = if desoflw == b"UDID  " { b"001" } else { b"000" };
+            assert_eq!(&bytes[at + 202..at + 205], desitem);
+            assert_eq!(&bytes[at + 205..at + 209], b"0000");
+            assert_eq!(&bytes[at + 209..at + 211], b"ZZ");
+            seen.push(desoflw.to_vec());
+        }
+        seen.sort();
+        assert_eq!(seen, vec![b"UDID  ".to_vec(), b"XHD   ".to_vec()]);
+
+        // The declared DES subheader lengths match what was written: the file
+        // reads back with both overflowed TREs.
+        let reread = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        assert_eq!(reread.metadata().get_all("ZZFILX"), vec![raw_tre(&cedata)]);
+        let image_key = &reread.get_asset_keys(Some(AssetType::Image), None)[0];
+        let image_meta = reread.get_asset(image_key).unwrap().metadata();
+        assert_eq!(image_meta.get_all("ZZIMGX"), vec![raw_tre(&cedata)]);
+    }
+
     /// Write an 8x8 single-band NITF whose one image carries `metadata`, and
     /// return the image subheader metadata read back from it.
     fn image_metadata_round_trip(
