@@ -4949,8 +4949,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("unknown_file_tre.ntf");
 
-        // ZZZZZZ has no registry definition; serialization drops it rather than
-        // failing the write. Same pre-existing behavior as segment TREs.
+        // ZZZZZZ has no registry definition and is not in the reader's raw form,
+        // so there is nothing to write it from; it is dropped with a warning rather
+        // than failing the write. Same behavior as segment TREs.
         let file_metadata = BufferedMetadataProvider::new();
         file_metadata.set("ZZZZZZ", serde_json::json!({ "SOMEFIELD": "1" }));
 
@@ -5424,6 +5425,150 @@ mod tests {
         let entries = reader.metadata().entries(None);
         let secura = entries["SECURA"].as_object().expect("SECURA nested dict");
         assert_eq!(secura["SECURITY"], "41".repeat(SECLEN));
+    }
+
+    /// The reader's raw form of a TRE it has no definition for.
+    fn raw_tre(cedata: &[u8]) -> serde_json::Value {
+        let hex: String = cedata.iter().map(|b| format!("{b:02x}")).collect();
+        serde_json::json!({"_raw": hex, "_length": cedata.len()})
+    }
+
+    /// A TRE with no definition, in the raw form the reader exposes it as, is
+    /// written to the file header verbatim and reads back unchanged.
+    #[test]
+    fn unknown_file_header_tre_round_trips_byte_identical() {
+        use crate::buffered::BufferedMetadataProvider;
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+        use file_header_offsets as off;
+
+        // Arbitrary bytes, including ones no BCS field would allow.
+        let cedata = [0x00, 0xff, b'A', b' ', 0x7f, 0x80, b'9'];
+        let file_metadata = BufferedMetadataProvider::new();
+        file_metadata.set("ZZTEST", raw_tre(&cedata));
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("unknown_tre.ntf");
+        let bytes = write_nitf_with_file_metadata(&path, Some(Arc::new(file_metadata)));
+
+        let envelope = [b"ZZTEST00007".as_slice(), &cedata].concat();
+        assert_eq!(
+            &bytes[off::XHDL..off::XHDL + 5],
+            format!("{:05}", 3 + envelope.len()).as_bytes(),
+            "XHDL"
+        );
+        assert_eq!(
+            &bytes[off::XHDL + 8..off::XHDL + 8 + envelope.len()],
+            envelope.as_slice(),
+            "the envelope is written verbatim after XHDLOFL"
+        );
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        assert_eq!(reader.metadata().get_all("ZZTEST"), vec![raw_tre(&cedata)]);
+    }
+
+    /// An unknown TRE still has a length, so it takes part in the overflow
+    /// budget: one too large for the inline field goes whole to the DES.
+    #[test]
+    fn oversized_unknown_file_header_tre_goes_entirely_to_overflow() {
+        use crate::buffered::BufferedMetadataProvider;
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+        use file_header_offsets as off;
+
+        // 11 + 99990 bytes is over the 99996-byte inline cap.
+        let cedata = vec![0x5a; 99_990];
+        let file_metadata = BufferedMetadataProvider::new();
+        file_metadata.set("CSDIDA", csdida_metadata());
+        file_metadata.set("ZZTEST", raw_tre(&cedata));
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("unknown_overflow.ntf");
+        let bytes = write_nitf_with_file_metadata(&path, Some(Arc::new(file_metadata)));
+
+        // CSDIDA (81 bytes) stays inline; the unknown TRE is in the overflow DES.
+        let xhdl = off::XHDL + off::DES_INFO_ENTRY;
+        assert_eq!(&bytes[xhdl..xhdl + 5], format!("{:05}", 3 + 81).as_bytes());
+        assert_eq!(&bytes[xhdl + 5..xhdl + 8], b"001", "XHDLOFL");
+        assert_tre_overflow_des(&bytes, "UDHDX ");
+        let envelope_header = b"ZZTEST99990";
+        assert!(bytes
+            .windows(envelope_header.len())
+            .any(|w| w == envelope_header));
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        let entries = reader.metadata().entries(None);
+        assert_eq!(entries["ZZTEST"], raw_tre(&cedata));
+        assert_eq!(entries["CSDIDA"]["TIME"], "20210726022422");
+    }
+
+    /// In an image subheader, unknown TREs keep their place among known ones,
+    /// and a known-tag TRE in raw form is written as is, not re-encoded.
+    #[test]
+    fn unknown_image_tres_round_trip_in_order() {
+        use crate::buffered::{
+            BufferedImageAssetProvider, BufferedMetadataProvider, MemoryImageConfig,
+        };
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+        use crate::types::AssetType;
+
+        let first = b"first".to_vec();
+        let second = vec![0x01, 0x02];
+        let metadata = BufferedMetadataProvider::new();
+        metadata.set_all("ZZTEST", vec![raw_tre(&first), raw_tre(&second)]);
+        // GEOLOB has a definition, but 5 bytes cannot be a 48-byte GEOLOB.
+        metadata.set("GEOLOB", raw_tre(b"00036"));
+
+        let config = MemoryImageConfig::new(8, 8)
+            .with_bands(1)
+            .with_block_size(8, 8);
+        let provider =
+            BufferedImageAssetProvider::new("test_image", config).with_metadata(Arc::new(metadata));
+        provider.set_full_image_bytes(&[1u8; 8 * 8]).unwrap();
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("unknown_image_tres.ntf");
+        let registry = Arc::new(StructureRegistry::new());
+        let mut writer =
+            JBPDatasetWriter::with_registry(&path, NitfFormat::Nitf21, registry).unwrap();
+        writer
+            .add_asset(
+                "test_image",
+                AssetProvider::Image(Arc::new(provider)),
+                "Test",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        // BufferedMetadataProvider reports keys sorted, so GEOLOB precedes ZZTEST.
+        let udid = [
+            b"GEOLOB0000500036".as_slice(),
+            b"ZZTEST00005first",
+            b"ZZTEST00002\x01\x02",
+        ]
+        .concat();
+        assert!(
+            bytes.windows(udid.len()).any(|w| w == udid.as_slice()),
+            "UDID should hold the three envelopes verbatim, in order"
+        );
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        let key = &reader.get_asset_keys(Some(AssetType::Image), None)[0];
+        let asset = reader.get_asset(key).unwrap();
+        let meta = asset.as_image().unwrap().metadata();
+        assert_eq!(
+            meta.get_all("ZZTEST"),
+            vec![raw_tre(&first), raw_tre(&second)]
+        );
+        // GEOLOB reads back through its definition, so only the written bytes
+        // above show that it was not re-encoded.
     }
 
     #[test]

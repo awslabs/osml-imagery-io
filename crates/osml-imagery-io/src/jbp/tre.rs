@@ -21,6 +21,26 @@ const CEL_SIZE: usize = 5;
 /// Minimum TRE envelope size (CETAG + CEL)
 const MIN_ENVELOPE_SIZE: usize = CETAG_SIZE + CEL_SIZE;
 
+/// Largest CEDATA a raw TRE may carry: the most the 5-digit CEL field can hold.
+///
+/// This is the field width, not the JBP value range. JBP §5.9.3.1.1.2 (and
+/// MIL-STD-2500C Table A-7) give CEL the range 00001 to 99985. The writer is
+/// deliberately more permissive: it passes through whatever an opaque TRE carries
+/// as long as the length can be written, so 0 and 99986–99999 are accepted too.
+/// Do not tighten this to the JBP range.
+pub(crate) const MAX_CEDATA_SIZE: usize = 99_999;
+
+/// Key holding the hex-encoded CEDATA of a TRE in raw form.
+///
+/// The reader exposes a TRE whose tag has no definition as
+/// `{"_raw": "<hex>", "_length": N}`. The writer recognises that exact shape and
+/// emits the envelope verbatim, and it honours the shape under a tag that does
+/// have a definition as well.
+pub(crate) const RAW_DATA_KEY: &str = "_raw";
+
+/// Key holding the CEDATA byte count alongside [`RAW_DATA_KEY`].
+pub(crate) const RAW_LENGTH_KEY: &str = "_length";
+
 /// Raw TRE envelope containing tag, and data.
 ///
 /// The TRE envelope is the wrapper structure for Tagged Record Extensions in NITF files.
@@ -247,6 +267,44 @@ impl TreFieldGroup {
     pub fn insert(&mut self, field_name: impl Into<String>, value: serde_json::Value) {
         self.fields.insert(field_name.into(), value);
     }
+
+    /// The hex-encoded CEDATA, when this group is the reader's raw form of a TRE.
+    ///
+    /// See [`is_raw_tre_fields`] for the shape. `None` means the group holds
+    /// ordinary field values to be serialized through a definition.
+    pub fn raw_cedata(&self) -> Option<&str> {
+        if !is_raw_tre_fields(self.fields.iter().map(|(k, v)| (k.as_str(), v))) {
+            return None;
+        }
+        self.fields.get(RAW_DATA_KEY).and_then(|v| v.as_str())
+    }
+}
+
+/// Whether a TRE value is the reader's raw form: a string under `_raw`, and at
+/// most an `_length` beside it.
+///
+/// `_length` is informational. The written CEL always comes from the decoded
+/// bytes, so a stale or missing `_length` cannot produce a malformed envelope.
+fn is_raw_tre_fields<'a>(
+    mut fields: impl Iterator<Item = (&'a str, &'a serde_json::Value)>,
+) -> bool {
+    let mut has_data = false;
+    let all_raw_keys = fields.all(|(key, value)| match key {
+        RAW_DATA_KEY => {
+            has_data = value.is_string();
+            has_data
+        }
+        RAW_LENGTH_KEY => true,
+        _ => false,
+    });
+    all_raw_keys && has_data
+}
+
+/// Whether a metadata value is the reader's raw form of a TRE.
+fn is_raw_tre_value(value: &serde_json::Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| is_raw_tre_fields(obj.iter().map(|(k, v)| (k.as_str(), v))))
 }
 
 /// Build a TRE field group from a CETAG and a JSON object of field values.
@@ -304,9 +362,12 @@ pub fn declared_field_ids(definition: &StructureDefinition) -> HashSet<String> {
 /// reader-backed provider and sorted for [`BufferedMetadataProvider`]. Both are
 /// stable, which envelope output requires.
 ///
-/// A key that is neither a declared header field nor a known TRE cannot be written
-/// and is skipped with a warning — the pre-existing unknown-TRE write gap, now
-/// surfaced instead of silent.
+/// A TRE this library has no definition for is kept when its value is the raw
+/// form the reader produces (`{"_raw": "<hex>", "_length": N}`), so a read → write
+/// copy passes unmodelled extensions through unchanged. The check is per instance:
+/// any instance in raw form is kept, whatever its tag. An object-valued key that
+/// is neither a declared header field, a known TRE, nor raw cannot be written and
+/// is skipped with a warning, as is an empty object under a known tag.
 ///
 /// [`BufferedMetadataProvider`]: crate::buffered::BufferedMetadataProvider
 ///
@@ -329,26 +390,43 @@ pub fn extract_tre_fields_from_provider(
         .keys()
         .iter()
         .filter(|key| !header_field_ids.contains(&key.trim().to_uppercase()))
-        .filter(|key| {
-            if lookup_definition(registry, key).is_some() {
-                return true;
-            }
-            // Only complain about values shaped like a TRE. A stray scalar under an
-            // unrecognized key is a plain field the container does not declare, not
-            // an extension the caller expected to be written.
-            if matches!(provider.get_value(key), Some(serde_json::Value::Object(o)) if !o.is_empty())
-            {
-                eprintln!(
-                    "Warning: no TRE definition for '{}'; it cannot be written and was skipped",
-                    key.trim()
-                );
-            }
-            false
-        })
         .flat_map(|tag| {
+            let defined = lookup_definition(registry, tag).is_some();
+            let mut warned = false;
             provider
                 .get_all(tag)
                 .into_iter()
+                .filter(|instance| {
+                    let empty = matches!(instance, serde_json::Value::Object(o) if o.is_empty());
+                    if defined && empty {
+                        // An empty object carries nothing to serialize. It is what
+                        // the reader yields for a known tag whose CEDATA decoded to
+                        // no fields, so say it is dropped rather than drop it silently.
+                        if !warned {
+                            warned = true;
+                            eprintln!(
+                                "Warning: TRE '{}' has no field values; it cannot be written and was skipped",
+                                tag.trim()
+                            );
+                        }
+                        return false;
+                    }
+                    if defined || is_raw_tre_value(instance) {
+                        return true;
+                    }
+                    // Only complain about values shaped like a TRE. A stray scalar
+                    // under an unrecognized key is a plain field the container does
+                    // not declare, not an extension the caller expected to be written.
+                    if !warned && matches!(instance, serde_json::Value::Object(o) if !o.is_empty())
+                    {
+                        warned = true;
+                        eprintln!(
+                            "Warning: no TRE definition for '{}'; it cannot be written and was skipped",
+                            tag.trim()
+                        );
+                    }
+                    false
+                })
                 .filter_map(|instance| group_from_object(tag, &instance))
                 .collect::<Vec<_>>()
         })
@@ -908,6 +986,83 @@ mod tests {
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].tag, "GEOLOB");
+    }
+
+    #[test]
+    fn extract_tre_fields_from_provider_keeps_raw_instances_of_unknown_tags() {
+        // NOPEXX has no definition; its raw instances are kept in order, while a
+        // field-valued instance of the same tag still cannot be written.
+        let raw = |hex: &str| serde_json::json!({"_raw": hex, "_length": hex.len() / 2});
+        let provider = OrderedTreProvider {
+            get_all: vec![
+                (
+                    "GEOLOB".to_string(),
+                    vec![serde_json::json!({"ARV": "000360000"})],
+                ),
+                (
+                    "NOPEXX".to_string(),
+                    vec![raw("41"), serde_json::json!({"A": "1"}), raw("4243")],
+                ),
+            ],
+            fields: std::collections::HashMap::new(),
+        };
+
+        let registry = StructureRegistry::new();
+        let header_fields = image_subheader_fields(&registry);
+
+        let groups = extract_tre_fields_from_provider(&provider, &registry, &header_fields);
+
+        let summary: Vec<(&str, Option<&str>)> = groups
+            .iter()
+            .map(|g| (g.tag.as_str(), g.raw_cedata()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("GEOLOB", None),
+                ("NOPEXX", Some("41")),
+                ("NOPEXX", Some("4243"))
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_tre_fields_from_provider_skips_empty_instances_of_known_tags() {
+        // A known tag whose CEDATA decoded to no fields reads back as `{}`; there is
+        // nothing to write it from, so it is skipped (with a warning) and the
+        // remaining instances are kept.
+        let provider = OrderedTreProvider {
+            get_all: vec![(
+                "GEOLOB".to_string(),
+                vec![
+                    serde_json::json!({}),
+                    serde_json::json!({"ARV": "000360000"}),
+                ],
+            )],
+            fields: std::collections::HashMap::new(),
+        };
+
+        let registry = StructureRegistry::new();
+        let header_fields = image_subheader_fields(&registry);
+
+        let groups = extract_tre_fields_from_provider(&provider, &registry, &header_fields);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].get("ARV"), Some(&serde_json::json!("000360000")));
+    }
+
+    #[test]
+    fn raw_tre_shape_is_exact() {
+        assert!(is_raw_tre_value(&serde_json::json!({"_raw": "00"})));
+        assert!(is_raw_tre_value(
+            &serde_json::json!({"_raw": "00", "_length": 1})
+        ));
+        assert!(!is_raw_tre_value(&serde_json::json!({"_length": 1})));
+        assert!(!is_raw_tre_value(&serde_json::json!({"_raw": 7})));
+        assert!(!is_raw_tre_value(
+            &serde_json::json!({"_raw": "00", "X": "1"})
+        ));
+        assert!(!is_raw_tre_value(&serde_json::json!("00")));
     }
 
     #[test]

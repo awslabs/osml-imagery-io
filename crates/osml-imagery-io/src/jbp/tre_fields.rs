@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use super::tre::{TreEnvelope, TreFieldGroup};
+use super::tre::{TreEnvelope, TreFieldGroup, MAX_CEDATA_SIZE};
 use crate::parser::codec;
 use crate::parser::{
     AccessError, StructureAccessor, StructureDefinition, StructureRegistry, WriteError,
@@ -92,8 +92,14 @@ pub fn serialize_tre_fields(
 
 /// Serialize a TRE field group to a TreEnvelope.
 ///
-/// This is a convenience function that combines `serialize_tre_fields` with
-/// `TreEnvelope::new` to create a complete TRE envelope.
+/// A group in the reader's raw form (`{"_raw": "<hex>", "_length": N}`, see
+/// [`TreFieldGroup::raw_cedata`]) is emitted verbatim: its CEDATA is the decoded
+/// hex and its CEL is that byte count. The reader produces this form for a tag
+/// with no definition, so this is how such a TRE survives a read → write copy
+/// unchanged. The writer also honours the raw form under a tag that has a
+/// definition: it is checked before any definition lookup and regardless of `strict`,
+/// which governs field-level encoding only. Otherwise the fields are serialized
+/// through the tag's definition with [`serialize_tre_fields`].
 ///
 /// # Arguments
 ///
@@ -102,18 +108,22 @@ pub fn serialize_tre_fields(
 ///
 /// # Returns
 ///
-/// * `Ok(Some(envelope))` - If a definition exists and serialization succeeded
-/// * `Ok(None)` - If no definition exists for this TRE tag (unknown TRE)
-/// * `Err` - If serialization or envelope creation failed
+/// * `Ok(Some(envelope))` - If the group is raw, or a definition exists and
+///   serialization succeeded
+/// * `Ok(None)` - If the group is not raw and no definition exists for its tag
+/// * `Err` - If serialization or envelope creation failed, or the raw CEDATA is
+///   not valid hex or is longer than CEL can describe
 pub fn serialize_tre_to_envelope(
     registry: &StructureRegistry,
     group: &TreFieldGroup,
     strict: bool,
 ) -> Result<Option<TreEnvelope>, SerializeTreError> {
-    // Serialize the fields to CEDATA
-    let cedata = match serialize_tre_fields(registry, group, strict)? {
-        Some(data) => data,
-        None => return Ok(None),
+    let cedata = match group.raw_cedata() {
+        Some(hex) => decode_raw_cedata(&group.tag, hex)?,
+        None => match serialize_tre_fields(registry, group, strict)? {
+            Some(data) => data,
+            None => return Ok(None),
+        },
     };
 
     // Create the envelope
@@ -126,6 +136,23 @@ pub fn serialize_tre_to_envelope(
     Ok(Some(envelope))
 }
 
+/// Decode the hex CEDATA of a raw TRE group, checking it fits the CEL field.
+fn decode_raw_cedata(tag: &str, hex: &str) -> Result<Vec<u8>, SerializeTreError> {
+    let invalid = |reason: String| SerializeTreError::InvalidRawData {
+        tag: tag.to_string(),
+        reason,
+    };
+    let cedata = codec::decode_hex(hex)
+        .ok_or_else(|| invalid("the _raw value is not an even-length hex string".to_string()))?;
+    if cedata.len() > MAX_CEDATA_SIZE {
+        return Err(invalid(format!(
+            "{} bytes of CEDATA exceed the {MAX_CEDATA_SIZE} a 5-digit CEL can describe",
+            cedata.len()
+        )));
+    }
+    Ok(cedata)
+}
+
 /// Serialize a sequence of TRE field groups to TreEnvelopes.
 ///
 /// Groups are serialized in the order given, and the same group may appear more
@@ -136,7 +163,13 @@ pub fn serialize_tre_to_envelope(
 /// is an ordered slice rather than a map, the same input always produces the same
 /// bytes.
 ///
-/// Unknown TREs (those without definitions) are skipped.
+/// Groups in the reader's raw form are written verbatim (see
+/// [`serialize_tre_to_envelope`]), so unmodelled TREs keep their place in the
+/// sequence. A non-raw group whose tag has no definition cannot be serialized and
+/// is skipped; [`extract_tre_fields_from_provider`] warns about those before they
+/// get here.
+///
+/// [`extract_tre_fields_from_provider`]: super::tre::extract_tre_fields_from_provider
 ///
 /// # Arguments
 ///
@@ -145,8 +178,7 @@ pub fn serialize_tre_to_envelope(
 ///
 /// # Returns
 ///
-/// A vector of TreEnvelopes for all successfully serialized TREs, in input order.
-/// Unknown TREs are silently skipped.
+/// A vector of TreEnvelopes for every raw or serializable group, in input order.
 pub fn serialize_tre_groups_to_envelopes(
     registry: &StructureRegistry,
     groups: &[TreFieldGroup],
@@ -169,6 +201,10 @@ pub enum SerializeTreError {
     /// Error writing TRE fields
     #[error("Failed to serialize TRE fields: {0}")]
     WriteError(#[from] WriteError),
+
+    /// A raw TRE's `_raw` value cannot be written as CEDATA
+    #[error("Invalid raw data for TRE '{tag}': {reason}")]
+    InvalidRawData { tag: String, reason: String },
 
     /// Invalid CETAG format
     #[error("Invalid CETAG '{tag}': {source}")]
@@ -594,6 +630,111 @@ COMMENT002";
             .map(|e| std::str::from_utf8(&e.data[..9]).unwrap())
             .collect();
         assert_eq!(arvs, vec!["000360001", "000360002", "000360003"]);
+    }
+
+    /// The reader's raw form of a TRE, as a field group.
+    fn raw_group(tag: &str, hex: &str, length: usize) -> TreFieldGroup {
+        let mut group = TreFieldGroup::new(tag);
+        group.insert("_raw", serde_json::json!(hex));
+        group.insert("_length", serde_json::json!(length));
+        group
+    }
+
+    #[test]
+    fn raw_unknown_tre_is_written_verbatim_in_order() {
+        let mut registry = StructureRegistry::new();
+        registry.register("tre_geolob", create_test_geolob_definition());
+
+        let mut groups = geolob_instances();
+        groups.insert(1, raw_group("NOPEXX", "00ff41207e", 5));
+
+        for strict in [false, true] {
+            let envelopes = serialize_tre_groups_to_envelopes(&registry, &groups, strict).unwrap();
+            let tags: Vec<&str> = envelopes.iter().map(|e| e.tag.as_str()).collect();
+            assert_eq!(tags, vec!["GEOLOB", "NOPEXX", "GEOLOB", "GEOLOB"]);
+            assert_eq!(
+                envelopes[1].to_bytes(),
+                [b"NOPEXX00005".as_slice(), &[0x00, 0xff, 0x41, 0x20, 0x7e]].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn raw_tre_cel_comes_from_the_bytes_not_length() {
+        let registry = StructureRegistry::new();
+        // A stale `_length`, or none at all, cannot produce a malformed envelope.
+        for group in [raw_group("NOPEXX", "414243", 99), {
+            let mut g = TreFieldGroup::new("NOPEXX");
+            g.insert("_raw", serde_json::json!("414243"));
+            g
+        }] {
+            let envelope = serialize_tre_to_envelope(&registry, &group, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(envelope.to_bytes(), b"NOPEXX00003ABC");
+        }
+    }
+
+    #[test]
+    fn raw_tre_under_a_known_tag_is_not_reencoded() {
+        // The reader only produces the raw form for tags with no definition, but the
+        // writer honours it under a known tag too: a CEL that disagrees with
+        // GEOLOB's 48 bytes is written as given, not re-encoded.
+        let mut registry = StructureRegistry::new();
+        registry.register("tre_geolob", create_test_geolob_definition());
+
+        let group = raw_group("GEOLOB", "3030303336", 5);
+        let envelope = serialize_tre_to_envelope(&registry, &group, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(envelope.to_bytes(), b"GEOLOB0000500036");
+    }
+
+    #[test]
+    fn empty_raw_tre_is_written() {
+        let registry = StructureRegistry::new();
+        let envelope = serialize_tre_to_envelope(&registry, &raw_group("NOPEXX", "", 0), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(envelope.to_bytes(), b"NOPEXX00000");
+    }
+
+    #[test]
+    fn raw_tre_with_other_fields_is_not_raw() {
+        // Any field besides `_raw`/`_length` makes it an ordinary field group, which
+        // an unknown tag cannot serialize.
+        let registry = StructureRegistry::new();
+        let mut group = raw_group("NOPEXX", "41", 1);
+        group.insert("OTHER", serde_json::json!("x"));
+        assert!(group.raw_cedata().is_none());
+        assert!(serialize_tre_to_envelope(&registry, &group, false)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn malformed_raw_tre_is_an_error() {
+        let registry = StructureRegistry::new();
+        for hex in ["abc", "zz"] {
+            let err = serialize_tre_to_envelope(&registry, &raw_group("NOPEXX", hex, 1), false)
+                .unwrap_err();
+            assert!(
+                matches!(&err, SerializeTreError::InvalidRawData { tag, .. } if tag == "NOPEXX"),
+                "{err}"
+            );
+        }
+
+        let too_long = "00".repeat(MAX_CEDATA_SIZE + 1);
+        let err = serialize_tre_to_envelope(&registry, &raw_group("NOPEXX", &too_long, 0), false)
+            .unwrap_err();
+        assert!(matches!(err, SerializeTreError::InvalidRawData { .. }));
+
+        let at_limit = "00".repeat(MAX_CEDATA_SIZE);
+        let envelope =
+            serialize_tre_to_envelope(&registry, &raw_group("NOPEXX", &at_limit, 0), false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(&envelope.to_bytes()[6..11], b"99999");
     }
 }
 

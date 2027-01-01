@@ -168,8 +168,7 @@ def test_round_trip_preserves_every_instance_in_order(round_tripped_piapea):
     This is the assertion that fails on *both* sides of the defect: the reader
     collapsed the three envelopes to one, and the writer could not have emitted
     more than one even if handed three. PIAPEA is a *known* TRE, so this exercises
-    the fix rather than the pre-existing unknown-TRE write gap (unknown TREs are
-    readable but still dropped on write — see awslabs/osml-imagery-io#11).
+    field-level serialization; unknown TREs are covered in ``test_unknown_tres.py``.
     """
     source_instances, metadata = round_tripped_piapea
     instances = metadata.get_all("PIAPEA")
