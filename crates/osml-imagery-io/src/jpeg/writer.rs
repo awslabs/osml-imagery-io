@@ -13,7 +13,8 @@
 //! # Encoding Hints
 //!
 //! Encoding parameters are read from the dataset-level metadata provider:
-//! - `JPEG_QUALITY` (u8, 1-100) — JPEG quality factor (default 75)
+//! - `JPEG_QUALITY` (integer, or a string holding one; clamped to 1-100) — JPEG
+//!   quality factor (default 75)
 //!
 //! # Constraints
 //!
@@ -88,12 +89,17 @@ impl JPEGDatasetWriter {
     }
 
     /// Extract JPEG quality from metadata hints, defaulting to 75.
+    ///
+    /// The hint is an integer, or a string holding one, clamped to 1-100.
     fn quality_from_metadata(metadata: Option<&dyn MetadataProvider>) -> u8 {
         metadata
             .map(|m| m.entries(None))
             .and_then(|d| d.get("JPEG_QUALITY").cloned())
-            .and_then(|v| v.as_u64())
-            .map(|v| (v as u8).clamp(1, 100))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .map(|q| q.clamp(1, 100) as u8)
             .unwrap_or(75)
     }
 
@@ -273,6 +279,59 @@ mod tests {
         let provider = BufferedImageAssetProvider::new("image:0", config);
         provider.set_block_bytes(0, 0, bsq_data).unwrap();
         Arc::new(provider)
+    }
+
+    /// Metadata provider holding only a `JPEG_QUALITY` hint.
+    fn quality_hint(value: serde_json::Value) -> crate::buffered::BufferedMetadataProvider {
+        let metadata = crate::buffered::BufferedMetadataProvider::new();
+        metadata.set("JPEG_QUALITY", value);
+        metadata
+    }
+
+    #[test]
+    fn test_quality_from_metadata_integer_or_string() {
+        use serde_json::json;
+        let q = |v| JPEGDatasetWriter::quality_from_metadata(Some(&quality_hint(v)));
+        assert_eq!(JPEGDatasetWriter::quality_from_metadata(None), 75);
+        assert_eq!(q(json!(10)), 10);
+        assert_eq!(q(json!("10")), 10);
+        assert_eq!(q(json!(" 95 ")), 95);
+        assert_eq!(q(json!(0)), 1);
+        assert_eq!(q(json!(300)), 100);
+        assert_eq!(q(json!("-5")), 1);
+        assert_eq!(q(json!("high")), 75);
+    }
+
+    /// Encode a noisy 64x64 grayscale image with the given `JPEG_QUALITY` hint.
+    fn encode_with_quality(value: serde_json::Value) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quality.jpg");
+        let pixels: Vec<u8> = (0..64 * 64u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let provider = make_image_provider(64, 64, 1, PixelType::UInt8, &pixels);
+        let mut writer = JPEGDatasetWriter::new(&path).unwrap();
+        writer.set_metadata(Arc::new(quality_hint(value))).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(provider),
+                "Test",
+                "Test",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        std::fs::read(&path).unwrap()
+    }
+
+    #[test]
+    fn test_string_quality_hint_changes_output() {
+        use serde_json::json;
+        let low = encode_with_quality(json!("10"));
+        let high = encode_with_quality(json!("95"));
+        assert!(high.len() > low.len(), "{} <= {}", high.len(), low.len());
+        assert_eq!(low, encode_with_quality(json!(10)));
     }
 
     // =========================================================================
