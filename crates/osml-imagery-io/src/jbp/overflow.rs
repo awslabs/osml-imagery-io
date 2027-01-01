@@ -51,30 +51,9 @@ impl OverflowSource {
     }
 }
 
-/// Default security classification fields for DES subheader.
-///
-/// These are the default values used when creating a TRE_OVERFLOW DES
-/// without explicit security field values.
-struct DefaultSecurityFields;
-
-impl DefaultSecurityFields {
-    const DESCLAS: &'static str = "U"; // Unclassified
-    const DESCLSY: &'static str = "  ";
-    const DESCODE: &'static str = "           ";
-    const DESCTLH: &'static str = "  ";
-    const DESREL: &'static str = "                    ";
-    const DESDCTP: &'static str = "  ";
-    const DESDCDT: &'static str = "        ";
-    const DESDCXM: &'static str = "    ";
-    const DESDG: &'static str = " ";
-    const DESDGDT: &'static str = "        ";
-    const DESCLTX: &'static str = "                                           ";
-    const DESCATP: &'static str = " ";
-    const DESCAUT: &'static str = "                                        ";
-    const DESCRSN: &'static str = " ";
-    const DESSRDT: &'static str = "        ";
-    const DESCTLN: &'static str = "               ";
-}
+/// Size of the security field block (xSCLAS through xSCTLN) shared by every
+/// header and subheader (JBP Table 5.10-2).
+pub const SECURITY_FIELDS_LEN: usize = 167;
 
 /// Create a TRE_OVERFLOW DES for excess TREs.
 ///
@@ -87,7 +66,10 @@ impl DefaultSecurityFields {
 /// * `source` - The overflow source indicating which header field overflowed
 /// * `segment_index` - The 0-based segment index that overflowed (0 for file header)
 /// * `tres` - The TRE envelopes to store in the overflow DES
-/// * `security_fields` - Optional security field values (uses defaults if None)
+/// * `security_fields` - The encoded security field block (DESCLAS through
+///   DESCTLN, [`SECURITY_FIELDS_LEN`] bytes). The writer passes the block of the
+///   header or subheader that overflowed, so the DES carries that segment's
+///   classification (JBP Table 5.18-2 gives it the §5.10 layout).
 ///
 /// # Returns
 ///
@@ -95,16 +77,25 @@ impl DefaultSecurityFields {
 /// - `subheader_bytes` contains the complete DES subheader
 /// - `data_bytes` contains the serialized TRE envelopes
 ///
-/// # Requirements
+/// # Errors
 ///
-/// _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5_
+/// Returns an error if `security_fields` is not [`SECURITY_FIELDS_LEN`] bytes.
 pub fn create_overflow_des(
     source: OverflowSource,
     segment_index: u16,
     tres: &[TreEnvelope],
-    security_fields: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    security_fields: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), JBPError> {
     use super::tre::write_tre_envelopes;
+
+    if security_fields.len() != SECURITY_FIELDS_LEN {
+        return Err(JBPError::ValidationError {
+            message: format!(
+                "TRE_OVERFLOW security fields must be {SECURITY_FIELDS_LEN} bytes, got {}",
+                security_fields.len()
+            ),
+        });
+    }
 
     // Build the DES subheader
     let mut subheader = Vec::with_capacity(200);
@@ -118,81 +109,8 @@ pub fn create_overflow_des(
     // DESVER - Version (2 bytes)
     subheader.extend_from_slice(b"01");
 
-    // Security fields - use provided values or defaults
-    let get_security_field = |name: &str, default: &str| -> String {
-        if let Some(fields) = security_fields {
-            if let Some(value) = fields.get(name) {
-                if let Some(s) = value.as_str() {
-                    return s.to_string();
-                }
-            }
-        }
-        default.to_string()
-    };
-
-    // DESCLAS - Security classification (1 byte)
-    let desclas = get_security_field("DESCLAS", DefaultSecurityFields::DESCLAS);
-    subheader.extend_from_slice(desclas.as_bytes());
-
-    // DESCLSY - Classification system (2 bytes)
-    let desclsy = get_security_field("DESCLSY", DefaultSecurityFields::DESCLSY);
-    subheader.extend_from_slice(format!("{:<2}", desclsy).as_bytes());
-
-    // DESCODE - Codewords (11 bytes)
-    let descode = get_security_field("DESCODE", DefaultSecurityFields::DESCODE);
-    subheader.extend_from_slice(format!("{:<11}", descode).as_bytes());
-
-    // DESCTLH - Control and handling (2 bytes)
-    let desctlh = get_security_field("DESCTLH", DefaultSecurityFields::DESCTLH);
-    subheader.extend_from_slice(format!("{:<2}", desctlh).as_bytes());
-
-    // DESREL - Releasing instructions (20 bytes)
-    let desrel = get_security_field("DESREL", DefaultSecurityFields::DESREL);
-    subheader.extend_from_slice(format!("{:<20}", desrel).as_bytes());
-
-    // DESDCTP - Declassification type (2 bytes)
-    let desdctp = get_security_field("DESDCTP", DefaultSecurityFields::DESDCTP);
-    subheader.extend_from_slice(format!("{:<2}", desdctp).as_bytes());
-
-    // DESDCDT - Declassification date (8 bytes)
-    let desdcdt = get_security_field("DESDCDT", DefaultSecurityFields::DESDCDT);
-    subheader.extend_from_slice(format!("{:<8}", desdcdt).as_bytes());
-
-    // DESDCXM - Declassification exemption (4 bytes)
-    let desdcxm = get_security_field("DESDCXM", DefaultSecurityFields::DESDCXM);
-    subheader.extend_from_slice(format!("{:<4}", desdcxm).as_bytes());
-
-    // DESDG - Downgrade (1 byte)
-    let desdg = get_security_field("DESDG", DefaultSecurityFields::DESDG);
-    subheader.extend_from_slice(desdg.as_bytes());
-
-    // DESDGDT - Downgrade date (8 bytes)
-    let desdgdt = get_security_field("DESDGDT", DefaultSecurityFields::DESDGDT);
-    subheader.extend_from_slice(format!("{:<8}", desdgdt).as_bytes());
-
-    // DESCLTX - Classification text (43 bytes)
-    let descltx = get_security_field("DESCLTX", DefaultSecurityFields::DESCLTX);
-    subheader.extend_from_slice(format!("{:<43}", descltx).as_bytes());
-
-    // DESCATP - Classification authority type (1 byte)
-    let descatp = get_security_field("DESCATP", DefaultSecurityFields::DESCATP);
-    subheader.extend_from_slice(descatp.as_bytes());
-
-    // DESCAUT - Classification authority (40 bytes)
-    let descaut = get_security_field("DESCAUT", DefaultSecurityFields::DESCAUT);
-    subheader.extend_from_slice(format!("{:<40}", descaut).as_bytes());
-
-    // DESCRSN - Classification reason (1 byte)
-    let descrsn = get_security_field("DESCRSN", DefaultSecurityFields::DESCRSN);
-    subheader.extend_from_slice(descrsn.as_bytes());
-
-    // DESSRDT - Security source date (8 bytes)
-    let dessrdt = get_security_field("DESSRDT", DefaultSecurityFields::DESSRDT);
-    subheader.extend_from_slice(format!("{:<8}", dessrdt).as_bytes());
-
-    // DESCTLN - Security control number (15 bytes)
-    let desctln = get_security_field("DESCTLN", DefaultSecurityFields::DESCTLN);
-    subheader.extend_from_slice(format!("{:<15}", desctln).as_bytes());
+    // DESCLAS through DESCTLN - Security fields (167 bytes, already encoded)
+    subheader.extend_from_slice(security_fields);
 
     // DESOFLW - Overflowed header type (6 bytes) - only for TRE_OVERFLOW
     subheader.extend_from_slice(source.to_desoflw().as_bytes());
@@ -445,6 +363,13 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// An unclassified security block: DESCLAS `U`, every other field blank.
+    const UNCLASSIFIED: [u8; SECURITY_FIELDS_LEN] = {
+        let mut block = [b' '; SECURITY_FIELDS_LEN];
+        block[0] = b'U';
+        block
+    };
+
     #[test]
     fn fetch_overflow_tres_returns_empty_for_zero_index() {
         let des_locations = vec![SegmentLocation::new(0, 100, 100, 50)];
@@ -626,7 +551,7 @@ mod tests {
             OverflowSource::ImageUdid,
             0, // First image segment
             &tres,
-            None,
+            &UNCLASSIFIED,
         )
         .unwrap();
 
@@ -655,7 +580,7 @@ mod tests {
         ];
 
         for (source, expected_desoflw) in test_cases {
-            let (subheader, _) = create_overflow_des(source, 0, &tres, None).unwrap();
+            let (subheader, _) = create_overflow_des(source, 0, &tres, &UNCLASSIFIED).unwrap();
 
             // DESOFLW is at offset 196 (after all security fields)
             // DE(2) + DESID(25) + DESVER(2) + security fields(167) = 196
@@ -676,20 +601,20 @@ mod tests {
 
         // File header overflow should have DESITEM = 000
         let (subheader, _) =
-            create_overflow_des(OverflowSource::FileHeaderUdhd, 5, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::FileHeaderUdhd, 5, &tres, &UNCLASSIFIED).unwrap();
         let desitem_offset = 202; // After DESOFLW (196 + 6)
         let desitem = std::str::from_utf8(&subheader[desitem_offset..desitem_offset + 3]).unwrap();
         assert_eq!(desitem, "000");
 
         // Image segment overflow should have DESITEM = segment_index + 1 (1-based)
         let (subheader, _) =
-            create_overflow_des(OverflowSource::ImageUdid, 2, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::ImageUdid, 2, &tres, &UNCLASSIFIED).unwrap();
         let desitem = std::str::from_utf8(&subheader[desitem_offset..desitem_offset + 3]).unwrap();
         assert_eq!(desitem, "003"); // 2 + 1 = 3
 
         // First segment (index 0) should have DESITEM = 001
         let (subheader, _) =
-            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, &UNCLASSIFIED).unwrap();
         let desitem = std::str::from_utf8(&subheader[desitem_offset..desitem_offset + 3]).unwrap();
         assert_eq!(desitem, "001");
     }
@@ -698,7 +623,7 @@ mod tests {
     fn create_overflow_des_desshl_field() {
         let tres = vec![TreEnvelope::new("TEST", vec![]).unwrap()];
         let (subheader, _) =
-            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, &UNCLASSIFIED).unwrap();
 
         // DESSHL is at offset 205 (after DESITEM: 202 + 3)
         let desshl_offset = 205;
@@ -710,7 +635,7 @@ mod tests {
     fn create_overflow_des_subheader_length() {
         let tres = vec![TreEnvelope::new("TEST", vec![]).unwrap()];
         let (subheader, _) =
-            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, &UNCLASSIFIED).unwrap();
 
         // Expected length: DE(2) + DESID(25) + DESVER(2) + security(167) + DESOFLW(6) + DESITEM(3) + DESSHL(4) = 209
         assert_eq!(subheader.len(), 209);
@@ -720,7 +645,7 @@ mod tests {
     fn create_overflow_des_empty_tres() {
         let tres: Vec<TreEnvelope> = vec![];
         let (subheader, data) =
-            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, &UNCLASSIFIED).unwrap();
 
         // Subheader should still be valid
         assert_eq!(subheader.len(), 209);
@@ -735,7 +660,8 @@ mod tests {
             TreEnvelope::new("GEOLOB", vec![0x01, 0x02, 0x03]).unwrap(),
             TreEnvelope::new("SENSRB", vec![0x04, 0x05]).unwrap(),
         ];
-        let (_, data) = create_overflow_des(OverflowSource::ImageUdid, 0, &tres, None).unwrap();
+        let (_, data) =
+            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, &UNCLASSIFIED).unwrap();
 
         // Data should contain both TRE envelopes concatenated
         let expected_len = 14 + 13; // GEOLOB(14) + SENSRB(13)
@@ -749,13 +675,34 @@ mod tests {
     }
 
     #[test]
-    fn create_overflow_des_default_security() {
+    fn create_overflow_des_writes_the_given_security_fields() {
         let tres = vec![TreEnvelope::new("TEST", vec![]).unwrap()];
+        // Distinct bytes, including an ECS-A byte above 0x7F, to show the block
+        // is copied verbatim into DESCLAS..DESCTLN.
+        let mut security = [b' '; SECURITY_FIELDS_LEN];
+        security[0] = b'C';
+        security[1..3].copy_from_slice(b"US");
+        security[SECURITY_FIELDS_LEN - 1] = 0xB5;
         let (subheader, _) =
-            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, None).unwrap();
+            create_overflow_des(OverflowSource::ImageUdid, 0, &tres, &security).unwrap();
 
-        // DESCLAS should be "U" (Unclassified) at offset 29
-        assert_eq!(&subheader[29..30], b"U");
+        assert_eq!(
+            &subheader[29..29 + SECURITY_FIELDS_LEN],
+            security.as_slice()
+        );
+        assert_eq!(subheader.len(), 209);
+    }
+
+    #[test]
+    fn create_overflow_des_rejects_a_security_block_of_the_wrong_size() {
+        let tres = vec![TreEnvelope::new("TEST", vec![]).unwrap()];
+        for len in [0, SECURITY_FIELDS_LEN - 1, SECURITY_FIELDS_LEN + 1] {
+            let security = vec![b' '; len];
+            assert!(
+                create_overflow_des(OverflowSource::ImageUdid, 0, &tres, &security).is_err(),
+                "a {len}-byte block must be rejected"
+            );
+        }
     }
 
     #[test]

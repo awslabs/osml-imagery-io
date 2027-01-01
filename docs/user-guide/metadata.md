@@ -614,7 +614,19 @@ writer.metadata = file_meta
 
 Any TRE too large for the inline field spills into a `TRE_OVERFLOW` data
 extension segment automatically, with `XHDLOFL` set to point at it. A single
-TRE is never split across the two, per JBP-2021.2-037.
+TRE is never split across the two, per JBP-2021.2-037. Image TREs overflow the
+same way, with `UDOFL` pointing at the DES.
+
+The writer owns file-header and image overflow: it builds those `TRE_OVERFLOW`
+DESs from the TREs in the metadata, and does not write one it is given as an
+asset (`DESOFLW` `UDHD`, `XHD`, `UDID` or `IXSHD`). The reader merges the TREs of
+a `TRE_OVERFLOW` DES into the metadata of the header or segment it continues
+while still listing the DES as a data asset, so a copy that passes every asset
+to the writer writes each file-header and image TRE once, and editing the
+metadata changes what overflows. Each generated DES takes its security fields
+from the header or subheader that overflowed (`FS*` or `IS*`). The writer does
+not write graphic or text subheader TREs, so a `TRE_OVERFLOW` DES that continues
+a graphic or text subheader (`DESOFLW` `SXSHD` or `TXSHD`) is copied as given.
 
 ##### Writing repeated TREs
 
