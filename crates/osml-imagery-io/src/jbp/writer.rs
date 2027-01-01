@@ -504,6 +504,7 @@ impl FileHeaderTres {
             segment_index: 0,
             envelopes: field.overflow.clone(),
             security_fields: security_fields.to_vec(),
+            index_offset: None,
         })
         .collect()
     }
@@ -521,6 +522,11 @@ struct OverflowTreData {
     /// The encoded security fields of the header or subheader that overflowed,
     /// which the `TRE_OVERFLOW` DES carries as its own DESCLAS..DESCTLN.
     security_fields: Vec<u8>,
+    /// Byte offset of the 3-byte overflow index (UDOFL) in the image subheader,
+    /// recorded when the subheader is built so the DES index can be written
+    /// there once it is known. `None` for the file header, whose *OFL fields
+    /// are written after the DES index is known.
+    index_offset: Option<usize>,
 }
 
 /// Encoding hints extracted from asset metadata.
@@ -1086,17 +1092,14 @@ impl JBPDatasetWriter {
 
         if envelopes.is_empty() {
             // No TREs, create subheader without TRE data
-            return Ok((
-                self.create_image_subheader_with_tres(
-                    asset,
-                    &[],
-                    None,
-                    &validated_hints,
-                    display_level,
-                )?,
+            let (subheader, _) = self.create_image_subheader_with_tres(
+                asset,
+                &[],
                 None,
-                validated_hints,
-            ));
+                &validated_hints,
+                display_level,
+            )?;
+            return Ok((subheader, None, validated_hints));
         }
 
         // Split TREs by UDID size limit
@@ -1106,7 +1109,7 @@ impl JBPDatasetWriter {
         let tre_bytes = write_tre_envelopes(&fits);
 
         // Create overflow data if needed
-        let overflow_data = if overflow.is_empty() {
+        let mut overflow_data = if overflow.is_empty() {
             None
         } else {
             Some(OverflowTreData {
@@ -1114,18 +1117,23 @@ impl JBPDatasetWriter {
                 segment_index,
                 envelopes: overflow,
                 security_fields: security_block(&asset.provider.metadata().entries(None), "IS")?,
+                index_offset: None,
             })
         };
 
-        // Create subheader with TRE bytes and overflow index placeholder
-        // The overflow index will be set later when we know the DES index
-        let subheader = self.create_image_subheader_with_tres(
+        // Create subheader with TRE bytes and an overflow index placeholder,
+        // recording where the placeholder is; the index is written there once
+        // the DES index is known.
+        let (subheader, index_offset) = self.create_image_subheader_with_tres(
             asset,
             &tre_bytes,
             overflow_data.as_ref(),
             &validated_hints,
             display_level,
         )?;
+        if let Some(data) = overflow_data.as_mut() {
+            data.index_offset = index_offset;
+        }
 
         Ok((subheader, overflow_data, validated_hints))
     }
@@ -2335,6 +2343,10 @@ impl JBPDatasetWriter {
     /// * `tre_bytes` - Serialized TRE envelope bytes to include in UDID field
     /// * `overflow` - Optional overflow data (used to determine if UDOFL should be set)
     /// * `hints` - Encoding hints for IMODE, IC, block sizes
+    ///
+    /// # Returns
+    /// The subheader bytes and, when there is overflow, the byte offset of the
+    /// `???` UDOFL placeholder for [`Self::patch_overflow_index`].
     fn create_image_subheader_with_tres(
         &self,
         asset: &QueuedAsset,
@@ -2342,7 +2354,7 @@ impl JBPDatasetWriter {
         overflow: Option<&OverflowTreData>,
         hints: &EncodingHints,
         display_level: u16,
-    ) -> Result<Vec<u8>, CodecError> {
+    ) -> Result<(Vec<u8>, Option<usize>), CodecError> {
         // Extract image properties from the asset provider
         let props = Self::extract_image_properties(asset);
 
@@ -2510,17 +2522,24 @@ impl JBPDatasetWriter {
         subheader.extend_from_slice(b"1.0 ");
 
         // UDIDL (5) - User Defined Image Data Length
-        // UDID contains TRE data. If UDIDL > 0, it includes UDOFL (3 bytes) + UDID data
-        if tre_bytes.is_empty() {
+        // UDID contains TRE data. If UDIDL > 0, it includes UDOFL (3 bytes) + UDID data.
+        // UDIDL is 00000 only when there are no TREs at all: with overflow but
+        // nothing inline it is 00003, because UDOFL must still point at the DES
+        // (MIL-STD-2500C Table A-3: 00000 or 00003 to 99999; UDOFL is omitted
+        // only when UDIDL is 00000).
+        let mut index_offset = None;
+        if tre_bytes.is_empty() && overflow.is_none() {
             subheader.extend_from_slice(b"00000");
         } else {
             // UDIDL = 3 (UDOFL) + TRE bytes length
             let udidl = 3 + tre_bytes.len();
             subheader.extend_from_slice(format!("{:05}", udidl).as_bytes());
             // UDOFL (3) - User Defined Overflow
-            // If there's overflow, we use a placeholder "???" that will be patched later
-            // when we know the actual DES index. Otherwise, use "000" for no overflow.
+            // If there's overflow, write a "???" placeholder and record its
+            // offset; the DES index is written there once it is known.
+            // Otherwise, "000" for no overflow.
             if overflow.is_some() {
+                index_offset = Some(subheader.len());
                 subheader.extend_from_slice(b"???");
             } else {
                 subheader.extend_from_slice(b"000");
@@ -2533,28 +2552,24 @@ impl JBPDatasetWriter {
         // For now, we don't use IXSHD (extended subheader), only UDID
         subheader.extend_from_slice(b"00000");
 
-        Ok(subheader)
+        Ok((subheader, index_offset))
     }
 
-    /// Patch the overflow index placeholder in a subheader.
+    /// Write the 1-based overflow DES index over the `???` placeholder at
+    /// `offset`, the position recorded when the subheader was built.
     ///
-    /// Searches for the "???" placeholder and replaces it with the actual
-    /// 1-based DES index.
+    /// The position is recorded rather than found by searching for `???`,
+    /// because free-text fields earlier in the subheader (IID2, ISORCE, the
+    /// security fields, ICOMn) may legitimately contain that text.
     ///
     /// # Arguments
     /// * `subheader` - The subheader bytes to patch
-    /// * `des_index` - The 1-based DES index for the overflow DES
-    fn patch_overflow_index(subheader: &mut [u8], des_index: u16) {
-        // Search for the "???" placeholder
-        let placeholder = b"???";
-        if let Some(pos) = subheader
-            .windows(3)
-            .position(|window| window == placeholder)
-        {
-            // Replace with the 3-digit DES index
-            let index_str = format!("{:03}", des_index);
-            subheader[pos..pos + 3].copy_from_slice(index_str.as_bytes());
-        }
+    /// * `offset` - Byte offset of the 3-byte overflow index field
+    /// * `des_index` - The 1-based DES index for the overflow DES (1 to 999)
+    fn patch_overflow_index(subheader: &mut [u8], offset: usize, des_index: u16) {
+        debug_assert_eq!(&subheader[offset..offset + 3], b"???");
+        let index_str = format!("{:03}", des_index);
+        subheader[offset..offset + 3].copy_from_slice(index_str.as_bytes());
     }
 
     /// Create a minimal text subheader.
@@ -3183,9 +3198,16 @@ impl DatasetWriterImpl for JBPDatasetWriter {
                     // so the placeholder in the already-serialized bytes is
                     // patched in place.
                     let segment_idx = overflow_data.segment_index as usize;
-                    if segment_idx < image_subheaders.len() {
-                        Self::patch_overflow_index(&mut image_subheaders[segment_idx], des_index);
-                    }
+                    let offset = overflow_data.index_offset.ok_or_else(|| {
+                        CodecError::Encode(format!(
+                            "image {segment_idx} overflowed but has no UDOFL placeholder"
+                        ))
+                    })?;
+                    Self::patch_overflow_index(
+                        &mut image_subheaders[segment_idx],
+                        offset,
+                        des_index,
+                    );
                 }
                 // The file header is written after this loop, so its *OFL values
                 // are simply recorded — no byte patching needed.
@@ -4046,30 +4068,21 @@ mod tests {
     }
 
     #[test]
-    fn patch_overflow_index_replaces_placeholder() {
-        let mut subheader = b"some data ??? more data".to_vec();
+    fn patch_overflow_index_writes_at_the_given_offset() {
+        // An earlier "???" (user text) is left alone; only the recorded
+        // placeholder is written.
+        let mut subheader = b"text ??? here ??? more".to_vec();
 
-        JBPDatasetWriter::patch_overflow_index(&mut subheader, 5);
+        JBPDatasetWriter::patch_overflow_index(&mut subheader, 14, 5);
 
-        assert_eq!(&subheader, b"some data 005 more data");
-    }
-
-    #[test]
-    fn patch_overflow_index_no_placeholder() {
-        let mut subheader = b"some data 000 more data".to_vec();
-        let original = subheader.clone();
-
-        JBPDatasetWriter::patch_overflow_index(&mut subheader, 5);
-
-        // Should not change anything if no placeholder
-        assert_eq!(subheader, original);
+        assert_eq!(&subheader, b"text ??? here 005 more");
     }
 
     #[test]
     fn patch_overflow_index_large_index() {
         let mut subheader = b"prefix???suffix".to_vec();
 
-        JBPDatasetWriter::patch_overflow_index(&mut subheader, 123);
+        JBPDatasetWriter::patch_overflow_index(&mut subheader, 6, 123);
 
         assert_eq!(&subheader, b"prefix123suffix");
     }
@@ -5774,6 +5787,102 @@ mod tests {
         let image_key = &reread.get_asset_keys(Some(AssetType::Image), None)[0];
         let image_meta = reread.get_asset(image_key).unwrap().metadata();
         assert_eq!(image_meta.get_all("ZZIMGX"), vec![raw_tre(&cedata)]);
+    }
+
+    /// Write an 8x8 single-band NITF whose one image carries `metadata`, and
+    /// return the image subheader metadata read back from it.
+    fn image_metadata_round_trip(
+        metadata: crate::buffered::BufferedMetadataProvider,
+    ) -> Arc<dyn MetadataProvider> {
+        use crate::buffered::{BufferedImageAssetProvider, MemoryImageConfig};
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+
+        let config = MemoryImageConfig::new(8, 8)
+            .with_bands(1)
+            .with_block_size(8, 8);
+        let image =
+            BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(metadata));
+        image.set_full_image_bytes(&[1u8; 8 * 8]).unwrap();
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("image.ntf");
+        let mut writer = JBPDatasetWriter::with_registry(
+            &path,
+            NitfFormat::Nitf21,
+            Arc::new(StructureRegistry::new()),
+        )
+        .unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(image)),
+                "",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        let key = &reader.get_asset_keys(Some(AssetType::Image), None)[0];
+        reader.get_asset(key).unwrap().metadata()
+    }
+
+    /// `???` in the free-text fields before UDOFL is user text: it is kept, and
+    /// the overflow DES index goes in UDOFL itself.
+    #[test]
+    fn overflow_index_does_not_overwrite_question_marks_in_user_text() {
+        use crate::buffered::BufferedMetadataProvider;
+
+        let cedata = vec![0x5a; 99_990];
+        let metadata = BufferedMetadataProvider::new();
+        metadata.set("IID2", serde_json::json!("What is this ???"));
+        metadata.set("ISORCE", serde_json::json!("???"));
+        metadata.set("ICOM", serde_json::json!(["??? unknown source"]));
+        // Keys are reported sorted: ZZAINL stays inline, ZZIMGX overflows.
+        metadata.set("ZZAINL", raw_tre(b"inline"));
+        metadata.set("ZZIMGX", raw_tre(&cedata));
+
+        let read = image_metadata_round_trip(metadata).entries(None);
+
+        assert_eq!(
+            read["IID2"].as_str().unwrap().trim_end(),
+            "What is this ???"
+        );
+        assert_eq!(read["ISORCE"].as_str().unwrap().trim_end(), "???");
+        assert_eq!(
+            read["ICOM"][0].as_str().unwrap().trim_end(),
+            "??? unknown source"
+        );
+        assert_eq!(read["UDOFL"], "001", "UDOFL names the overflow DES");
+        assert_eq!(
+            read["ZZIMGX"],
+            raw_tre(&cedata),
+            "the overflowed TRE reads back"
+        );
+        assert_eq!(read["ZZAINL"], raw_tre(b"inline"));
+    }
+
+    /// When no TRE fits inline, UDIDL is `00003` so that UDOFL is present and
+    /// points at the DES; `00000` would omit UDOFL and orphan the DES.
+    #[test]
+    fn image_with_only_overflowed_tres_still_points_at_the_des() {
+        use crate::buffered::BufferedMetadataProvider;
+
+        let cedata = vec![0x5a; 99_990];
+        let metadata = BufferedMetadataProvider::new();
+        metadata.set("IID2", serde_json::json!("???"));
+        metadata.set("ZZIMGX", raw_tre(&cedata));
+
+        let read = image_metadata_round_trip(metadata).entries(None);
+
+        assert_eq!(read["UDIDL"], "00003");
+        assert_eq!(read["UDOFL"], "001");
+        assert_eq!(read["IID2"].as_str().unwrap().trim_end(), "???");
+        assert_eq!(read["ZZIMGX"], raw_tre(&cedata));
     }
 
     /// A DES whose asset key says `TRE_OVERFLOW` and that has no `DESID`
@@ -8035,7 +8144,8 @@ mod metadata_writing_tests {
 
         let subheader = writer
             .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
-            .unwrap();
+            .unwrap()
+            .0;
 
         // IM(2) + IID1(10) + IDATIM(14) + TGTID(17) + IID2(80) = 123
         // ISCLAS at offset 123
@@ -8066,7 +8176,8 @@ mod metadata_writing_tests {
 
         let subheader = writer
             .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
-            .unwrap();
+            .unwrap()
+            .0;
 
         // After security block (123 + 167 = 290), ENCRYP(1), ISORCE(42),
         // NROWS(8), NCOLS(8), PVTYPE(3), IREP(8) = 70
@@ -8092,7 +8203,8 @@ mod metadata_writing_tests {
 
         let subheader = writer
             .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
-            .unwrap();
+            .unwrap()
+            .0;
 
         // ICORDS at offset: 360 + 8(ICAT) + 2(ABPP) + 1(PJUST) = 371
         let icords = extract_str(&subheader, 371, 1);
@@ -8112,7 +8224,8 @@ mod metadata_writing_tests {
 
         let subheader = writer
             .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
-            .unwrap();
+            .unwrap()
+            .0;
 
         // ISCLAS defaults to "U"
         assert_eq!(extract_str(&subheader, 123, 1), "U");
@@ -8132,7 +8245,9 @@ mod metadata_writing_tests {
             nppbv: 1,
             ..EncodingHints::default()
         };
-        make_writer().create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
+        make_writer()
+            .create_image_subheader_with_tres(&asset, &[], None, &hints, 1)
+            .map(|(subheader, _)| subheader)
     }
 
     #[test]
