@@ -152,4 +152,4 @@ def test_regenerated_des_takes_the_security_of_the_segment_that_overflowed(
 
     assert by_field["UDID"]["DESCLAS"] == "C"
     assert by_field["UDID"]["DESCLSY"].strip() == "US"
-    assert by_field["UDHDX"]["DESCLAS"] == "R"
+    assert by_field["XHD"]["DESCLAS"] == "R"

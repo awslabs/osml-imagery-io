@@ -5426,7 +5426,7 @@ mod tests {
         // Exactly one overflow DES was added, and it is a well-formed
         // TRE_OVERFLOW pointing at the file header's extended data field.
         assert_eq!(reader.segment_offsets().des.len(), 1);
-        assert_tre_overflow_des(&bytes, "UDHDX ");
+        assert_tre_overflow_des(&bytes, "XHD   ");
 
         // UDHD is untouched; XHDL covers the XHDLOFL subfield plus whichever
         // envelope stayed inline, and XHDLOFL names the 1-based DES index. The
@@ -5490,7 +5490,7 @@ mod tests {
             format!("{:012}", bytes.len()).as_bytes(),
             "FL"
         );
-        assert_tre_overflow_des(&bytes, "UDHDX ");
+        assert_tre_overflow_des(&bytes, "XHD   ");
 
         let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
         let entries = reader.metadata().entries(None);
@@ -5563,7 +5563,7 @@ mod tests {
         let xhdl = off::XHDL + off::DES_INFO_ENTRY;
         assert_eq!(&bytes[xhdl..xhdl + 5], format!("{:05}", 3 + 81).as_bytes());
         assert_eq!(&bytes[xhdl + 5..xhdl + 8], b"001", "XHDLOFL");
-        assert_tre_overflow_des(&bytes, "UDHDX ");
+        assert_tre_overflow_des(&bytes, "XHD   ");
         let envelope_header = b"ZZTEST99990";
         assert!(bytes
             .windows(envelope_header.len())
@@ -5777,7 +5777,7 @@ mod tests {
         let image_security = by_desoflw[b"UDID  ".as_slice()];
         assert_eq!(&image_security[..3], b"CUS");
         assert!(image_security[3..].iter().all(|&b| b == b' '));
-        let file_security = by_desoflw[b"UDHDX ".as_slice()];
+        let file_security = by_desoflw[b"XHD   ".as_slice()];
         assert_eq!(&file_security[..1], b"R");
         assert!(file_security[1..].iter().all(|&b| b == b' '));
 

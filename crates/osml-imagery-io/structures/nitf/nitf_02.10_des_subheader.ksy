@@ -133,7 +133,7 @@ seq:
     size: 6
     encoding: BCS-A
     if: DESID == "TRE_OVERFLOW             "
-    doc: Overflowed header type (UDHD, UDSHD, IXSHD, SXSHD, TXSHD).
+    doc: Overflowed header type (XHD, IXSHD, SXSHD, TXSHD, UDHD, UDID).
 
   # DES Data Item Overflowed (conditional on DESID)
   - id: DESITEM

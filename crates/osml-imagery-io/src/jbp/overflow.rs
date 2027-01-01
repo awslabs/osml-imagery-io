@@ -19,9 +19,10 @@ use crate::parser::StructureAccessor;
 ///
 /// # DESOFLW Values
 ///
-/// According to NITF 2.1 specification:
+/// Per JBP §5.18.4.2.5 and MIL-STD-2500C Table A-8(A), the legal values are
+/// XHD, IXSHD, SXSHD, TXSHD, UDHD and UDID, left-justified in 6 bytes:
 /// - "UDHD  " - File header user-defined header data overflow
-/// - "UDHDX " - File header extended header data overflow (XHD)
+/// - "XHD   " - File header extended header data overflow
 /// - "UDID  " - Image subheader user-defined image data overflow
 /// - "IXSHD " - Image extended subheader data overflow
 /// - "SXSHD " - Graphic extended subheader data overflow
@@ -45,7 +46,7 @@ impl OverflowSource {
     pub fn to_desoflw(self) -> &'static str {
         match self {
             OverflowSource::FileHeaderUdhd => "UDHD  ",
-            OverflowSource::FileHeaderXhd => "UDHDX ",
+            OverflowSource::FileHeaderXhd => "XHD   ",
             OverflowSource::ImageUdid => "UDID  ",
         }
     }
@@ -532,7 +533,7 @@ mod tests {
     #[test]
     fn overflow_source_to_desoflw() {
         assert_eq!(OverflowSource::FileHeaderUdhd.to_desoflw(), "UDHD  ");
-        assert_eq!(OverflowSource::FileHeaderXhd.to_desoflw(), "UDHDX ");
+        assert_eq!(OverflowSource::FileHeaderXhd.to_desoflw(), "XHD   ");
         assert_eq!(OverflowSource::ImageUdid.to_desoflw(), "UDID  ");
     }
 
@@ -575,7 +576,7 @@ mod tests {
         // Test each overflow source
         let test_cases = [
             (OverflowSource::FileHeaderUdhd, "UDHD  "),
-            (OverflowSource::FileHeaderXhd, "UDHDX "),
+            (OverflowSource::FileHeaderXhd, "XHD   "),
             (OverflowSource::ImageUdid, "UDID  "),
         ];
 
