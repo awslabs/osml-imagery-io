@@ -507,10 +507,10 @@ graphic_meta["SDLVL"] = "002"
 graphic_meta["SLOC"] = "0050000100"
 graphic_meta["SSCLAS"] = "U"
 
-# DES metadata (DES prefix for security fields, but DECLAS for classification)
+# DES metadata (DES prefix for security fields)
 des_meta = BufferedMetadataProvider()
 des_meta["DESVER"] = "02"
-des_meta["DECLAS"] = "U"
+des_meta["DESCLAS"] = "U"
 des_meta["DESCLSY"] = "US"
 ```
 
@@ -544,9 +544,9 @@ The field names use a prefix that varies by segment type:
 | Image | `IS` | `ISCLAS`, `ISCLSY`, `ISCODE`, … |
 | Text | `TS` | `TSCLAS`, `TSCLSY`, `TSCODE`, … |
 | Graphic | `SS` | `SSCLAS`, `SSCLSY`, `SSCODE`, … |
-| DES | `DE`/`DES` | `DECLAS`, `DESCLSY`, `DESCODE`, … |
+| DES | `DES` | `DESCLAS`, `DESCLSY`, `DESCODE`, … |
 
-The 13 fields in each block (after the prefix) are: `CLAS`, `CLSY`, `CODE`,
+The 16 fields in each block (after the prefix) are: `CLAS`, `CLSY`, `CODE`,
 `CTLH`, `REL`, `DCTP`, `DCDT`, `DCXM`, `DG`, `DGDT`, `CLTX`, `CATP`,
 `CAUT`, `CRSN`, `SRDT`, `CTLN`.
 
