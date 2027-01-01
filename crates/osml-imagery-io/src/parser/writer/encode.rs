@@ -95,7 +95,8 @@ pub fn encode_value(
 /// Encode a string value with padding and validation.
 ///
 /// For BCS-N, BCS-NI and BCS-NPI fields, values that are too short are left-padded
-/// with zeros (numeric convention), and values that are too long are
+/// with zeros (numeric convention), keeping a leading `+` or `-` as the leftmost
+/// character (JBP-2021.2-018: `-42` in 8 bytes is `-0000042`), and values that are too long are
 /// auto-formatted by parsing as a number and reformatting to fit. For other
 /// encodings, short values are right-padded with spaces. ECS-A values encode
 /// one byte per character (see [`encode_text`]), so the width check and the
@@ -137,15 +138,46 @@ pub fn encode_string(
     }
 
     // Pad: numeric fields left-pad with '0', text fields right-pad with ' '
-    let mut result = vec![get_pad_char(field); size];
+    let pad = get_pad_char(field);
+    let mut result = vec![pad; size];
     if is_numeric {
         let offset = size - bytes.len();
         result[offset..].copy_from_slice(bytes);
+        // A sign stays the leftmost character, ahead of the zero padding
+        // (JBP-2021.2-018): "-42" in 8 bytes is "-0000042", not "00000-42".
+        if offset > 0 && pad == b'0' && is_signed_number(bytes) {
+            result[0] = bytes[0];
+            result[offset] = b'0';
+        }
     } else {
         result[..bytes.len()].copy_from_slice(bytes);
     }
 
     Ok(result)
+}
+
+/// Whether `bytes` is a sign followed by a number: a mantissa of digits with
+/// at most one decimal point among them, then an optional exponent
+/// (`E`/`e`, an optional sign, digits), as in `-1.5E+3`.
+fn is_signed_number(bytes: &[u8]) -> bool {
+    let [b'+' | b'-', rest @ ..] = bytes else {
+        return false;
+    };
+    let (mantissa, exponent) = match rest.iter().position(|&b| b == b'E' || b == b'e') {
+        Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+        None => (rest, None),
+    };
+    let mantissa_ok = mantissa.iter().any(u8::is_ascii_digit)
+        && mantissa.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+        && mantissa.iter().filter(|&&b| b == b'.').count() <= 1;
+    let exponent_ok = exponent.is_none_or(|e| {
+        let digits = e
+            .strip_prefix(b"+")
+            .or_else(|| e.strip_prefix(b"-"))
+            .unwrap_or(e);
+        !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+    });
+    mantissa_ok && exponent_ok
 }
 
 /// Encode a string field's text with [`encode_text`], reporting a character the
