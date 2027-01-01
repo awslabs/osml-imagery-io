@@ -293,6 +293,67 @@ fn bcs_ni_uses_zero_padding() {
     assert_eq!(writer.buffer(), b"00000042");
 }
 
+fn numeric_definition(encoding: Encoding, size: usize) -> Arc<StructureDefinition> {
+    Arc::new(
+        StructureDefinition::new("numeric_snippet").with_field(
+            FieldDefinition::new("VALUE", FieldType::String)
+                .with_size(SizeSpec::fixed(size))
+                .with_encoding(encoding),
+        ),
+    )
+}
+
+fn write_numeric(encoding: Encoding, size: usize, value: &str) -> Vec<u8> {
+    let mut writer = StructureWriter::new(numeric_definition(encoding, size));
+    writer.set("VALUE", value).unwrap();
+    writer.buffer().to_vec()
+}
+
+/// JBP-2021.2-018: a sign is the leftmost character, ahead of the zero padding.
+#[test]
+fn short_signed_numeric_values_put_the_sign_first() {
+    for encoding in [Encoding::BcsN, Encoding::BcsNI] {
+        assert_eq!(
+            write_numeric(encoding, 8, "-42"),
+            b"-0000042",
+            "{encoding:?}"
+        );
+        assert_eq!(
+            write_numeric(encoding, 8, "+42"),
+            b"+0000042",
+            "{encoding:?}"
+        );
+        assert_eq!(
+            write_numeric(encoding, 8, "42"),
+            b"00000042",
+            "{encoding:?}"
+        );
+        assert_eq!(write_numeric(encoding, 3, "-42"), b"-42", "{encoding:?}");
+    }
+    assert_eq!(write_numeric(Encoding::BcsN, 8, "-4.5"), b"-00004.5");
+    assert_eq!(write_numeric(Encoding::BcsN, 8, "+.5"), b"+00000.5");
+    assert_eq!(
+        write_numeric(Encoding::BcsN, 12, "-1.5E+3"),
+        b"-000001.5E+3"
+    );
+    assert_eq!(write_numeric(Encoding::BcsN, 12, "-1.5E3"), b"-0000001.5E3");
+    assert_eq!(write_numeric(Encoding::BcsN, 12, "+2e-07"), b"+0000002e-07");
+    // BCS-NPI holds no sign, but a permissive write of one still puts it first.
+    assert_eq!(write_numeric(Encoding::BcsNPI, 5, "+697"), b"+0697");
+    assert_eq!(write_numeric(Encoding::BcsNPI, 5, "697"), b"00697");
+}
+
+/// Values that are not a signed number keep the plain right-justified layout.
+#[test]
+fn short_numeric_values_without_a_sign_are_unchanged() {
+    assert_eq!(write_numeric(Encoding::BcsN, 6, "-"), b"00000-");
+    assert_eq!(write_numeric(Encoding::BcsN, 6, "1-2"), b"0001-2");
+    assert_eq!(write_numeric(Encoding::BcsN, 6, "-1-2"), b"00-1-2");
+    assert_eq!(write_numeric(Encoding::BcsN, 8, "-E+3"), b"0000-E+3");
+    assert_eq!(write_numeric(Encoding::BcsN, 8, "-1.5E"), b"000-1.5E");
+    assert_eq!(write_numeric(Encoding::BcsN, 8, "-1E+"), b"0000-1E+");
+}
+
 #[test]
 fn bcs_ni_rejects_decimal_point_in_strict_mode() {
     let mut writer = StructureWriter::new(bcs_ni_definition());
