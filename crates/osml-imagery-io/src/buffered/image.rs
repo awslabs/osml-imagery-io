@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::assembly::{pad_pixel_bytes, TileAssembler};
+use crate::codec::CodecKind;
 use crate::error::CodecError;
 use crate::tensor::{resolve_bands, select_bands, DlTensor};
 use crate::traits::{AssetMetadata, ImageAssetProvider, MetadataProvider};
@@ -897,6 +898,15 @@ impl ImageAssetProvider for BufferedImageAssetProvider {
 
     fn pad_pixel_value(&self) -> f64 {
         0.0
+    }
+
+    /// The source's: blocks not replaced are the source's pixels, and replaced
+    /// blocks are taken to be in the same representation. `None` without a
+    /// source.
+    fn pixel_coding(&self) -> Option<CodecKind> {
+        self.source
+            .as_ref()
+            .and_then(|source| source.pixel_coding())
     }
 }
 

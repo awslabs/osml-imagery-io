@@ -3,7 +3,7 @@
 //! This module defines the interface for accessing large imagery through
 //! a blocked/tiled access pattern for memory efficiency.
 
-use crate::codec::{CodecConfig, TileIndex};
+use crate::codec::{CodecConfig, CodecKind, TileIndex};
 use crate::error::Result;
 use crate::tensor::DlTensor;
 use crate::traits::asset::AssetMetadata;
@@ -359,5 +359,21 @@ pub trait ImageAssetProvider: AssetMetadata {
     /// ```
     fn codec_config(&self) -> Option<CodecConfig> {
         None
+    }
+
+    /// The compression this image's pixels were decoded from, or `None` when
+    /// unknown.
+    ///
+    /// The kind of [`Self::codec_config`] by default. A provider that serves
+    /// another provider's pixels, such as a
+    /// [`BufferedImageAssetProvider`](crate::BufferedImageAssetProvider) made
+    /// from a source, reports the source's, even though its own chunks are not
+    /// decodable. The NITF writer uses it to tell stored YCbCr bands from
+    /// pixels a JPEG decoder converted to RGB.
+    ///
+    /// **Not part of the semver-stable API.**
+    #[doc(hidden)]
+    fn pixel_coding(&self) -> Option<CodecKind> {
+        self.codec_config().map(|config| config.kind())
     }
 }

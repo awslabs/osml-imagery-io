@@ -482,11 +482,40 @@ truncated to 80 bytes. More than 9 comments, or an `ICOM` value that is not a
 list of strings, raises `ValueError`.
 
 Fields derived from the image data itself — `NROWS`, `NCOLS`, `PVTYPE`,
-`IREP`, `NBPP`, `ABPP`, `NBANDS`, and blocking parameters — are always
+`NBPP`, `ABPP`, `NBANDS`, and blocking parameters — are always
 computed from the `ImageAssetProvider` and cannot be overridden through
-metadata. The one exception is a three-band JPEG DCT image with `IMODE=P`:
-setting `IREP` to `RGB` codes it directly in RGB instead of YCbCr601 (see JPEG DCT in
-[Writing Imagery Assets](image-assets-writing.md)).
+metadata.
+
+`IREP`, and each band's `IREPBAND` and `ISUBCAT` in the `BAND_INFO` list, are
+taken from the metadata when they fit the image, so a copy keeps them:
+
+- `IREP` is kept when the image has the number of bands it requires (JBP
+  §5.13.2.22): `MONO` 1, `RGB` 3, `POLAR` and `VPH` 2, and `NODISPLY`, `MULTI`
+  and `NVECTOR` any number. Otherwise, or when it is absent, the band count
+  decides: 1 band is `MONO`, 3 are `RGB`, any other number `MULTI`, and a warning
+  is printed when a metadata `IREP` is replaced.
+- `RGB/LUT` is never written, and neither is `IREPBAND` `LU`: both need lookup
+  tables, and the writer writes none (`NLUTS` is 0). An `RGB/LUT` image is written
+  as `MONO`.
+- `YCbCr601` is written only when the pixels are YCbCr. A YCbCr601 JPEG DCT image
+  is read as RGB (see [JPEG Color Space Handling in NITF](working-with-pixels.md#jpeg-color-space-handling-in-nitf)),
+  so its pixels, or those of any image that does not say how it was coded (such as a
+  `BufferedImageAssetProvider` without a source), are written as `RGB`. Pixels read as
+  stored from a JPEG 2000 or uncompressed image keep `YCbCr601` under a JPEG 2000 `IC`,
+  and are written as `MULTI` under any other, since JBP §5.12.1.2 allows `YCbCr601`
+  only for JPEG DCT and JPEG 2000. A `BufferedImageAssetProvider.from_provider` copy
+  counts as coded like its source.
+- `IREPBAND` values are kept when `IREP` is written as given and they are legal for it
+  (JBP Table 5.13-7: for `RGB`, `R`, `G` and `B` once each, in any order); otherwise they
+  are derived from the written `IREP` (`M` for `MONO`, `R`, `G`, `B` for `RGB`, `Y`, `Cb`,
+  `Cr` for `YCbCr601`, blank otherwise). `ISUBCAT` values are kept whenever `BAND_INFO`
+  has one entry per band.
+- A three-band JPEG DCT image is the exception: with `IMODE=P` it is coded in YCbCr601
+  unless `IREP` is `RGB`, with `IMODE=B` directly in RGB (see JPEG DCT in
+  [Writing Imagery Assets](image-assets-writing.md)). Coded in RGB, it keeps its
+  `IREPBAND` order like any `RGB` image, even when the metadata `IREP` was another value
+  such as `MULTI`, so long as the bands are labelled `R`, `G` and `B` once each; coded
+  in YCbCr601, its `IREPBAND` values are always `Y`, `Cb`, `Cr`.
 
 #### Text, Graphic, and DES Subheader Fields
 
