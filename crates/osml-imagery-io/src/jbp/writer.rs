@@ -2754,17 +2754,10 @@ impl JBPDatasetWriter {
         // DESVER (2) - DES Version
         let desver = text_field(desver_raw, 2, "DESVER")?;
         subheader.extend_from_slice(&desver);
-        // Security fields (DECLAS through DESCTLN) — uses "DES" prefix
-        // Note: DES security fields use "DE" prefix for DECLAS but "DES" for the rest.
-        // The NITF spec names are: DECLAS, DESCLSY, DESCODE, DESCTLH, DESREL,
-        // DESDCTP, DESDCDT, DESDCXM, DESDG, DESDGDT, DESCLTX, DESCATP,
-        // DESCAUT, DESCRSN, DESSRDT, DESCTLN.
-        // Our write_security_fields uses prefix+"CLAS", prefix+"CLSY", etc.
-        // With prefix="DE", that gives DECLAS, DECLSY — but spec says DESCLSY.
-        // We handle this by using prefix "DES" for the xSCLSY..xSCTLN fields
-        // and a separate lookup for DECLAS.
-        let declas = get_metadata_field(&metadata_dict, "DECLAS", "U", 1)?;
-        subheader.extend_from_slice(&declas);
+        // Security fields (DESCLAS through DESCTLN), named as the reader
+        // exposes them so a copied DES keeps its markings.
+        let desclas = get_metadata_field(&metadata_dict, "DESCLAS", "U", 1)?;
+        subheader.extend_from_slice(&desclas);
         let desclsy = get_metadata_field(&metadata_dict, "DESCLSY", "", 2)?;
         subheader.extend_from_slice(&desclsy);
         let descode = get_metadata_field(&metadata_dict, "DESCODE", "", 11)?;
@@ -8040,7 +8033,7 @@ mod metadata_writing_tests {
     #[test]
     fn des_subheader_honors_security_from_metadata() {
         let meta = MetaProvider::new()
-            .set("DECLAS", "R")
+            .set("DESCLAS", "R")
             .set("DESCLSY", "US")
             .set("DESCODE", "RESTRICTED");
         let asset = make_asset("des1", AssetType::Data, meta);
@@ -8049,8 +8042,8 @@ mod metadata_writing_tests {
         let subheader = writer.create_des_subheader(&asset).unwrap();
 
         // DE(2) + DESID(25) + DESVER(2) = 29
-        // DECLAS at offset 29
-        assert_eq!(extract_str(&subheader, 29, 1), "R", "DECLAS should be 'R'");
+        // DESCLAS at offset 29
+        assert_eq!(extract_str(&subheader, 29, 1), "R", "DESCLAS should be 'R'");
         // DESCLSY at offset 30
         assert_eq!(
             extract_str(&subheader, 30, 2),
@@ -8090,7 +8083,7 @@ mod metadata_writing_tests {
 
         // DESVER defaults to "01"
         assert_eq!(extract_str(&subheader, 27, 2), "01");
-        // DECLAS defaults to "U"
+        // DESCLAS defaults to "U"
         assert_eq!(extract_str(&subheader, 29, 1), "U");
     }
 
