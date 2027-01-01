@@ -104,6 +104,26 @@ with IO.open(["output.ntf"], "w") as writer:
     writer.add_asset("des:0", data_asset, "Config", "", ["metadata"])
 ```
 
+### User-Defined Subheader Fields
+
+Some DES types carry their own subheader fields in `DESSHF` (for example the
+XML_DATA_CONTENT or CSATTA subheaders). The reader exposes them as the `DESSHF`
+string, one character per byte, and the writer writes that string back,
+setting `DESSHL` to its length. It can be at most 9798 bytes, so that the DES
+subheader fits the 9998-byte LDSH limit. Without `DESSHF`, `DESSHL` is `0000`.
+A copied DES therefore keeps its user-defined subheader:
+
+```python
+meta = BufferedMetadataProvider()
+meta["DESID"] = "XML_DATA_CONTENT"
+meta["DESVER"] = "01"
+meta["DESSHF"] = "99999"  # DESCRC only (99999: no CRC): DESSHL 0005
+```
+
+`DESOFLW` and `DESITEM` appear only in a `TRE_OVERFLOW` DES (JBP Table 5.18-1),
+so the writer ignores them for any other DESID. A `TRE_OVERFLOW` DES has no
+user-defined subheader, and setting `DESSHF` on one raises an error.
+
 ### Field Validation
 
 DESID must be 1–25 characters and DESVER must be exactly 2 characters. Invalid

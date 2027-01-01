@@ -382,6 +382,58 @@ fn is_regenerated_overflow_des(asset: &QueuedAsset) -> bool {
     !matches!(text("DESOFLW").map(str::trim_end), Some("SXSHD" | "TXSHD"))
 }
 
+/// Largest DES subheader: LDSHn ranges `0200` to `9998` (JBP §5.11.1.28; 9999
+/// was the retired streaming-header sentinel).
+const MAX_DES_SUBHEADER_LEN: usize = 9998;
+
+/// Length of a DES subheader without DESOFLW/DESITEM or DESSHF: DE (2) +
+/// DESID (25) + DESVER (2) + security fields (167) + DESSHL (4).
+const DES_SUBHEADER_FIXED_LEN: usize = 200;
+
+/// Maximum DESSHF size. DESSHL itself allows up to 9999 (JBP §5.18.2.7), but the
+/// subheader holding it must fit LDSHn (JBP §5.11.1.28): 9998 - 200 = 9798.
+const MAX_DESSHF_LEN: usize = MAX_DES_SUBHEADER_LEN - DES_SUBHEADER_FIXED_LEN;
+
+/// The encoded DES user-defined subheader (DESSHF) from the `DESSHF` metadata
+/// value, as the reader exposes it: a string, one byte per character.
+///
+/// DESSHL is its length, so an absent or empty value writes DESSHL `0000` and
+/// no DESSHF (JBP §5.18.2.7, §5.18.2.8). A `TRE_OVERFLOW` DES must have DESSHL
+/// `0000`, so a DESSHF on one is an error.
+fn des_user_subheader(
+    metadata_dict: &std::collections::HashMap<String, serde_json::Value>,
+    is_tre_overflow: bool,
+) -> Result<Vec<u8>, JBPError> {
+    let invalid = |message: String| JBPError::ValidationError { message };
+    let value = match metadata_dict.get("DESSHF") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::String(s)) => s,
+        Some(other) => return Err(invalid(format!("DESSHF: {other} is not a string"))),
+    };
+    let bytes = encode_text(Some(Encoding::EcsA), value)
+        .map_err(|c| {
+            invalid(format!(
+                "DESSHF: character {c:?} (U+{:04X}) is not a one-byte character",
+                c as u32
+            ))
+        })?
+        .into_owned();
+    if bytes.len() > MAX_DESSHF_LEN {
+        return Err(invalid(format!(
+            "DESSHF: {} bytes exceeds the maximum of {MAX_DESSHF_LEN} (a DES subheader \
+             is at most {MAX_DES_SUBHEADER_LEN} bytes, JBP §5.11.1.28)",
+            bytes.len()
+        )));
+    }
+    if is_tre_overflow && !bytes.is_empty() {
+        return Err(invalid(
+            "DESSHF: a TRE_OVERFLOW DES has no user-defined subheader (DESSHL must be 0000)"
+                .to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Maximum TRE data size for IXSHD field (IXSHDL max 99999 - 3 bytes for IXSOFL).
 #[allow(dead_code)]
 const MAX_IXSHD_TRE_SIZE: usize = 99996;
@@ -2743,14 +2795,20 @@ impl JBPDatasetWriter {
         subheader.extend_from_slice(&dessrdt);
         let desctln = get_metadata_field(&metadata_dict, "DESCTLN", "", 15)?;
         subheader.extend_from_slice(&desctln);
-        // DESOFLW (6) - DES Overflowed Header Type
-        let desoflw = get_metadata_field(&metadata_dict, "DESOFLW", "", 6)?;
-        subheader.extend_from_slice(&desoflw);
-        // DESITEM (3) - DES Data Item Overflowed
-        let desitem = get_metadata_field(&metadata_dict, "DESITEM", "", 3)?;
-        subheader.extend_from_slice(&desitem);
-        // DESSHL (4) - DES User-Defined Subheader Length
-        subheader.extend_from_slice(b"0000");
+        // DESOFLW (6) and DESITEM (3) are present only in a TRE_OVERFLOW DES
+        // (JBP Table 5.18-1, MIL-STD-2500C Table A-8); in any other DES, DESSHL
+        // follows the security fields directly.
+        let is_tre_overflow = desid_raw.trim_end() == "TRE_OVERFLOW";
+        if is_tre_overflow {
+            let desoflw = get_metadata_field(&metadata_dict, "DESOFLW", "", 6)?;
+            subheader.extend_from_slice(&desoflw);
+            let desitem = get_metadata_field(&metadata_dict, "DESITEM", "", 3)?;
+            subheader.extend_from_slice(&desitem);
+        }
+        // DESSHL (4) and DESSHF - DES User-Defined Subheader
+        let desshf = des_user_subheader(&metadata_dict, is_tre_overflow)?;
+        subheader.extend_from_slice(format!("{:04}", desshf.len()).as_bytes());
+        subheader.extend_from_slice(&desshf);
 
         Ok(subheader)
     }
@@ -2995,6 +3053,15 @@ impl JBPDatasetWriter {
             .map_err(|e| JBPError::IoError { source: e })?;
         // DES segment info - interleaved as nested type (LDSH, LD) per segment
         for (ldsh, ld) in des_info {
+            if *ldsh > MAX_DES_SUBHEADER_LEN {
+                return Err(JBPError::ValidationError {
+                    message: format!(
+                        "DES subheader of {ldsh} bytes exceeds the LDSH maximum of \
+                         {MAX_DES_SUBHEADER_LEN} (JBP §5.11.1.28)"
+                    ),
+                }
+                .into());
+            }
             writer
                 .write_all(format!("{:04}", ldsh).as_bytes())
                 .map_err(|e| JBPError::IoError { source: e })?;
@@ -8122,6 +8189,185 @@ mod metadata_writing_tests {
             "XML_DATA_CONTENT"
         );
         assert_eq!(extract_str(&subheader, 27, 2), "02");
+    }
+
+    /// Offset of DESSHL in a DES subheader without DESOFLW/DESITEM:
+    /// DE (2) + DESID (25) + DESVER (2) + security fields (167).
+    const DESSHL_OFFSET: usize = 196;
+
+    /// A DES that is not `TRE_OVERFLOW` has no DESOFLW or DESITEM: DESSHL
+    /// follows the security fields directly (JBP Table 5.18-1, MIL-STD-2500C
+    /// Table A-8), even when the metadata carries DESOFLW/DESITEM values.
+    #[test]
+    fn des_subheader_omits_desoflw_and_desitem_unless_tre_overflow() {
+        let meta = MetaProvider::new()
+            .set("DESID", "XML_DATA_CONTENT")
+            .set("DESOFLW", "UDID  ")
+            .set("DESITEM", "001");
+        let asset = make_asset("des1", AssetType::Data, meta);
+
+        let subheader = make_writer().create_des_subheader(&asset).unwrap();
+
+        assert_eq!(subheader.len(), DESSHL_OFFSET + 4);
+        assert_eq!(extract_str(&subheader, DESSHL_OFFSET, 4), "0000", "DESSHL");
+    }
+
+    /// A `TRE_OVERFLOW` DES keeps DESOFLW and DESITEM before DESSHL.
+    #[test]
+    fn des_subheader_writes_desoflw_and_desitem_for_tre_overflow() {
+        let asset = tre_overflow_des("des1", "SXSHD ");
+
+        let subheader = make_writer().create_des_subheader(&asset).unwrap();
+
+        assert_eq!(subheader.len(), DESSHL_OFFSET + 6 + 3 + 4);
+        assert_eq!(extract_str(&subheader, DESSHL_OFFSET, 6), "SXSHD ");
+        assert_eq!(extract_str(&subheader, DESSHL_OFFSET + 6, 3), "001");
+        assert_eq!(extract_str(&subheader, DESSHL_OFFSET + 9, 4), "0000");
+    }
+
+    /// A DESSHF in the metadata is written after DESSHL, which holds its length.
+    #[test]
+    fn des_subheader_writes_desshf_with_its_length() {
+        let meta = MetaProvider::new()
+            .set("DESID", "CSATTA DES")
+            .set("DESSHF", "ABC 12");
+        let asset = make_asset("des1", AssetType::Data, meta);
+
+        let subheader = make_writer().create_des_subheader(&asset).unwrap();
+
+        assert_eq!(extract_str(&subheader, DESSHL_OFFSET, 4), "0006");
+        assert_eq!(&subheader[DESSHL_OFFSET + 4..], b"ABC 12");
+    }
+
+    /// DESSHF longer than DESSHL can count, or on a `TRE_OVERFLOW` DES (whose
+    /// DESSHL must be `0000`), is rejected.
+    #[test]
+    fn des_subheader_rejects_invalid_desshf() {
+        let longest = MetaProvider::new().set("DESSHF", "A".repeat(MAX_DESSHF_LEN));
+        let subheader = make_writer()
+            .create_des_subheader(&make_asset("des1", AssetType::Data, longest))
+            .unwrap();
+        assert_eq!(
+            subheader.len(),
+            MAX_DES_SUBHEADER_LEN,
+            "LDSH 9998 is the limit"
+        );
+
+        let too_long = MetaProvider::new().set("DESSHF", "A".repeat(MAX_DESSHF_LEN + 1));
+        let err = make_writer()
+            .create_des_subheader(&make_asset("des1", AssetType::Data, too_long))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DESSHF") && err.contains("9798"), "{err}");
+
+        let overflow = MetaProvider::new()
+            .set("DESID", "TRE_OVERFLOW")
+            .set("DESOFLW", "SXSHD ")
+            .set("DESITEM", "001")
+            .set("DESSHF", "X");
+        let err = make_writer()
+            .create_des_subheader(&make_asset("des1", AssetType::Data, overflow))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("DESSHF") && err.contains("TRE_OVERFLOW"),
+            "{err}"
+        );
+    }
+
+    /// LDSH is four digits and at most 9998 (JBP §5.11.1.28): a longer DES
+    /// subheader is an error, not a five-digit field that shifts the header.
+    #[test]
+    fn file_header_rejects_a_des_subheader_longer_than_ldsh_allows() {
+        let writer = make_writer();
+        let write = |ldsh: usize| {
+            writer.write_file_header(
+                &mut Vec::new(),
+                20_000,
+                500,
+                &[],
+                &[],
+                &[],
+                &[(ldsh, 0)],
+                &FileHeaderTres::default(),
+            )
+        };
+        assert!(write(MAX_DES_SUBHEADER_LEN).is_ok());
+        let err = write(MAX_DES_SUBHEADER_LEN + 1).unwrap_err().to_string();
+        assert!(err.contains("LDSH") && err.contains("9998"), "{err}");
+    }
+
+    /// Writing a DES whose DESSHF is one byte over the limit fails instead of
+    /// producing a file with LDSH 9999.
+    #[test]
+    fn writing_a_des_with_an_oversized_desshf_fails() {
+        use crate::buffered::{BufferedDataAssetProvider, BufferedMetadataProvider};
+
+        let meta = BufferedMetadataProvider::new();
+        meta.set("DESID", serde_json::json!("TESTDATA"));
+        meta.set("DESSHF", serde_json::json!("A".repeat(9799)));
+        let des = BufferedDataAssetProvider::new("des:0", vec![1], "application/octet-stream")
+            .with_metadata(Arc::new(meta));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            JBPDatasetWriter::new(dir.path().join("big.ntf"), NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset("des:0", AssetProvider::Data(Arc::new(des)), "", "", &[])
+            .unwrap();
+        let err = writer.close().unwrap_err().to_string();
+        assert!(err.contains("DESSHF") && err.contains("9798"), "{err}");
+    }
+
+    /// A non-overflow DES with a user-defined subheader round-trips its
+    /// subheader fields and data, and its bytes follow JBP Table 5.18-1:
+    /// DESSHL right after the security fields, then DESSHF, then DESDATA.
+    /// DESSHF is one byte per character, so even a non-BCS-A byte (0xB5 here)
+    /// survives.
+    #[test]
+    fn des_with_user_subheader_round_trips() {
+        use crate::buffered::{BufferedDataAssetProvider, BufferedMetadataProvider};
+        use crate::jbp::reader::JBPDatasetReader;
+        use crate::owned_buffer::OwnedBuffer;
+        use crate::traits::DatasetReaderImpl;
+
+        let desshf = "0000000001ATTITUDE \u{B5}";
+        let desshf_bytes = b"0000000001ATTITUDE \xB5";
+        let data = b"payload bytes\x00\xff".to_vec();
+        let meta = BufferedMetadataProvider::new();
+        meta.set("DESID", serde_json::json!("CSATTA DES"));
+        meta.set("DESCLSY", serde_json::json!("US"));
+        meta.set("DESSHF", serde_json::json!(desshf));
+        let des = BufferedDataAssetProvider::new("des:0", data.clone(), "application/octet-stream")
+            .with_metadata(Arc::new(meta));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("des.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset("des:0", AssetProvider::Data(Arc::new(des)), "", "", &[])
+            .unwrap();
+        writer.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let start = bytes
+            .windows(12)
+            .position(|w| w == b"DECSATTA DES")
+            .unwrap();
+        let mut expected = b"0020".to_vec();
+        expected.extend_from_slice(desshf_bytes);
+        expected.extend_from_slice(&data);
+        assert_eq!(&bytes[start + DESSHL_OFFSET..], expected.as_slice());
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(bytes)).unwrap();
+        let asset = reader.get_asset("des:0").unwrap();
+        let read = asset.metadata().entries(None);
+        assert_eq!(read["DESID"], "CSATTA DES               ");
+        assert_eq!(read["DESCLSY"], "US");
+        assert_eq!(read["DESSHL"], "0020");
+        assert_eq!(read["DESSHF"], desshf);
+        assert!(!read.contains_key("DESOFLW") && !read.contains_key("DESITEM"));
+        assert_eq!(asset.raw_asset().unwrap().as_ref(), data.as_slice());
     }
 
     // =========================================================================

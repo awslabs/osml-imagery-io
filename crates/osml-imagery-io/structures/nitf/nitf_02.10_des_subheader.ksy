@@ -152,6 +152,11 @@ seq:
 
   # DES Defined Subheader Fields
   - id: DESSHF
+    type: str
     size: DESSHL.to_i
+    encoding: ECS-A
     if: DESSHL.to_i > 0
-    doc: DES-defined subheader fields.
+    doc: |
+      DES-defined subheader fields. BCS-A per JBP Table 5.18-1; decoded one
+      character per byte (ECS-A) so any bytes a producer wrote are exposed,
+      and written back, unchanged.

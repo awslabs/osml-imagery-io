@@ -3,6 +3,7 @@
 This module validates:
 - Arbitrary bytes survive a write/read cycle through DES segments
 - DESID/DESVER metadata roundtrips correctly
+- A DES user-defined subheader (DESSHF) roundtrips, with DESSHL its length
 - Various MIME types are preserved
 """
 
@@ -57,6 +58,13 @@ desid_strategy = st.text(
 
 # Strategy for valid DESVER values (exactly 2 digit characters)
 desver_strategy = st.from_regex(r"[0-9]{2}", fullmatch=True)
+
+# Strategy for DES user-defined subheader fields (BCS-A, JBP Table 5.18-1)
+desshf_strategy = st.text(
+    alphabet=st.characters(min_codepoint=0x20, max_codepoint=0x7E),
+    min_size=1,
+    max_size=300,
+)
 
 
 @pytest.mark.property
@@ -186,6 +194,48 @@ class TestDataSegmentRoundtrip:
             assert read_desver == desver, (
                 f"DESVER mismatch: wrote '{desver}', read '{read_desver}'"
             )
+            # Only a TRE_OVERFLOW DES has DESOFLW/DESITEM; here DESSHL follows
+            # the security fields directly and reads back as BCS-N zeros.
+            assert asset_meta.get("DESSHL") == "0000"
+            assert "DESOFLW" not in asset_meta
+            assert "DESSHF" not in asset_meta
+            reader.close()
+        finally:
+            if path.exists():
+                path.unlink()
+
+    @given(desshf=desshf_strategy, payload=binary_payload_strategy)
+    @pbt_settings
+    def test_user_subheader_roundtrip(self, desshf, payload):
+        """For any DES user-defined subheader, writing and reading back SHALL
+        preserve DESSHF, set DESSHL to its length, and keep the data intact.
+        """
+        meta = BufferedMetadataProvider()
+        meta["DESID"] = "TESTDATA"
+        meta["DESVER"] = "01"
+        meta["DESSHF"] = desshf
+
+        provider = BufferedDataAssetProvider.create(
+            key="des:0",
+            data=payload,
+            mime_type="application/octet-stream",
+            metadata=meta,
+        )
+
+        with tempfile.NamedTemporaryFile(suffix=".ntf", delete=False) as f:
+            path = Path(f.name)
+
+        try:
+            writer = IO.open([str(path)], "w", "nitf")
+            writer.add_asset("des:0", provider, "Test", "", ["data"])
+            writer.close()
+
+            reader = IO.open([str(path)], "r")
+            asset = reader.get_asset("des:0")
+            asset_meta = asset.metadata.entries()
+            assert asset_meta.get("DESSHL") == f"{len(desshf):04d}"
+            assert asset_meta.get("DESSHF") == desshf
+            assert asset.raw_asset.read() == payload
             reader.close()
         finally:
             if path.exists():
