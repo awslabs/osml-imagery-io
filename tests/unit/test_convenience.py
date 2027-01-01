@@ -347,15 +347,12 @@ class TestImsaveQualityParameter:
         _write_test_image(low_q_path, data, quality=10)
         _write_test_image(high_q_path, data, quality=95)
 
-        # Higher quality should produce a larger file (or at least not crash)
-        assert low_q_path.exists()
-        assert high_q_path.exists()
-
         low_size = low_q_path.stat().st_size
         high_size = high_q_path.stat().st_size
 
-        # Higher quality JPEG should generally be larger
-        assert high_size >= low_size
+        # Random noise compresses far worse at quality 95 than at 10, so equal
+        # sizes mean the quality was ignored.
+        assert high_size > low_size
 
     def test_imsave_nitf_jpeg_quality_is_not_comrat(self, tmp_path):
         """NITF JPEG quality is an encoder setting; COMRAT stays a JBP code.
