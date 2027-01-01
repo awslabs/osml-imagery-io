@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::metadata::json_value_to_py;
 use crate::PyMetadataProvider;
@@ -19,6 +19,12 @@ use osml_imagery_io::MetadataProvider;
 /// Handles None, bool, int, float, str, list, and dict. Floats are always
 /// stored with fractional representation (via `Number::from_f64`) so that
 /// values like `1.0` are not silently coerced to integers by serde_json.
+///
+/// `bytes` and `bytearray` raise `TypeError`: metadata has no byte type, and the
+/// keys that hold bytes read them differently (text fields one character per
+/// byte, binary fields as hex strings or integer lists), so guessing would
+/// write the wrong bytes for some of them. Any other type is stored as its
+/// `str()`.
 fn python_to_json(py: Python<'_>, obj: &Py<PyAny>) -> PyResult<serde_json::Value> {
     let bound = obj.bind(py);
     if bound.is_none() {
@@ -43,6 +49,11 @@ fn python_to_json(py: Python<'_>, obj: &Py<PyAny>) -> PyResult<serde_json::Value
     } else if let Ok(s) = bound.cast::<PyString>() {
         let val: String = s.extract()?;
         Ok(serde_json::Value::String(val))
+    } else if bound.cast::<PyBytes>().is_ok() || bound.cast::<PyByteArray>().is_ok() {
+        Err(pyo3::exceptions::PyTypeError::new_err(
+            "metadata values cannot be bytes: pass text as str (e.g. value.decode(\"latin-1\") \
+             for one character per byte) and binary fields as a hex string (value.hex())",
+        ))
     } else if let Ok(list) = bound.cast::<PyList>() {
         let mut arr = Vec::new();
         for item in list.iter() {

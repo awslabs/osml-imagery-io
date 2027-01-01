@@ -564,6 +564,9 @@ Some fields are always computed by the writer and cannot be overridden:
 - `NUMI`, `NUMS`, `NUMT`, `NUMDES`, `NUMRES` — segment counts
 - Segment length arrays (`LISH`/`LI`, `LSSH`/`LS`, etc.)
 - `ENCRYP` — always `"0"` (unencrypted)
+- `DESSHL` — the length of `DESSHF`, the DES user-defined subheader (`0000` when
+  `DESSHF` is absent). `DESOFLW` and `DESITEM` are written only in a
+  `TRE_OVERFLOW` DES
 - Image dimensions, pixel type, blocking parameters — derived from image data
 
 #### Writing TREs
