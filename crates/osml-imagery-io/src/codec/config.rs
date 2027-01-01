@@ -1,18 +1,13 @@
 //! `CodecConfig`: opaque, versioned decode state for one image's chunks.
 //!
-//! # Byte format (version 2)
+//! # Byte format (version 1)
 //!
 //! `to_bytes` writes `b"OSCC"`, a version byte, a variant tag byte, then the
 //! variant's fields in declaration order: integers little-endian, booleans one byte
 //! (0 or 1), optional values a presence byte followed by the value, and byte strings
 //! a `u32` length followed by the bytes. `from_bytes` rejects trailing bytes, so a
-//! token decodes to exactly one configuration. This layout is a compatibility
-//! commitment: tokens stored in an index must keep decoding across releases, so a
-//! change to any variant's fields is a new version, and older versions stay readable.
-//!
-//! Version 2 adds the JPEG variant's optional default-table level (after its
-//! colour space); every other variant is laid out as in version 1. A version 1
-//! JPEG token reads with no default-table level.
+//! token decodes to exactly one configuration. Before 1.0 the layout may change in
+//! place without a new version, so a stored token may not decode in a later release.
 
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -22,9 +17,7 @@ use crate::jbp::image::types::{InterleaveMode, PixelJustification, PixelValueTyp
 use crate::types::PixelType;
 
 const MAGIC: &[u8; 4] = b"OSCC";
-const VERSION: u8 = 2;
-/// The first version, still read: no JPEG default-table level.
-const VERSION_1: u8 = 1;
+const VERSION: u8 = 1;
 
 const TAG_J2K: u8 = 1;
 const TAG_JPEG: u8 = 2;
@@ -350,9 +343,9 @@ impl CodecConfig {
             return Err(malformed("missing OSCC magic"));
         }
         let version = r.u8()?;
-        if version != VERSION && version != VERSION_1 {
+        if version != VERSION {
             return Err(CodecError::Unsupported(format!(
-                "CodecConfig version {version} (this build reads versions {VERSION_1}-{VERSION})"
+                "CodecConfig version {version} (this build reads version {VERSION})"
             )));
         }
         let params = match r.u8()? {
@@ -381,17 +374,13 @@ impl CodecConfig {
                 imode: r.imode()?,
                 color_space: JpegColor::from_code(r.u8()?)
                     .ok_or_else(|| malformed("unknown JPEG color space"))?,
-                default_tables: if version == VERSION_1 {
-                    None
-                } else {
-                    match r.u8()? {
-                        0 => None,
-                        1 => match r.u8()? {
-                            level @ 1..=5 => Some(level),
-                            _ => return Err(malformed("JPEG default-table level outside 1-5")),
-                        },
-                        _ => return Err(malformed("bad optional flag")),
-                    }
+                default_tables: match r.u8()? {
+                    0 => None,
+                    1 => match r.u8()? {
+                        level @ 1..=5 => Some(level),
+                        _ => return Err(malformed("JPEG default-table level outside 1-5")),
+                    },
+                    _ => return Err(malformed("bad optional flag")),
                 },
             }),
             TAG_JBP_RAW => Params::JbpRaw(JbpRawParams {
