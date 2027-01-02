@@ -441,8 +441,12 @@ types:
         doc: Number of entries in each LUT.
 
       - id: LUT_DATA
+        type: bytes
         size: NELUT.to_i
         repeat: expr
         repeat-expr: NLUTS.to_i
         if: NLUTS.to_i > 0
-        doc: LUT data.
+        doc: |
+          LUTDnm: the band's LUTs, NLUTS of them, each NELUT one-byte unsigned
+          entries in index order (JBP §5.13.2.30, MIL-STD-2500C Table A-3).
+          Binary, so it reads as one hex string per LUT.

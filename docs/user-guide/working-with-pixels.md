@@ -275,22 +275,21 @@ with IO.open(["indexed_image.tif"], "r") as dataset:
 
 ### NITF Lookup Tables (LUTs)
 
-NITF files support per-band lookup tables through the image subheader fields `NLUTSn`,
-`NELUTn`, and `LUTDnm` (JBP §5.13.2.28–5.13.2.30). The most common case is
-`IREP=RGB/LUT`: a single-band image where each pixel is an index and three LUTs
-(red, green, blue) define the color mapping. Individual bands in `IREP=MONO` or
-`IREP=MULTI` images can also carry LUTs when `IREPBANDn=LU`.
-
-LUTs are only valid for uncompressed images (`IC=NC` or `NM`) with integer or binary
-pixel types (`PVTYPE=INT` or `B`). For compressed formats like JPEG (`IC=C3`) and
-JPEG 2000 (`IC=C8`), color handling is internal to the codec — the decoder outputs
-final pixel values directly and `NLUTSn` is always 0. Vector Quantization (`IC=C4`)
-uses its own codebook-based color lookup mechanism defined in MIL-STD-188-199, which
-is separate from the subheader LUT fields.
+NITF image bands can carry lookup tables in the image subheader (NLUTSn, NELUTn and
+LUTDnm, JBP §5.13.2.28–5.13.2.30). The most common case is `IREP=RGB/LUT`: a
+single-band image where each pixel is an index and three LUTs (red, green, blue)
+define the color mapping. Bands of `IREP=MONO` (1 or 2 LUTs) and `IREP=MULTI` (1 to 3)
+images can also carry LUTs, and a `MULTI` band marked `IREPBANDn=LU` has three. LUTs
+are allowed for integer or binary pixel types (`PVTYPE=INT` or `B`), whatever the
+compression: they describe how the decoded index values are displayed, so a JPEG 2000
+(`IC=C8`) `RGB/LUT` image carries them just as an uncompressed one does. Vector
+Quantization (`IC=C4`) also has its own codebook-based lookup, defined in
+MIL-STD-188-199, separate from these fields.
 
 As with TIFF, `get_block()` returns the raw stored values. For an `IREP=RGB/LUT`
-image, this means 1 band of index values. The LUT data itself is accessible through
-the image segment's metadata — the subheader fields `NLUTSn`, `NELUTn`, and `LUTDnm`
-are parsed and available for applications that need to perform the lookup.
+image, this means 1 band of index values. Each band's LUTs are in its entry of the
+image metadata's `BAND_INFO` list: `NLUTS`, `NELUT`, and `LUT_DATA` (one hex string
+per LUT). See {ref}`Band Look-up Tables <band-lookup-tables>` in the metadata guide for
+how to read and apply them, and for how the writer writes them back.
 
 <!-- TODO: Image operations — cropping, resampling, mosaicking, etc. -->

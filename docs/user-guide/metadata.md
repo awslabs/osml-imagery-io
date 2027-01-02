@@ -362,6 +362,28 @@ first_band = meta["BAND_INFO"][0]
 irepband = first_band["IREPBAND"]          # "R"
 ```
 
+(band-lookup-tables)=
+##### Band Look-up Tables
+
+A band with look-up tables (JBP §5.13.2.28 to §5.13.2.30) also has `NELUT`, the
+number of entries in each LUT, and `LUT_DATA`, a list of `NLUTS` hex strings, one
+per LUT, each `NELUT` bytes long. For a colour-mapped `RGB/LUT` image the three
+LUTs are the red, green and blue values of each pixel index:
+
+```python
+import numpy
+from aws.osml.io import IO
+
+with IO.open(["colour_mapped.ntf"], "r") as reader:
+    image = reader.get_asset("image:0")
+    band = image.metadata["BAND_INFO"][0]  # IREP "RGB/LUT", IREPBAND "LU"
+    pixels = numpy.asarray(image.get_block(0, 0, resolution_level=0))  # (1, rows, cols) indices
+    rgb = numpy.stack(
+        [numpy.frombuffer(bytes.fromhex(lut), numpy.uint8) for lut in band["LUT_DATA"]], axis=-1
+    )                                      # (NELUT, 3): red, green, blue per index
+    colour = rgb[pixels[0]]                # (rows, cols, 3); the reader never applies the LUTs
+```
+
 #### Prefix Filtering
 
 Use `entries(prefix)` to retrieve a subset of metadata. For subheader fields,
@@ -494,9 +516,26 @@ taken from the metadata when they fit the image, so a copy keeps them:
   and `NVECTOR` any number. Otherwise, or when it is absent, the band count
   decides: 1 band is `MONO`, 3 are `RGB`, any other number `MULTI`, and a warning
   is printed when a metadata `IREP` is replaced.
-- `RGB/LUT` is never written, and neither is `IREPBAND` `LU`: both need lookup
-  tables, and the writer writes none (`NLUTS` is 0). An `RGB/LUT` image is written
-  as `MONO`.
+- Each band's look-up tables are written from its `BAND_INFO` entry, in the form
+  the reader gives them (`NLUTS`, `NELUT` and `LUT_DATA`; JBP §5.13.2.28 to
+  §5.13.2.30, MIL-STD-2500C Table A-3), so a copy keeps them byte for byte. The
+  pixels are written as given: the writer never applies a LUT to them. A band's
+  LUTs are written when `NLUTS` is 1 to 3 (4 is reserved), `LUT_DATA` holds that
+  many hex strings of one length from 1 to 65536 bytes (which must equal `NELUT`
+  if it is given), the pixels are unsigned integers (LUTs need `PVTYPE` `INT` or
+  `B`), and the written `IREP` allows that many LUTs on a band (JBP Table 5.13-3):
+  1 or 2 for `MONO`, 3 for `RGB/LUT`, 1 to 3 for `MULTI`, none for any other `IREP`.
+  Otherwise the band is written without LUTs (`NLUTS` 0) and a warning is printed.
+- `RGB/LUT` is kept when the image has one band whose three LUTs are written;
+  otherwise it is written as `MONO`, keeping its LUTs if `MONO` allows them.
+  `IREPBAND` `LU` marks a colour-coded band, which has exactly 3 LUTs (JBP
+  §5.13.2.28), so it is kept, for `RGB/LUT` or `MULTI`, only on a band with 3 LUTs
+  written. On any other band, including every `MONO` band (which has at most 2),
+  it is written as `M` for `MONO` and blank for `MULTI`, with a warning; the band's
+  LUTs are still written when the `IREP` allows them.
+- The image subheader's length, `LISH`, is six digits, so a subheader longer than
+  999998 bytes (MIL-STD-2500C Table A-1), which large LUTs on many bands can
+  reach, raises an error instead of being written.
 - `YCbCr601` is written only when the pixels are YCbCr. A YCbCr601 JPEG DCT image
   is read as RGB (see [JPEG Color Space Handling in NITF](working-with-pixels.md#jpeg-color-space-handling-in-nitf)),
   so its pixels, or those of any image that does not say how it was coded (such as a
@@ -508,7 +547,7 @@ taken from the metadata when they fit the image, so a copy keeps them:
 - `IREPBAND` values are kept when `IREP` is written as given and they are legal for it
   (JBP Table 5.13-7: for `RGB`, `R`, `G` and `B` once each, in any order); otherwise they
   are derived from the written `IREP` (`M` for `MONO`, `R`, `G`, `B` for `RGB`, `Y`, `Cb`,
-  `Cr` for `YCbCr601`, blank otherwise). `ISUBCAT` values are kept whenever `BAND_INFO`
+  `Cr` for `YCbCr601`, `LU` for `RGB/LUT`, blank otherwise). `ISUBCAT` values are kept whenever `BAND_INFO`
   has one entry per band.
 - A three-band JPEG DCT image is the exception: with `IMODE=P` it is coded in YCbCr601
   unless `IREP` is `RGB`, with `IMODE=B` directly in RGB (see JPEG DCT in

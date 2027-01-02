@@ -82,9 +82,9 @@ fn irep_band_count(irep: &str) -> Option<u32> {
 /// Whether the writer can record a metadata IREP for an image with `nbands`
 /// bands as given (JBP §5.13.2.22, Table 5.13-3).
 ///
-/// RGB/LUT is never writable: it needs three colour LUTs on its band, and the
-/// writer writes none (NLUTSn is 0). YCbCr601 depends on how the pixels were
-/// coded and is decided separately.
+/// RGB/LUT also needs three colour LUTs on its band and is decided separately
+/// ([`JBPDatasetWriter::image_irep`]), as is YCbCr601, which depends on how the
+/// pixels were coded.
 fn irep_is_writable(irep: &str, nbands: u32) -> bool {
     match irep {
         "NODISPLY" | "MULTI" | "NVECTOR" => nbands >= 1,
@@ -96,29 +96,42 @@ fn irep_is_writable(irep: &str, nbands: u32) -> bool {
 /// Whether a list of IREPBANDn values (trimmed, one per band) is legal for an
 /// IREP (JBP §5.13.2.24, Table 5.13-3, Table 5.13-7).
 ///
-/// LU is not accepted for any IREP, because it marks a band displayed through
-/// a LUT and the writer writes no LUTs. RGB and YCbCr601 need each of their
-/// three values once, in any order; MULTI may mark R, G and B at most once each.
-fn irepbands_are_valid(irep: &str, irepbands: &[String]) -> bool {
+/// `lut_counts` is the number of LUTs written on each band. LU marks a
+/// colour-coded band, which carries exactly three LUTs (red, green and blue,
+/// JBP §5.13.2.28), so it is accepted only on a band with three, and only for
+/// the IREPs that allow it: RGB/LUT (its only value) and MULTI. MONO lists LU
+/// too, but allows at most two LUTs on its band (Table 5.13-3), so it never
+/// keeps LU. RGB and YCbCr601 need each of their three values once, in any
+/// order; MULTI may mark R, G and B at most once each.
+fn irepbands_are_valid(irep: &str, irepbands: &[String], lut_counts: &[usize]) -> bool {
     let all_in = |allowed: &[&str]| irepbands.iter().all(|b| allowed.contains(&b.as_str()));
     let count = |value: &str| irepbands.iter().filter(|b| *b == value).count();
-    match irep {
-        "MONO" | "POLAR" => all_in(&["M", ""]),
+    let lu_has_luts = irepbands
+        .iter()
+        .zip(lut_counts)
+        .all(|(band, nluts)| band != "LU" || *nluts == 3);
+    let legal = match irep {
+        "MONO" => all_in(&["M", "LU", ""]),
+        "POLAR" => all_in(&["M", ""]),
+        "RGB/LUT" => irepbands.len() == 1 && all_in(&["LU"]),
         "RGB" => ["R", "G", "B"].iter().all(|v| count(v) == 1) && irepbands.len() == 3,
         "YCbCr601" => ["Y", "Cb", "Cr"].iter().all(|v| count(v) == 1) && irepbands.len() == 3,
         "MULTI" => {
-            all_in(&["M", "R", "G", "B", "N", ""]) && ["R", "G", "B"].iter().all(|v| count(v) <= 1)
+            all_in(&["M", "R", "G", "B", "LU", "N", ""])
+                && ["R", "G", "B"].iter().all(|v| count(v) <= 1)
         }
         _ => all_in(&[""]),
-    }
+    };
+    legal && lu_has_luts
 }
 
 /// The IREPBANDn the writer derives for band `band` (from 0) of an image with
 /// IREP `irep` (JBP Table 5.13-7): M for MONO, R, G, B for RGB, Y, Cb, Cr for
-/// YCbCr601, and blank for every other IREP.
+/// YCbCr601, LU for RGB/LUT, and blank for every other IREP.
 fn derived_irepband(irep: &str, band: usize) -> &'static str {
     match (irep, band) {
         ("MONO", _) => "M",
+        ("RGB/LUT", _) => "LU",
         ("RGB", 0) => "R",
         ("RGB", 1) => "G",
         ("RGB", 2) => "B",
@@ -126,6 +139,111 @@ fn derived_irepband(irep: &str, band: usize) -> &'static str {
         ("YCbCr601", 1) => "Cb",
         ("YCbCr601", 2) => "Cr",
         _ => "",
+    }
+}
+
+/// The largest image subheader the six-digit LISHn can record (MIL-STD-2500C
+/// Table A-1: 000439 to 999998).
+const MAX_LISH: usize = 999_998;
+
+/// One band's look-up tables, LUTDn1 to LUTDnm, as written (JBP §5.13.2.28 to
+/// §5.13.2.30): NLUTSn is their number and NELUTn their common length.
+type BandLuts = Vec<Vec<u8>>;
+
+/// The metadata band list: `BAND_INFO`, or `BAND_INFO_EXTENDED` past nine
+/// bands, when it has one entry per band.
+fn metadata_band_list(
+    dict: &HashMap<String, serde_json::Value>,
+    nbands: u32,
+) -> Option<&Vec<serde_json::Value>> {
+    dict.get("BAND_INFO")
+        .or_else(|| dict.get("BAND_INFO_EXTENDED"))
+        .and_then(|v| v.as_array())
+        .filter(|bands| bands.len() == nbands as usize)
+}
+
+/// The LUTs of one metadata band entry, in the reader's representation:
+/// `NLUTS` and `NELUT` as BCS-N text (or numbers), and `LUT_DATA` a list of
+/// `NLUTS` hex strings, one per LUT.
+///
+/// `Ok(None)` when the band has none (`NLUTS` absent or 0). An error describes
+/// LUTs that cannot be written as given (MIL-STD-2500C Table A-3): `NLUTS`
+/// outside 0 to 3 (JBP §5.13.2.28; 4 is reserved), a `LUT_DATA` entry count
+/// other than `NLUTS`, or LUTs whose length is not one `NELUT` from 1 to 65536
+/// (JBP §5.13.2.29).
+fn parse_band_luts(band: &serde_json::Value) -> Result<Option<BandLuts>, String> {
+    let number = |key: &str| -> Result<Option<u64>, String> {
+        match band.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(None),
+            Some(serde_json::Value::String(s)) => s
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("{key} {s:?} is not a number")),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("{key} {value} is not a number")),
+        }
+    };
+    let nluts = number("NLUTS")?.unwrap_or(0);
+    if nluts == 0 {
+        return Ok(None);
+    }
+    if nluts > 3 {
+        return Err(format!("NLUTS {nluts} is not 0 to 3"));
+    }
+    let data = band
+        .get("LUT_DATA")
+        .and_then(|v| v.as_array())
+        .ok_or("LUT_DATA is not a list of hex strings")?;
+    if data.len() as u64 != nluts {
+        return Err(format!(
+            "LUT_DATA has {} LUTs and NLUTS is {nluts}",
+            data.len()
+        ));
+    }
+    let luts = data
+        .iter()
+        .map(|lut| {
+            lut.as_str()
+                .and_then(crate::parser::codec::decode_hex)
+                .ok_or_else(|| format!("LUT_DATA entry {lut} is not a hex string"))
+        })
+        .collect::<Result<BandLuts, String>>()?;
+    let nelut = luts[0].len();
+    if luts.iter().any(|lut| lut.len() != nelut) {
+        return Err("LUT_DATA entries differ in length".to_string());
+    }
+    if !(1..=65536).contains(&nelut) {
+        return Err(format!("LUTs of {nelut} entries are not 1 to 65536"));
+    }
+    match number("NELUT")? {
+        Some(n) if n != nelut as u64 => {
+            Err(format!("NELUT {n} does not match LUTs of {nelut} entries"))
+        }
+        _ => Ok(Some(luts)),
+    }
+}
+
+/// The number of LUTs written on each band (0 for a band without).
+fn lut_counts(luts: &[Option<BandLuts>]) -> Vec<usize> {
+    luts.iter()
+        .map(|l| l.as_ref().map_or(0, Vec::len))
+        .collect()
+}
+
+/// Whether an image with IREP `irep` may carry `nluts` LUTs on a band (JBP
+/// Table 5.13-3; MIL-STD-2500C Table A-2): 1 or 2 for MONO (grey, or the high
+/// and low byte of 16-bit values, JBP §5.13.2.28), 3 for RGB/LUT, 1 to 3 for
+/// MULTI, and none for any other IREP.
+fn luts_allowed(irep: &str, nluts: usize) -> bool {
+    match irep {
+        "MONO" => (1..=2).contains(&nluts),
+        "RGB/LUT" => nluts == 3,
+        "MULTI" => (1..=3).contains(&nluts),
+        _ => false,
     }
 }
 
@@ -1313,9 +1431,11 @@ impl JBPDatasetWriter {
     /// A three-band JPEG DCT image takes [`Self::three_band_irep`]. Otherwise
     /// the metadata IREP is kept when the band count allows it (JBP §5.13.2.22,
     /// Table 5.13-3) and it describes the pixels as written; see
-    /// [`irep_is_writable`] and [`Self::ycbcr_irep`]. When it is absent or
-    /// does not fit, the band count decides: one band is MONO, three RGB, any
-    /// other number MULTI.
+    /// [`irep_is_writable`] and [`Self::ycbcr_irep`]. RGB/LUT is kept when its
+    /// one band carries the three colour LUTs it needs (JBP §5.13.2.28), which
+    /// the writer then writes ([`Self::band_luts`]). When it is absent or does
+    /// not fit, the band count decides: one band is MONO, three RGB, any other
+    /// number MULTI.
     fn image_irep(
         nbands: u32,
         dict: &HashMap<String, serde_json::Value>,
@@ -1326,8 +1446,12 @@ impl JBPDatasetWriter {
         if nbands == 3 && is_jpeg_dct_ic(ic) {
             return Self::three_band_irep(dict).to_string();
         }
+        let pvtype = Self::pixel_type_to_pvtype(provider.pixel_value_type());
+        let has_colour_luts =
+            || nbands == 1 && Self::band_luts(dict, "RGB/LUT", 1, &pvtype).0[0].is_some();
         match field("IREP") {
             Some("YCbCr601") if nbands == 3 => Self::ycbcr_irep(ic, provider).to_string(),
+            Some("RGB/LUT") if has_colour_luts() => "RGB/LUT".to_string(),
             Some(irep) if irep_is_writable(irep, nbands) => irep.to_string(),
             _ => match nbands {
                 1 => "MONO",
@@ -1377,11 +1501,20 @@ impl JBPDatasetWriter {
     /// ([`irepbands_are_valid`]), and the image is not JPEG DCT coded in
     /// YCbCr601, whose encoder converts the bands to Y, Cb, Cr in that order.
     /// Otherwise IREPBANDn is derived from the written IREP.
+    ///
+    /// `lut_counts` is the number of LUTs written on each band. A kept LU
+    /// label on a band without exactly three (JBP §5.13.2.28: a colour-coded
+    /// LU band has NLUTSn 3) is replaced by the IREP's derived value (M for
+    /// MONO, blank for MULTI) before the list is checked, with a warning; the
+    /// band's LUTs are still written when the IREP allows them. Returns the
+    /// bands and those warnings.
     fn band_representations(
         dict: &HashMap<String, serde_json::Value>,
         irep: &str,
         nbands: u32,
-    ) -> Vec<(String, String)> {
+        lut_counts: &[usize],
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let mut warnings = Vec::new();
         let field = |key: &str| dict.get(key).and_then(|v| v.as_str()).map(str::trim);
         let band_field = |band: &serde_json::Value, key: &str| {
             band.get(key)
@@ -1389,11 +1522,7 @@ impl JBPDatasetWriter {
                 .unwrap_or("")
                 .to_string()
         };
-        let bands = dict
-            .get("BAND_INFO")
-            .or_else(|| dict.get("BAND_INFO_EXTENDED"))
-            .and_then(|v| v.as_array())
-            .filter(|bands| bands.len() == nbands as usize);
+        let bands = metadata_band_list(dict, nbands);
         let jpeg_dct = is_jpeg_dct_ic(field("IC").unwrap_or("NC"));
         // JPEG DCT codes three bands in RGB whatever the metadata IREP was
         // (IMODE=B, Table VII), keeping their order: R, G and B labels still
@@ -1404,11 +1533,25 @@ impl JBPDatasetWriter {
             .map(|bands| {
                 bands
                     .iter()
-                    .map(|band| band_field(band, "IREPBAND").trim().to_string())
+                    .enumerate()
+                    .map(|(band, entry)| {
+                        let irepband = band_field(entry, "IREPBAND").trim().to_string();
+                        let nluts = lut_counts.get(band).copied().unwrap_or(0);
+                        if irepband != "LU" || nluts == 3 {
+                            return irepband;
+                        }
+                        let derived = derived_irepband(irep, band);
+                        warnings.push(format!(
+                            "Band {} IREPBAND 'LU' needs 3 LUTs (JBP §5.13.2.28) and {nluts} \
+                             are written, writing IREPBAND '{derived}'",
+                            band + 1
+                        ));
+                        derived.to_string()
+                    })
                     .collect::<Vec<_>>()
             })
-            .filter(|irepbands| irepbands_are_valid(irep, irepbands));
-        (0..nbands as usize)
+            .filter(|irepbands| irepbands_are_valid(irep, irepbands, lut_counts));
+        let representations = (0..nbands as usize)
             .map(|band| {
                 let irepband = match &kept_irepbands {
                     Some(irepbands) => irepbands[band].clone(),
@@ -1417,7 +1560,50 @@ impl JBPDatasetWriter {
                 let isubcat = bands.map_or_else(String::new, |b| band_field(&b[band], "ISUBCAT"));
                 (irepband, isubcat)
             })
-            .collect()
+            .collect();
+        (representations, warnings)
+    }
+
+    /// The LUTs written for each band (JBP §5.13.2.28 to §5.13.2.30), and a
+    /// warning for each band whose metadata LUTs are not written.
+    ///
+    /// A band's LUTs come from its metadata band list entry
+    /// ([`parse_band_luts`]) and are written when they are well formed, the
+    /// pixels are PVTYPE INT (JBP §5.13.2.28 allows LUTs for INT and B only,
+    /// and the writer writes no B), and the written IREP allows that many LUTs
+    /// on a band ([`luts_allowed`]). They are written as given: the writer never
+    /// applies them to the pixels.
+    fn band_luts(
+        dict: &HashMap<String, serde_json::Value>,
+        irep: &str,
+        nbands: u32,
+        pvtype: &str,
+    ) -> (Vec<Option<BandLuts>>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let Some(bands) = metadata_band_list(dict, nbands) else {
+            return (vec![None; nbands as usize], warnings);
+        };
+        let luts = bands
+            .iter()
+            .enumerate()
+            .map(|(index, band)| {
+                let reason = match parse_band_luts(band) {
+                    Ok(None) => return None,
+                    Ok(Some(_)) if pvtype != "INT" => format!(
+                        "LUTs need PVTYPE INT or B (JBP §5.13.2.28), the pixels are {pvtype}"
+                    ),
+                    Ok(Some(luts)) if !luts_allowed(irep, luts.len()) => format!(
+                        "IREP '{irep}' does not allow {} LUTs on a band (JBP Table 5.13-3)",
+                        luts.len()
+                    ),
+                    Ok(Some(luts)) => return Some(luts),
+                    Err(reason) => reason,
+                };
+                warnings.push(format!("Band {} LUTs are not written: {reason}", index + 1));
+                None
+            })
+            .collect();
+        (luts, warnings)
     }
 
     /// Collect the set of provided block coordinates from an ImageAssetProvider.
@@ -1790,6 +1976,16 @@ impl JBPDatasetWriter {
                 }
             }
         }
+
+        // Band LUTs that are not written (JBP §5.13.2.28 to §5.13.2.30), and
+        // LU labels replaced because their band does not carry 3 LUTs.
+        let irep = image_props.irep.trim();
+        let (luts, lut_warnings) =
+            Self::band_luts(&dict, irep, image_props.nbands, &image_props.pvtype);
+        warnings.extend(lut_warnings);
+        let (_, label_warnings) =
+            Self::band_representations(&dict, irep, image_props.nbands, &lut_counts(&luts));
+        warnings.extend(label_warnings);
 
         warnings
     }
@@ -2671,8 +2867,11 @@ impl JBPDatasetWriter {
         }
 
         // Band info for each band
-        let bands = Self::band_representations(&metadata_dict, props.irep.trim(), props.nbands);
-        for (band, (irepband, isubcat)) in bands.iter().enumerate() {
+        let irep = props.irep.trim();
+        let (luts, _) = Self::band_luts(&metadata_dict, irep, props.nbands, &props.pvtype);
+        let (bands, _) =
+            Self::band_representations(&metadata_dict, irep, props.nbands, &lut_counts(&luts));
+        for (band, ((irepband, isubcat), luts)) in bands.iter().zip(&luts).enumerate() {
             // IREPBAND (2) - Band Representation
             subheader.extend_from_slice(&text_field(irepband, 2, "IREPBAND")?);
             // ISUBCAT (6) - Band Subcategory
@@ -2682,8 +2881,18 @@ impl JBPDatasetWriter {
             subheader.extend_from_slice(b"N");
             // IMFLT (3) - Band Standard Image Filter Code
             subheader.extend_from_slice(&[b' '; 3]);
-            // NLUTS (1) - Number of LUTs
-            subheader.extend_from_slice(b"0");
+            // NLUTSn (1), then NELUTn (5) and LUTDn1..LUTDnm when there are
+            // LUTs (JBP §5.13.2.28 to §5.13.2.30, MIL-STD-2500C Table A-3).
+            match luts {
+                None => subheader.push(b'0'),
+                Some(luts) => {
+                    subheader.extend_from_slice(luts.len().to_string().as_bytes());
+                    subheader.extend_from_slice(format!("{:05}", luts[0].len()).as_bytes());
+                    for lut in luts {
+                        subheader.extend_from_slice(lut);
+                    }
+                }
+            }
         }
 
         // ISYNC (1) - Image Sync Code
@@ -2756,6 +2965,17 @@ impl JBPDatasetWriter {
         // IXSHDL (5) - Image Extended Subheader Data Length
         // For now, we don't use IXSHD (extended subheader), only UDID
         subheader.extend_from_slice(b"00000");
+
+        // LISHn is six digits, 000439 to 999998 (MIL-STD-2500C Table A-1). Band
+        // LUTs (up to 3 x 65536 bytes a band) can pass it; a longer subheader
+        // cannot be described in the file header.
+        if subheader.len() > MAX_LISH {
+            return Err(CodecError::InvalidFormat(format!(
+                "Image subheader of {} bytes exceeds the LISH maximum of {MAX_LISH} bytes; \
+                 remove band LUTs (LUT_DATA) or bands",
+                subheader.len()
+            )));
+        }
 
         Ok((subheader, index_offset))
     }
@@ -10624,7 +10844,7 @@ mod band_representation_tests {
             (1, Some("RGB"), &[], "MONO", &[("M", "")]),
             // Not an IREP.
             (1, Some("GREY"), &[], "MONO", &[("M", "")]),
-            // RGB/LUT and LU need LUTs, which are not written.
+            // RGB/LUT and LU need LUTs, and these bands have none.
             (1, Some("RGB/LUT"), &[("LU", "")], "MONO", &[("M", "")]),
             (
                 2,
@@ -10940,7 +11160,7 @@ mod band_representation_tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect::<HashMap<_, _>>();
-        JBPDatasetWriter::band_representations(&dict, irep, nbands)
+        JBPDatasetWriter::band_representations(&dict, irep, nbands, &vec![0; nbands as usize]).0
     }
 
     fn band_list(bands: &[(&str, &str)]) -> serde_json::Value {
@@ -11052,5 +11272,436 @@ mod band_representation_tests {
             ("BAND_INFO_EXTENDED", band_list(&list)),
         ];
         assert_eq!(representations(&fields, "MULTI", 10), bands);
+    }
+
+    /// `count` LUTs of `entries` entries, holding non-UTF-8 bytes (0x80 to
+    /// 0xFF): entry k of LUT m is (37k + 101m + 128) mod 256.
+    fn luts(count: usize, entries: usize) -> BandLuts {
+        (0..count)
+            .map(|m| {
+                (0..entries)
+                    .map(|k| ((37 * k + 101 * m + 128) % 256) as u8)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A `BAND_INFO` entry with `luts`, in the reader's representation.
+    fn lut_band(irepband: &str, luts: &[Vec<u8>]) -> serde_json::Value {
+        let mut band = serde_json::json!({
+            "IREPBAND": irepband, "ISUBCAT": "", "IFC": "N", "IMFLT": "",
+            "NLUTS": luts.len().to_string(),
+        });
+        if let Some(first) = luts.first() {
+            band["NELUT"] = serde_json::json!(format!("{:05}", first.len()));
+            band["LUT_DATA"] = luts.iter().map(|lut| hex(lut)).collect();
+        }
+        band
+    }
+
+    /// An 8 x 8 uncompressed image with metadata `IREP` and `BAND_INFO`, one
+    /// entry per band, whose pixels are 0 to 63 in each band.
+    fn lut_image(irep: &str, band_info: Vec<serde_json::Value>) -> BufferedImageAssetProvider {
+        lut_image_typed(irep, band_info, crate::types::PixelType::UInt8)
+    }
+
+    fn lut_image_typed(
+        irep: &str,
+        band_info: Vec<serde_json::Value>,
+        pixel_type: crate::types::PixelType,
+    ) -> BufferedImageAssetProvider {
+        let bands = band_info.len() as u32;
+        let config = MemoryImageConfig::new(8, 8)
+            .with_bands(bands)
+            .with_block_size(8, 8)
+            .with_pixel_type(pixel_type);
+        let meta = BufferedMetadataProvider::new();
+        meta.set("IC", serde_json::json!("NC"));
+        meta.set("IMODE", serde_json::json!("B"));
+        meta.set("IREP", serde_json::json!(irep));
+        meta.set("BAND_INFO", serde_json::Value::Array(band_info));
+        let provider =
+            BufferedImageAssetProvider::new("image:0", config).with_metadata(Arc::new(meta));
+        let sample = pixel_type.bytes_per_pixel();
+        // Native-endian samples whose value is the pixel's index, 0 to 63.
+        let pixels: Vec<u8> = (0..bands * 64)
+            .flat_map(|i| match sample {
+                1 => vec![(i % 64) as u8],
+                _ => ((i % 64) as u16).to_ne_bytes().to_vec(),
+            })
+            .collect();
+        provider.set_block_bytes(0, 0, &pixels).unwrap();
+        provider
+    }
+
+    /// The written IREP and each band's (IREPBAND, LUTs), checking that NLUTS
+    /// and NELUT agree with the LUT_DATA read back.
+    fn written_luts(image: &dyn ImageAssetProvider) -> (String, Vec<(String, BandLuts)>) {
+        let entries = image.metadata().entries(None);
+        let bands = entries["BAND_INFO"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|band| {
+                let luts: BandLuts = band
+                    .get("LUT_DATA")
+                    .map(|data| {
+                        let data = data.as_array().expect("LUT_DATA is a list");
+                        data.iter()
+                            .map(|lut| crate::parser::codec::decode_hex(lut.as_str().unwrap()))
+                            .collect::<Option<_>>()
+                            .expect("LUT_DATA entries are hex")
+                    })
+                    .unwrap_or_default();
+                let nluts = band["NLUTS"].as_str().unwrap();
+                assert_eq!(nluts, luts.len().to_string(), "NLUTS");
+                if let Some(first) = luts.first() {
+                    let nelut = band["NELUT"].as_str().unwrap();
+                    assert_eq!(nelut, format!("{:05}", first.len()), "NELUT");
+                }
+                (band["IREPBAND"].as_str().unwrap().trim().to_string(), luts)
+            })
+            .collect();
+        (entries["IREP"].as_str().unwrap().trim().to_string(), bands)
+    }
+
+    /// The warnings [`JBPDatasetWriter::detect_and_resolve_conflicts`] gives
+    /// for `provider`.
+    fn conflict_warnings(provider: BufferedImageAssetProvider) -> Vec<String> {
+        let asset = QueuedAsset {
+            key: "image:0".to_string(),
+            title: String::new(),
+            description: String::new(),
+            roles: vec![],
+            segment_type: SegmentType::Image,
+            provider: AssetProvider::Image(Arc::new(provider)),
+        };
+        let props = JBPDatasetWriter::extract_image_properties(&asset);
+        JBPDatasetWriter::detect_and_resolve_conflicts(&asset, &props)
+    }
+
+    #[test]
+    fn reader_exposes_binary_lut_data_as_hex() {
+        // One band entry: IREPBAND LU, ISUBCAT, IFC, IMFLT, NLUTS 3, NELUT 2,
+        // then three 2-byte LUTs that are not UTF-8.
+        let registry = crate::parser::StructureRegistry::new();
+        let subheader = registry.get("nitf_02.10_image_subheader").unwrap();
+        let band_info = subheader.types.get("band_info_type").unwrap();
+        let mut bytes = b"LU      N   300002".to_vec();
+        bytes.extend_from_slice(&[0x00, 0xff, 0x80, 0x7f, 0xc3, 0x28]);
+        let fields = crate::parser::codec::decode_fields(band_info, &bytes, Some(&registry));
+        assert_eq!(fields["NLUTS"], "3");
+        assert_eq!(fields["NELUT"], "00002");
+        assert_eq!(
+            fields["LUT_DATA"],
+            serde_json::json!(["00ff", "807f", "c328"])
+        );
+    }
+
+    #[test]
+    fn rgb_lut_image_keeps_its_palette() {
+        let palette = luts(3, 256);
+        let source = || lut_image("RGB/LUT", vec![lut_band("LU", &palette)]);
+        assert!(conflict_warnings(source()).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(source())),
+                "",
+                "",
+                &[],
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let file = std::fs::read(&path).unwrap();
+
+        // The band's bytes: IREPBAND, ISUBCAT, IFC, IMFLT, NLUTS, NELUT, then
+        // LUTD11, LUTD12, LUTD13 (MIL-STD-2500C Table A-3), then ISYNC, IMODE.
+        let mut band = b"LU      N   300256".to_vec();
+        palette.iter().for_each(|lut| band.extend_from_slice(lut));
+        band.extend_from_slice(b"0B");
+        assert!(
+            file.windows(band.len()).any(|w| w == band.as_slice()),
+            "band info bytes not found"
+        );
+
+        let reader = JBPDatasetReader::from_buffer(OwnedBuffer::from_vec(file)).unwrap();
+        let image = reader
+            .get_asset("image:0")
+            .unwrap()
+            .as_image()
+            .unwrap()
+            .clone();
+        let want = (
+            "RGB/LUT".to_string(),
+            vec![("LU".to_string(), palette.clone())],
+        );
+        assert_eq!(written_luts(image.as_ref()), want);
+        // The pixels are the indices, written as given.
+        let block = image.get_block(0, 0, 0, None).unwrap();
+        let indices: Vec<u8> = (0..64).collect();
+        assert_eq!(block.as_bytes().unwrap(), indices.as_slice());
+
+        // A buffered copy of the read image keeps all of it too.
+        let copy = BufferedImageAssetProvider::from_provider("image:0", image).unwrap();
+        let copied = round_trip(copy);
+        assert_eq!(written_luts(copied.as_ref()), want);
+        let block = copied.get_block(0, 0, 0, None).unwrap();
+        assert_eq!(block.as_bytes().unwrap(), indices.as_slice());
+    }
+
+    #[test]
+    fn band_luts_are_kept_where_the_irep_allows_them() {
+        // (IREP, metadata bands (IREPBAND, LUTs), written IREP, written
+        // IREPBANDs, whether an LU label is replaced with a warning). Each
+        // band's LUTs are written as given.
+        type Case = (
+            &'static str,
+            Vec<(&'static str, BandLuts)>,
+            &'static str,
+            Vec<&'static str>,
+            bool,
+        );
+        let cases: Vec<Case> = vec![
+            // A grey LUT, and a pair for the high and low bytes (JBP §5.13.2.28).
+            ("MONO", vec![("M", luts(1, 216))], "MONO", vec!["M"], false),
+            ("MONO", vec![("", luts(1, 1))], "MONO", vec![""], false),
+            // LU is a colour-coded band with 3 LUTs; MONO allows at most 2, so
+            // its LU becomes M and the LUTs stay.
+            ("MONO", vec![("LU", luts(2, 64))], "MONO", vec!["M"], true),
+            // MULTI allows 1 to 3 LUTs on any band, and LU on a band with 3.
+            (
+                "MULTI",
+                vec![("", luts(3, 2)), ("LU", luts(3, 2))],
+                "MULTI",
+                vec!["", "LU"],
+                false,
+            ),
+            (
+                "MULTI",
+                vec![("M", vec![]), ("LU", luts(1, 64)), ("R", luts(2, 8))],
+                "MULTI",
+                vec!["M", "", "R"],
+                true,
+            ),
+            // RGB/LUT with 2 LUTs is not colour-mapped: it falls back to MONO,
+            // which keeps the 2 LUTs (the IREP warning covers the change).
+            (
+                "RGB/LUT",
+                vec![("LU", luts(2, 16))],
+                "MONO",
+                vec!["M"],
+                false,
+            ),
+            // RGB/LUT with its 3 LUTs and no IREPBAND derives LU.
+            (
+                "RGB/LUT",
+                vec![("", luts(3, 16))],
+                "RGB/LUT",
+                vec!["LU"],
+                false,
+            ),
+        ];
+        for (irep, bands, want_irep, want_labels, relabelled) in cases {
+            let band_info: Vec<_> = bands.iter().map(|(b, l)| lut_band(b, l)).collect();
+            let what = format!("IREP {irep}, bands {bands:?}");
+            let source = || lut_image(irep, band_info.clone());
+            let warnings = conflict_warnings(source());
+            assert!(
+                !warnings.iter().any(|w| w.contains("LUTs are not written")),
+                "{what}: {warnings:?}"
+            );
+            let lu_warning = warnings
+                .iter()
+                .any(|w| w.contains("IREPBAND 'LU' needs 3 LUTs"));
+            assert_eq!(lu_warning, relabelled, "{what}: {warnings:?}");
+            let image = round_trip(source());
+            let want: Vec<(String, BandLuts)> = want_labels
+                .iter()
+                .zip(&bands)
+                .map(|(label, (_, l))| (label.to_string(), l.clone()))
+                .collect();
+            assert_eq!(
+                written_luts(image.as_ref()),
+                (want_irep.to_string(), want),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn luts_that_cannot_be_written_fall_back_with_a_warning() {
+        let band = |nluts: &str, nelut: &str, data: serde_json::Value| {
+            serde_json::json!({"IREPBAND": "LU", "ISUBCAT": "",
+                "NLUTS": nluts, "NELUT": nelut, "LUT_DATA": data})
+        };
+        let lut_hex = |lut: &[u8]| serde_json::json!(hex(lut));
+        let [a, b, c] = [0, 1, 2].map(|m| luts(3, 4)[m].clone());
+        let short = vec![0u8, 1];
+        type Case = (
+            &'static str,
+            Vec<serde_json::Value>,
+            &'static str,
+            Vec<&'static str>,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            // Malformed: too few LUTs, lengths that differ, a NELUT that does
+            // not match, NLUTS 4 (reserved), data that is not hex.
+            (
+                "RGB/LUT",
+                vec![band("3", "00004", serde_json::json!([hex(&a), hex(&b)]))],
+                "MONO",
+                vec!["M"],
+                "2 LUTs and NLUTS is 3",
+            ),
+            (
+                "RGB/LUT",
+                vec![band(
+                    "3",
+                    "00004",
+                    serde_json::json!([hex(&a), hex(&b), hex(&short)]),
+                )],
+                "MONO",
+                vec!["M"],
+                "differ in length",
+            ),
+            (
+                "RGB/LUT",
+                vec![band(
+                    "3",
+                    "00005",
+                    serde_json::json!([hex(&a), hex(&b), hex(&c)]),
+                )],
+                "MONO",
+                vec!["M"],
+                "NELUT 5 does not match",
+            ),
+            (
+                "RGB/LUT",
+                vec![band(
+                    "4",
+                    "00004",
+                    serde_json::json!([hex(&a), hex(&b), hex(&c), hex(&a)]),
+                )],
+                "MONO",
+                vec!["M"],
+                "NLUTS 4 is not 0 to 3",
+            ),
+            (
+                "RGB/LUT",
+                vec![band(
+                    "3",
+                    "00002",
+                    serde_json::json!(["zz", "0000", "0000"]),
+                )],
+                "MONO",
+                vec!["M"],
+                "is not a hex string",
+            ),
+            (
+                "RGB/LUT",
+                vec![band("3", "00000", serde_json::json!(["", "", ""]))],
+                "MONO",
+                vec!["M"],
+                "LUTs of 0 entries",
+            ),
+            // Well formed, but the IREP does not allow that many LUTs: MONO
+            // takes 1 or 2 (so LU has no LUTs and is re-derived), RGB none.
+            (
+                "MONO",
+                vec![band(
+                    "3",
+                    "00004",
+                    serde_json::json!([lut_hex(&a), lut_hex(&b), lut_hex(&c)]),
+                )],
+                "MONO",
+                vec!["M"],
+                "IREP 'MONO' does not allow 3 LUTs",
+            ),
+            (
+                "RGB",
+                vec![
+                    serde_json::json!({"IREPBAND": "R", "NLUTS": "1", "NELUT": "00004", "LUT_DATA": [hex(&a)]}),
+                    serde_json::json!({"IREPBAND": "G"}),
+                    serde_json::json!({"IREPBAND": "B"}),
+                ],
+                "RGB",
+                vec!["R", "G", "B"],
+                "IREP 'RGB' does not allow 1 LUTs",
+            ),
+        ];
+        for (irep, band_info, want_irep, want_bands, warning) in cases {
+            let what = format!("IREP {irep}, BAND_INFO {band_info:?}");
+            let source = || lut_image(irep, band_info.clone());
+            let warnings = conflict_warnings(source());
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("Band 1 LUTs are not written") && w.contains(warning)),
+                "{what}: {warnings:?}"
+            );
+            let image = round_trip(source());
+            let want: Vec<(String, BandLuts)> =
+                want_bands.iter().map(|b| (b.to_string(), vec![])).collect();
+            assert_eq!(
+                written_luts(image.as_ref()),
+                (want_irep.to_string(), want),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn luts_past_the_lish_maximum_are_an_error() {
+        // Six bands of three 65536-entry LUTs are 1179648 bytes, more than the
+        // six-digit LISH can record; the writer refuses rather than corrupt the
+        // file header.
+        let band_info = (0..6).map(|_| lut_band("", &luts(3, 65536))).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.ntf");
+        let mut writer = JBPDatasetWriter::new(&path, NitfFormat::Nitf21).unwrap();
+        writer
+            .add_asset(
+                "image:0",
+                AssetProvider::Image(Arc::new(lut_image("MULTI", band_info))),
+                "",
+                "",
+                &[],
+            )
+            .unwrap();
+        let err = writer.close().unwrap_err().to_string();
+        assert!(err.contains("exceeds the LISH maximum"), "{err}");
+    }
+
+    #[test]
+    fn luts_need_unsigned_integer_pixels() {
+        // JBP §5.13.2.28 allows LUTs for PVTYPE INT and B only.
+        let source = || {
+            lut_image_typed(
+                "RGB/LUT",
+                vec![lut_band("LU", &luts(3, 64))],
+                crate::types::PixelType::Int16,
+            )
+        };
+        let warnings = conflict_warnings(source());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("LUTs need PVTYPE INT or B")),
+            "{warnings:?}"
+        );
+        let image = round_trip(source());
+        assert_eq!(
+            written_luts(image.as_ref()),
+            ("MONO".to_string(), vec![("M".to_string(), vec![])])
+        );
     }
 }
